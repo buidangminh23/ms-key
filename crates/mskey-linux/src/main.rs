@@ -5,8 +5,18 @@ use mskey_linux::config_store::render_ibus_component_xml;
 
 #[cfg(target_os = "linux")]
 fn run_platform(args: &[String]) -> i32 {
+    use mskey_linux::config_store::{ensure_ibus_daemon_running, sync_autostart_from_config};
     if args.iter().any(|a| a == "--ibus") {
+        sync_autostart_from_config();
         return mskey_linux::ibus_dbus::run_ibus_service();
+    }
+    if args.iter().any(|a| a == "--autostart") {
+        sync_autostart_from_config();
+        ensure_ibus_daemon_running();
+        if !mskey_linux::config_store::load_config().show_on_startup {
+            return 0;
+        }
+        return mskey_linux::gtk_ui::run_setup_ui(None);
     }
     if args.iter().any(|a| a == "--convert") {
         return mskey_linux::gtk_ui::run_converter_only();
@@ -15,9 +25,7 @@ fn run_platform(args: &[String]) -> i32 {
         let out = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("smoke_linux.txt");
         return mskey_linux::gtk_ui::run_setup_ui(Some(out));
     }
-    if args.iter().any(|a| a == "--autostart") && !mskey_linux::config_store::load_config().show_on_startup {
-        return 0;
-    }
+    sync_autostart_from_config();
     mskey_linux::gtk_ui::run_setup_ui(None)
 }
 
