@@ -180,28 +180,96 @@ pub fn effective_config_mtime_nanos(cfg: &Config) -> u128 {
     best
 }
 
-pub fn sync_linux_autostart(enable: bool) {
+pub fn autostart_file_path() -> PathBuf {
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let autostart_dir = env::var("XDG_CONFIG_HOME")
+    env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&home).join(".config"))
-        .join("autostart");
-    let file = autostart_dir.join("mskey.desktop");
+        .join("autostart")
+        .join("mskey.desktop")
+}
+
+pub fn render_autostart_desktop_entry(exe: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=MS Key\nExec=\"{exe}\" --autostart\nIcon=mskey\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// Installed binary locations, preferred over a cargo build output so a dev
+/// run never points the login entry at a `target/` directory.
+const INSTALLED_EXE_CANDIDATES: [&str; 2] = ["/usr/bin/mskey-linux", "/usr/local/bin/mskey-linux"];
+
+pub fn preferred_autostart_exe(current: Option<&Path>, installed: &[&Path]) -> String {
+    let is_build_output = |p: &Path| {
+        p.components()
+            .any(|c| c.as_os_str() == "target")
+    };
+    if let Some(cur) = current
+        && !is_build_output(cur)
+        && let Some(s) = cur.to_str()
+    {
+        return s.to_string();
+    }
+    installed
+        .iter()
+        .find(|p| p.is_file())
+        .and_then(|p| p.to_str())
+        .or_else(|| current.and_then(|p| p.to_str()))
+        .unwrap_or("mskey-linux")
+        .to_string()
+}
+
+/// Creates or removes the XDG autostart entry at `file`. Rewrites only when the
+/// content differs, so it is cheap to call on every launch.
+pub fn sync_linux_autostart_at(file: &Path, enable: bool, exe: &str) {
     if !enable {
         let _ = fs::remove_file(file);
         return;
     }
-    let exe = env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "mskey-linux".to_string());
-    let _ = fs::create_dir_all(&autostart_dir);
-    let body = format!(
-        "[Desktop Entry]\nType=Application\nName=MS Key\nExec=\"{exe}\" --autostart\nHidden=false\nNoDisplay=false\nX-GNOME-Autostart-enabled=true\n"
-    );
+    let body = render_autostart_desktop_entry(exe);
+    if fs::read_to_string(file).ok().as_deref() == Some(body.as_str()) {
+        return;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
     let _ = fs::write(file, body);
+}
+
+pub fn sync_linux_autostart(enable: bool) {
+    let current = env::current_exe().ok();
+    let installed: Vec<&Path> = INSTALLED_EXE_CANDIDATES.iter().map(Path::new).collect();
+    let exe = preferred_autostart_exe(current.as_deref(), &installed);
+    sync_linux_autostart_at(&autostart_file_path(), enable, &exe);
+}
+
+/// Brings the autostart entry in line with the saved `auto_start` flag.
+/// Called on every launch so a fresh install or an upgrade does not wait for
+/// the user to press Save before the login entry exists.
+pub fn sync_autostart_from_config() {
+    sync_linux_autostart(load_config().auto_start);
+}
+
+/// Starts ibus-daemon for this session when nothing answers on the IBus bus,
+/// so the MS Key engine can load on desktops that do not launch IBus themselves.
+pub fn ensure_ibus_daemon_running() {
+    if resolve_ibus_address_live() {
+        return;
+    }
+    let _ = Command::new("ibus-daemon").args(["--daemonize", "--xim", "--replace"]).spawn();
+}
+
+fn resolve_ibus_address_live() -> bool {
+    Command::new("ibus")
+        .arg("address")
+        .output()
+        .map(|out| {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            out.status.success() && !s.is_empty() && !s.eq_ignore_ascii_case("(null)")
+        })
+        .unwrap_or(false)
 }
 
 pub fn resolve_ibus_address() -> Option<String> {

@@ -7,7 +7,8 @@ use mskey_core::{
     SwitchPreset,
 };
 use mskey_linux::config_store::{
-    load_config_at, parse_ibus_bus_file, parse_tz_offset, parse_x11_wm_class, parse_x11_wm_name,
+    load_config_at, parse_ibus_bus_file, preferred_autostart_exe, render_autostart_desktop_entry,
+    sync_linux_autostart_at, parse_tz_offset, parse_x11_wm_class, parse_x11_wm_name,
     render_ibus_component_xml, resolve_sync_config_path, save_config_at,
 };
 use mskey_linux::ibus_logic::{
@@ -649,4 +650,45 @@ fn undo_last_word_cursor_clipboard_hold_and_capslock() {
     assert!(!pkg.name.starts_with("mskey-cli-"));
     assert_eq!(sums.name, "SHA256SUMS");
     assert!(!linux_downloads_dir().as_os_str().is_empty());
+}
+
+#[test]
+fn autostart_entry_is_created_updated_and_removed() {
+    let dir = std::env::temp_dir().join(format!("mskey-autostart-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let file = dir.join("autostart").join("mskey.desktop");
+
+    sync_linux_autostart_at(&file, true, "/usr/bin/mskey-linux");
+    let body = fs::read_to_string(&file).expect("entry written when missing");
+    assert_eq!(body, render_autostart_desktop_entry("/usr/bin/mskey-linux"));
+    assert!(body.contains("Exec=\"/usr/bin/mskey-linux\" --autostart\n"));
+    assert!(body.contains("X-GNOME-Autostart-enabled=true"));
+
+    sync_linux_autostart_at(&file, true, "/usr/local/bin/mskey-linux");
+    assert!(fs::read_to_string(&file).unwrap().contains("/usr/local/bin/mskey-linux"));
+
+    sync_linux_autostart_at(&file, false, "/usr/bin/mskey-linux");
+    assert!(!file.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autostart_exe_prefers_installed_binary_over_cargo_output() {
+    let dir = std::env::temp_dir().join(format!("mskey-exe-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let installed = dir.join("mskey-linux");
+    fs::write(&installed, b"").unwrap();
+    let missing = dir.join("missing-mskey-linux");
+    let dev = std::path::Path::new("/home/u/MS Key/target/release/mskey-linux");
+    let usr = std::path::Path::new("/usr/bin/mskey-linux");
+
+    assert_eq!(preferred_autostart_exe(Some(usr), &[installed.as_path()]), "/usr/bin/mskey-linux");
+    assert_eq!(
+        preferred_autostart_exe(Some(dev), &[missing.as_path(), installed.as_path()]),
+        installed.to_str().unwrap()
+    );
+    assert_eq!(preferred_autostart_exe(Some(dev), &[missing.as_path()]), dev.to_str().unwrap());
+    assert_eq!(preferred_autostart_exe(None, &[missing.as_path()]), "mskey-linux");
+    let _ = fs::remove_dir_all(&dir);
 }
