@@ -84,10 +84,6 @@ pub const IDC_BTN_RELAUNCH_ADMIN: usize = 1303;
 pub const IDC_CHK_SHOW_START: usize = 1304;
 pub const IDC_LBL_THEME: usize = 1305;
 pub const IDC_THEME: usize = 1306;
-pub const IDC_LBL_CUR_APP: usize = 1308;
-pub const IDC_BTN_APPS: usize = 1309;
-pub const IDC_BTN_ADD_CUR_EN: usize = 1310;
-pub const IDC_LBL_APP_HINT: usize = 1311;
 pub const IDC_BTN_USER_DICT: usize = 1312;
 pub const IDC_CHK_CARET_OSD: usize = 1313;
 pub const IDC_CHK_CHECK_UPDATES: usize = 1314;
@@ -114,7 +110,6 @@ pub struct MainUiCtrls {
     pub lbl_conv_hotkey: HWND,
     pub lbl_undo_hotkey: HWND,
     pub lbl_conv_sel_hotkey: HWND,
-    pub lbl_cur_app: HWND,
     pub edit_sync_path: HWND,
     pub profile_items: Vec<String>,
     pub tab0: Vec<HWND>,
@@ -143,7 +138,6 @@ struct Tab1Handles {
 struct Tab2Handles {
     ctrls: Vec<HWND>,
     cb_theme: HWND,
-    lbl_cur_app: HWND,
     edit_sync_path: HWND,
 }
 
@@ -169,7 +163,6 @@ impl MainUiCtrls {
             lbl_conv_hotkey: t1.lbl_conv_hotkey,
             lbl_undo_hotkey: t1.lbl_undo_hotkey,
             lbl_conv_sel_hotkey: t1.lbl_conv_sel_hotkey,
-            lbl_cur_app: t2.lbl_cur_app,
             edit_sync_path: t2.edit_sync_path,
             profile_items: Vec::new(),
             tab0,
@@ -226,7 +219,6 @@ impl MainUiCtrls {
             cb_theme: self.cb_theme,
             ve_pill: self.ve_pill,
             lbl_active_app: self.lbl_active_app,
-            lbl_cur_app: self.lbl_cur_app,
             lbl_switch_custom: self.lbl_switch_custom,
             lbl_conv_hotkey: self.lbl_conv_hotkey,
             lbl_undo_hotkey: self.lbl_undo_hotkey,
@@ -407,7 +399,6 @@ pub struct SyncTargets {
     pub cb_theme: HWND,
     pub ve_pill: HWND,
     pub lbl_active_app: HWND,
-    pub lbl_cur_app: HWND,
     pub lbl_switch_custom: HWND,
     pub lbl_conv_hotkey: HWND,
     pub lbl_undo_hotkey: HWND,
@@ -486,7 +477,6 @@ pub fn sync_controls_from_config(
     );
     let app_short = if fg_proc.is_empty() { "—" } else { fg_proc };
     write_window_text(t.lbl_active_app, &format!("Ứng dụng: {app_short}"));
-    write_window_text(t.lbl_cur_app, &format!("Gần nhất: {app_short}"));
     write_window_text(
         t.lbl_switch_custom,
         &format!("Tổ hợp tùy chọn: {}", format_hotkey(cfg.custom_switch_hotkey)),
@@ -634,7 +624,6 @@ fn build_tab2(hwnd: HWND, font: HFONT, bold: HFONT, dpi: i32) -> Tab2Handles {
     );
     let edit_sync_path = make_edit(hwnd, "", 128, 408, 380, 28, IDC_EDIT_SYNC_PATH, false, font, dpi);
     set_cue_banner(edit_sync_path, "Đường dẫn JSON đồng bộ giữa các máy");
-    let lbl_cur_app = label("Gần nhất: —", 36, 488, 300, IDC_LBL_CUR_APP);
     ctrls.extend([
         cb_theme,
         button("Từ điển cá nhân…", 320, 376, 132, 28, IDC_BTN_USER_DICT),
@@ -642,13 +631,8 @@ fn build_tab2(hwnd: HWND, font: HFONT, bold: HFONT, dpi: i32) -> Tab2Handles {
         label("Tệp đồng bộ", 36, 408, 84, IDC_LBL_SYNC_PATH),
         edit_sync_path,
         button("Chọn…", 516, 408, 88, 28, IDC_BTN_BROWSE_SYNC),
-        make_heading(hwnd, "Quy tắc theo ứng dụng", 36, 460, bold, dpi),
-        lbl_cur_app,
-        label("Luôn tiếng Việt, tiếng Anh hoặc bỏ qua", 344, 488, 260, IDC_LBL_APP_HINT),
-        button("Danh sách ứng dụng…", 36, 520, 240, 32, IDC_BTN_APPS),
-        button("Thêm app vào Tiếng Anh", 284, 520, 240, 32, IDC_BTN_ADD_CUR_EN),
     ]);
-    Tab2Handles { ctrls, cb_theme, lbl_cur_app, edit_sync_path }
+    Tab2Handles { ctrls, cb_theme, edit_sync_path }
 }
 
 fn make_heading(hwnd: HWND, text: &str, x: i32, y: i32, font: HFONT, dpi: i32) -> HWND {

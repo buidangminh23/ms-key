@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use mskey_core::{AppBehavior, Config};
+use mskey_core::Config;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -34,7 +34,6 @@ pub fn import_evkey_tree_via_dialog(hwnd: HWND) {
             let imported = Config::import_evkey_tree(&raw);
             save_config(&imported);
             with_state(|st| {
-                st.user_preferred_ve = imported.vietnamese_enabled;
                 st.engine.update_config(imported);
             });
         }
@@ -47,18 +46,6 @@ pub fn open_config_directory() {
         let _ = fs::create_dir_all(dir);
         let _ = Command::new("explorer").arg(dir).spawn();
     }
-}
-
-pub fn add_current_app_force_english() {
-    with_state(|st| {
-        if !st.fg_process.is_empty() {
-            let proc_name = st.fg_process.clone();
-            let mut cfg = st.engine.config().clone();
-            cfg.set_app_rule(&proc_name, AppBehavior::ForceEnglish);
-            save_config(&cfg);
-            st.engine.update_config(cfg);
-        }
-    });
 }
 
 pub fn export_json_backup_dialog(hwnd: HWND) {
@@ -86,7 +73,6 @@ pub fn import_json_backup_dialog(hwnd: HWND) -> bool {
     };
     save_config(&cfg);
     with_state(|st| {
-        st.user_preferred_ve = cfg.vietnamese_enabled;
         st.engine.update_config(cfg);
     });
     true

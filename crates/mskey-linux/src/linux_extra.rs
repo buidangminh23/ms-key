@@ -294,10 +294,6 @@ pub fn detect_active_window() -> Option<ActiveWindowInfo> {
     detect_active_x11_window().map(|(app, title)| ActiveWindowInfo { app, title })
 }
 
-pub fn detect_active_app() -> Option<String> {
-    detect_active_window().map(|w| w.app)
-}
-
 pub fn list_running_windows() -> Vec<ActiveWindowInfo> {
     let mut results = Vec::new();
     if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()

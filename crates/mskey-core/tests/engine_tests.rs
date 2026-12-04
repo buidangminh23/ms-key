@@ -1,5 +1,5 @@
 use mskey_core::{
-    AppBehavior, CaseTransform, Charset, Config, CustomKeyMap, Engine, EngineAction, InputMethod,
+    CaseTransform, Charset, Config, CustomKeyMap, Engine, EngineAction, InputMethod,
     MacroEntry, convert_text,
 };
 
@@ -319,9 +319,9 @@ blacklist{
 }
 ";
     let cfg = Config::import_evkey_tree(tree);
-    assert_eq!(cfg.behavior_for_app("code.exe"), AppBehavior::ForceVietnamese);
-    assert_eq!(cfg.behavior_for_app("terminal.exe"), AppBehavior::ForceEnglish);
-    assert_eq!(cfg.behavior_for_app("game.exe"), AppBehavior::Blacklist);
+    let json = cfg.to_json_pretty().expect("serialize imported config");
+    assert!(!json.contains("code.exe"));
+    assert!(!json.contains("app_rules"));
     assert!(cfg.modern_tone);
     assert!(cfg.spelling_check);
 

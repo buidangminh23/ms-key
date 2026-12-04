@@ -42,7 +42,6 @@ pub const ID_TRAY_TYPE_SIMPLE: usize = 4023;
 pub const ID_TRAY_TYPE_CUSTOM: usize = 4024;
 pub const ID_TRAY_MACROS: usize = 4030;
 pub const ID_TRAY_CONVERT: usize = 4031;
-pub const ID_TRAY_APPS: usize = 4032;
 pub const ID_TRAY_EXTRAS: usize = 4033;
 pub const ID_TRAY_USER_DICT: usize = 4034;
 pub const ID_TRAY_QUICK_TELEX: usize = 4035;
@@ -209,7 +208,6 @@ pub fn show_tray_menu(hwnd: HWND, vietnamese: bool, charset: Charset, method: In
         append_item(menu, ID_TRAY_CONVERT_SELECTION, "Chuyển đổi vùng chọn", false);
         append_item(menu, ID_TRAY_MACROS, "Bảng gõ tắt...", false);
         append_item(menu, ID_TRAY_CONVERT, "Chuyển mã Clipboard...", false);
-        append_item(menu, ID_TRAY_APPS, "Danh sách ứng dụng...", false);
         append_item(menu, ID_TRAY_USER_DICT, "Từ điển cá nhân...", false);
         append_item(menu, ID_TRAY_TRY_TYPING, "Gõ thử…", false);
         append_item(menu, ID_TRAY_EXTRAS, "Mở rộng và sao lưu…", false);

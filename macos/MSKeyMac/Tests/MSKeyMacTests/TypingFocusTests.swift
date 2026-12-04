@@ -3,8 +3,8 @@ import XCTest
 @testable import MSKeyKit
 
 final class TypingFocusTests: XCTestCase {
-    private func focus(pid: pid_t = 21, title: String = "", secure: Bool = false) -> MacTypingFocus {
-        MacTypingFocus(pid: pid, appName: "Editor", windowTitle: title, secureField: secure)
+    private func focus(pid: pid_t = 21, app: String = "Editor", secure: Bool = false) -> MacTypingFocus {
+        MacTypingFocus(pid: pid, appName: app, secureField: secure)
     }
 
     func testOnlyConfirmedNonsecureForegroundReceivesTyping() {
@@ -57,17 +57,15 @@ final class TypingFocusTests: XCTestCase {
         XCTAssertEqual(engine.processKey(scalar: 115), .passThrough)
     }
 
-    func testTitleNotificationReappliesRulesInsideSameApplication() {
+    func testSwitchingApplicationsNeverChangesVietnameseMode() {
         var config = MSKeyConfig()
-        config.app_rules = [AppRuleItem(process_name: "Editor", titlePattern: "*terminal*", behavior: .forceEnglish)]
+        config.vietnamese_enabled = false
         let engine = RustEngine()
         let tap = EventTapManager(rust: engine, config: config)
         tap.updateConfig(config)
-        tap.updateTypingFocus(focus(title: "Document"), targetChanged: true)
-        XCTAssertTrue(engine.isEnabled())
-        tap.updateTypingFocus(focus(title: "Terminal"), targetChanged: false)
+        tap.updateTypingFocus(focus(app: "Terminal"), targetChanged: true)
         XCTAssertFalse(engine.isEnabled())
-        tap.updateTypingFocus(focus(title: "Document"), targetChanged: false)
-        XCTAssertTrue(engine.isEnabled())
+        tap.updateTypingFocus(focus(pid: 22, app: "Editor"), targetChanged: true)
+        XCTAssertFalse(engine.isEnabled())
     }
 }

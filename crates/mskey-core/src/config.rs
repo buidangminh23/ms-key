@@ -66,15 +66,6 @@ impl Default for HotkeyCombo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum AppBehavior {
-    #[default]
-    Default,
-    ForceEnglish,
-    ForceVietnamese,
-    Blacklist,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HoldEnglishKey {
     #[default]
     None,
@@ -83,24 +74,6 @@ pub enum HoldEnglishKey {
     RightAlt,
     RightCtrl,
     CapsLock,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AppRule {
-    pub process_name: String,
-    pub title_pattern: String,
-    pub behavior: AppBehavior,
-}
-
-impl Default for AppRule {
-    fn default() -> Self {
-        Self {
-            process_name: String::new(),
-            title_pattern: String::new(),
-            behavior: AppBehavior::Default,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +207,6 @@ pub struct Config {
     pub run_as_admin: bool,
     pub show_on_startup: bool,
     pub theme: ThemeMode,
-    pub app_rules: Vec<AppRule>,
     pub macros: Vec<MacroEntry>,
     pub user_dict_words: Vec<String>,
     pub custom_keymap: CustomKeyMap,
@@ -299,7 +271,6 @@ impl Default for Config {
             run_as_admin: false,
             show_on_startup: false,
             theme: ThemeMode::System,
-            app_rules: Vec::new(),
             macros: Vec::new(),
             user_dict_words: Vec::new(),
             custom_keymap: CustomKeyMap::default(),
@@ -349,88 +320,6 @@ impl Config {
 
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
-    }
-
-    pub fn behavior_for_app(&self, process_name: &str) -> AppBehavior {
-        self.behavior_for_window(process_name, "")
-    }
-
-    pub fn behavior_for_window(&self, process_name: &str, window_title: &str) -> AppBehavior {
-        let needle = process_name.trim();
-        let title = window_title.trim();
-        if !title.is_empty() {
-            for rule in &self.app_rules {
-                if !rule.title_pattern.trim().is_empty()
-                    && (rule.process_name.trim().is_empty()
-                        || rule.process_name.trim() == "*"
-                        || rule.process_name.eq_ignore_ascii_case(needle))
-                    && wildcard_match(rule.title_pattern.trim(), title)
-                {
-                    return rule.behavior;
-                }
-            }
-            for rule in &self.app_rules {
-                if !rule.title_pattern.trim().is_empty()
-                    && rule.process_name.contains('*')
-                    && wildcard_match(&rule.process_name, needle)
-                    && wildcard_match(rule.title_pattern.trim(), title)
-                {
-                    return rule.behavior;
-                }
-            }
-        }
-        for rule in &self.app_rules {
-            if rule.title_pattern.trim().is_empty() && rule.process_name.eq_ignore_ascii_case(needle) {
-                return rule.behavior;
-            }
-        }
-        for rule in &self.app_rules {
-            if rule.title_pattern.trim().is_empty()
-                && rule.process_name.contains('*')
-                && wildcard_match(&rule.process_name, needle)
-            {
-                return rule.behavior;
-            }
-        }
-        AppBehavior::Default
-    }
-
-    pub fn set_app_rule(&mut self, process_name: &str, behavior: AppBehavior) {
-        self.set_window_rule(process_name, "", behavior);
-    }
-
-    pub fn set_window_rule(
-        &mut self,
-        process_name: &str,
-        title_pattern: &str,
-        behavior: AppBehavior,
-    ) {
-        let clean_proc = process_name.trim().to_string();
-        let clean_title = title_pattern.trim().to_string();
-        if clean_proc.is_empty() && clean_title.is_empty() {
-            return;
-        }
-        if let Some(existing) = self.app_rules.iter_mut().find(|r| {
-            r.process_name.eq_ignore_ascii_case(&clean_proc)
-                && r.title_pattern.eq_ignore_ascii_case(&clean_title)
-        }) {
-            if behavior == AppBehavior::Default {
-                self.app_rules.retain(|r| {
-                    !(r.process_name.eq_ignore_ascii_case(&clean_proc)
-                        && r.title_pattern.eq_ignore_ascii_case(&clean_title))
-                });
-            } else {
-                existing.behavior = behavior;
-            }
-            return;
-        }
-        if behavior != AppBehavior::Default {
-            self.app_rules.push(AppRule {
-                process_name: clean_proc,
-                title_pattern: clean_title,
-                behavior,
-            });
-        }
     }
 
     pub fn builtin_profile_names() -> [&'static str; 3] {
@@ -598,15 +487,6 @@ impl Config {
                         apply_evkey_setting(&mut config, k.trim(), v.trim());
                     }
                 }
-                "blacklist" => {
-                    config.set_app_rule(line, AppBehavior::Blacklist);
-                }
-                "off_vn" => {
-                    config.set_app_rule(line, AppBehavior::ForceEnglish);
-                }
-                "on_vn" => {
-                    config.set_app_rule(line, AppBehavior::ForceVietnamese);
-                }
                 "macro" => {
                     if let Some((k, v)) = line.split_once(':').or_else(|| line.split_once('=')) {
                         let shortcut = k.trim().to_string();
@@ -659,32 +539,6 @@ impl Config {
         }
         entries
     }
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<u8> = pattern.bytes().map(|b| b.to_ascii_lowercase()).collect();
-    let t: Vec<u8> = text.bytes().map(|b| b.to_ascii_lowercase()).collect();
-    let (mut pi, mut ti, mut star, mut match_ti) = (0usize, 0usize, None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            match_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star {
-            pi = sp + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 fn apply_evkey_setting(config: &mut Config, key: &str, val: &str) {

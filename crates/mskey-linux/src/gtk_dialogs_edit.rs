@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::ptr;
 
-use mskey_core::{AppBehavior, AppRule, Config, CustomKeyMap, MacroEntry};
+use mskey_core::{Config, CustomKeyMap, MacroEntry};
 
 use crate::gtk_dialogs::pick_file_path;
 use crate::gtk_ffi::{
@@ -15,11 +15,10 @@ use crate::gtk_ffi::{
     gtk_widget_set_vexpand,
 };
 use crate::gtk_helpers::{
-    append_listbox_row, clear_listbox, create_modal_gtk, get_combo, make_button, make_combo,
-    make_entry, make_entry_placeholder, make_grid, make_hbox, make_label, make_vbox, pack,
-    read_entry, refill_combo, run_modal_gtk, set_combo, write_entry,
+    append_listbox_row, clear_listbox, create_modal_gtk, make_button, make_entry,
+    make_entry_placeholder, make_grid, make_hbox, make_label, make_vbox, pack, read_entry,
+    run_modal_gtk, write_entry,
 };
-use crate::linux_extra::{ActiveWindowInfo, list_running_windows};
 
 struct MacroWidgets {
     dlg: *mut GtkWidget,
@@ -31,17 +30,6 @@ struct MacroWidgets {
     filtered_indices: Vec<usize>,
 }
 
-struct AppWidgets {
-    dlg: *mut GtkWidget,
-    cfg: Config,
-    list: *mut GtkWidget,
-    name_ed: *mut GtkWidget,
-    title_ed: *mut GtkWidget,
-    mode_cb: *mut GtkWidget,
-    running_cb: *mut GtkWidget,
-    running_windows: Vec<ActiveWindowInfo>,
-}
-
 struct CustomWidgets {
     dlg: *mut GtkWidget,
     cfg: Config,
@@ -51,7 +39,6 @@ struct CustomWidgets {
 
 thread_local! {
     static MACRO_DLG: RefCell<Option<MacroWidgets>> = const { RefCell::new(None) };
-    static APP_DLG: RefCell<Option<AppWidgets>> = const { RefCell::new(None) };
     static CUST_DLG: RefCell<Option<CustomWidgets>> = const { RefCell::new(None) };
 }
 
@@ -284,211 +271,6 @@ unsafe extern "C" fn on_macro_del(_: *mut GtkWidget, _: *mut c_void) {
 
 unsafe extern "C" fn on_macro_close(_: *mut GtkWidget, _: *mut c_void) {
     if let Some(dlg) = MACRO_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg)) {
-        unsafe { gtk_widget_destroy(dlg) };
-    }
-}
-
-fn populate_running_windows(cb: *mut GtkWidget) -> Vec<ActiveWindowInfo> {
-    let wins = list_running_windows();
-    let mut items = Vec::with_capacity(wins.len() + 1);
-    items.push(String::from("-- Chọn cửa sổ đang mở --"));
-    for w in &wins {
-        if w.title.is_empty() {
-            items.push(w.app.clone());
-        } else {
-            let short_title: String = w.title.chars().take(48).collect();
-            items.push(format!("{} — {short_title}", w.app));
-        }
-    }
-    refill_combo(cb, &items, 0);
-    wins
-}
-
-pub fn show_app_rules_dialog(parent: *mut GtkWindow, cfg: &mut Config) -> bool {
-    let dlg = create_modal_gtk(parent, "Danh sách ứng dụng thông minh", 580, 380);
-    let root = make_vbox(8);
-
-    let pick_bar = make_hbox(6);
-    let running_cb = make_combo(&["-- Chọn cửa sổ đang mở --"]);
-    let b_refresh = make_button("Làm mới", false);
-    pack(pick_bar, make_label("Cửa sổ đang chạy:", false), false, false, 0);
-    pack(pick_bar, running_cb, true, true, 0);
-    pack(pick_bar, b_refresh, false, false, 0);
-    pack(root, pick_bar, false, false, 0);
-
-    let grid = make_grid(4, 8);
-    let name_ed = make_entry_placeholder("", "vd: code, firefox, *");
-    let title_ed = make_entry_placeholder("", "vd: *GitHub* (để trống = tất cả)");
-    let mode_cb = make_combo(&["Luôn Tiếng Anh (E)", "Luôn Tiếng Việt (V)", "Bỏ qua (Blacklist)"]);
-    unsafe {
-        gtk_widget_set_hexpand(name_ed, 1);
-        gtk_widget_set_hexpand(title_ed, 1);
-        gtk_grid_attach(grid, make_label("Tên ứng dụng / WM_CLASS (*)", false), 0, 0, 1, 1);
-        gtk_grid_attach(grid, make_label("Mẫu tiêu đề (*)", false), 1, 0, 1, 1);
-        gtk_grid_attach(grid, make_label("Quy tắc", false), 2, 0, 1, 1);
-        gtk_grid_attach(grid, name_ed, 0, 1, 1, 1);
-        gtk_grid_attach(grid, title_ed, 1, 1, 1, 1);
-        gtk_grid_attach(grid, mode_cb, 2, 1, 1, 1);
-    }
-    pack(root, grid, false, false, 0);
-
-    let bar = make_hbox(8);
-    let b_add = make_button("Lưu quy tắc", true);
-    let b_del = make_button("Xóa mục chọn", false);
-    let b_close = make_button("Đóng", false);
-    pack(bar, b_add, false, false, 0);
-    pack(bar, b_del, false, false, 0);
-    pack(bar, make_label("", false), true, true, 0);
-    pack(bar, b_close, false, false, 0);
-    pack(root, bar, false, false, 0);
-
-    let sw = unsafe { gtk_scrolled_window_new(ptr::null_mut(), ptr::null_mut()) };
-    let list = unsafe { gtk_list_box_new() };
-    unsafe {
-        gtk_widget_set_hexpand(sw, 1);
-        gtk_widget_set_vexpand(sw, 1);
-        gtk_scrolled_window_set_policy(sw, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-        gtk_list_box_set_selection_mode(list, GTK_SELECTION_SINGLE);
-        gtk_container_add(sw, list);
-    }
-    pack(root, sw, true, true, 0);
-    unsafe { gtk_container_add(dlg, root) };
-
-    let running_windows = populate_running_windows(running_cb);
-    APP_DLG.with(|c| {
-        *c.borrow_mut() = Some(AppWidgets {
-            dlg,
-            cfg: cfg.clone(),
-            list,
-            name_ed,
-            title_ed,
-            mode_cb,
-            running_cb,
-            running_windows,
-        });
-    });
-    reload_app_list();
-    connect_signal(running_cb, "changed", on_app_pick_running as *const c_void, 0);
-    connect_signal(b_refresh, "clicked", on_app_refresh as *const c_void, 0);
-    connect_signal(b_add, "clicked", on_app_add as *const c_void, 0);
-    connect_signal(b_del, "clicked", on_app_del as *const c_void, 0);
-    connect_signal(b_close, "clicked", on_app_close as *const c_void, 0);
-    connect_signal(list, "row-selected", on_app_sel as *const c_void, 0);
-    run_modal_gtk(dlg);
-    if let Some(st) = APP_DLG.with(|c| c.borrow_mut().take()) {
-        *cfg = st.cfg;
-        return true;
-    }
-    false
-}
-
-unsafe extern "C" fn on_app_pick_running(_: *mut GtkWidget, _: *mut c_void) {
-    APP_DLG.with(|c| {
-        if let Some(st) = c.borrow().as_ref() {
-            let idx = get_combo(st.running_cb);
-            if idx > 0
-                && let Some(win) = st.running_windows.get(idx - 1)
-            {
-                write_entry(st.name_ed, &win.app);
-                write_entry(st.title_ed, &win.title);
-            }
-        }
-    });
-}
-
-unsafe extern "C" fn on_app_refresh(_: *mut GtkWidget, _: *mut c_void) {
-    let cb = APP_DLG.with(|c| c.borrow().as_ref().map(|st| st.running_cb));
-    if let Some(cb) = cb {
-        let wins = populate_running_windows(cb);
-        APP_DLG.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                st.running_windows = wins;
-            }
-        });
-    }
-}
-
-fn reload_app_list() {
-    APP_DLG.with(|c| {
-        if let Some(st) = c.borrow().as_ref() {
-            clear_listbox(st.list);
-            for r in &st.cfg.app_rules {
-                let tag = match r.behavior {
-                    AppBehavior::ForceEnglish => "Luôn Tiếng Anh (E)",
-                    AppBehavior::ForceVietnamese => "Luôn Tiếng Việt (V)",
-                    AppBehavior::Blacklist => "Bỏ qua (Blacklist)",
-                    AppBehavior::Default => "Mặc định",
-                };
-                let target = if r.title_pattern.trim().is_empty() {
-                    r.process_name.clone()
-                } else if r.process_name.trim().is_empty() {
-                    format!("[Tiêu đề: {}]", r.title_pattern)
-                } else {
-                    format!("{}  [Tiêu đề: {}]", r.process_name, r.title_pattern)
-                };
-                append_listbox_row(st.list, &format!("{target}  —  {tag}"));
-            }
-        }
-    });
-}
-
-unsafe extern "C" fn on_app_sel(_: *mut GtkWidget, _: *mut GtkWidget, _: *mut c_void) {
-    APP_DLG.with(|c| {
-        if let Some(st) = c.borrow().as_ref() {
-            let row = unsafe { gtk_list_box_get_selected_row(st.list) };
-            if !row.is_null() {
-                let idx = unsafe { gtk_list_box_row_get_index(row) } as usize;
-                if let Some(rule) = st.cfg.app_rules.get(idx) {
-                    write_entry(st.name_ed, &rule.process_name);
-                    write_entry(st.title_ed, &rule.title_pattern);
-                    let mode_idx = match rule.behavior {
-                        AppBehavior::ForceVietnamese => 1,
-                        AppBehavior::Blacklist => 2,
-                        _ => 0,
-                    };
-                    set_combo(st.mode_cb, mode_idx);
-                }
-            }
-        }
-    });
-}
-
-unsafe extern "C" fn on_app_add(_: *mut GtkWidget, _: *mut c_void) {
-    APP_DLG.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            let name = read_entry(st.name_ed).trim().to_string();
-            let title = read_entry(st.title_ed).trim().to_string();
-            if name.is_empty() && title.is_empty() {
-                return;
-            }
-            let b = match get_combo(st.mode_cb) {
-                1 => AppBehavior::ForceVietnamese,
-                2 => AppBehavior::Blacklist,
-                _ => AppBehavior::ForceEnglish,
-            };
-            st.cfg.set_window_rule(&name, &title, b);
-        }
-    });
-    reload_app_list();
-}
-
-unsafe extern "C" fn on_app_del(_: *mut GtkWidget, _: *mut c_void) {
-    APP_DLG.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            let row = unsafe { gtk_list_box_get_selected_row(st.list) };
-            if !row.is_null() {
-                let idx = unsafe { gtk_list_box_row_get_index(row) } as usize;
-                if idx < st.cfg.app_rules.len() {
-                    let _: AppRule = st.cfg.app_rules.remove(idx);
-                }
-            }
-        }
-    });
-    reload_app_list();
-}
-
-unsafe extern "C" fn on_app_close(_: *mut GtkWidget, _: *mut c_void) {
-    if let Some(dlg) = APP_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg)) {
         unsafe { gtk_widget_destroy(dlg) };
     }
 }

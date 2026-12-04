@@ -136,23 +136,6 @@ public enum SwitchPresetKind: String, Codable, CaseIterable, Sendable, Identifia
     public var id: String { rawValue }
 }
 
-public enum AppBehaviorKind: String, Codable, CaseIterable, Sendable, Identifiable {
-    case `default` = "Default"
-    case forceEnglish = "ForceEnglish"
-    case forceVietnamese = "ForceVietnamese"
-    case blacklist = "Blacklist"
-
-    public var id: String { rawValue }
-    public var label: String {
-        switch self {
-        case .default: return "Mặc định"
-        case .forceEnglish: return "Luôn Tiếng Anh"
-        case .forceVietnamese: return "Luôn Tiếng Việt"
-        case .blacklist: return "Bỏ qua (Blacklist)"
-        }
-    }
-}
-
 public enum HoldEnglishKey: String, Codable, CaseIterable, Sendable, Identifiable {
     case none = "None"
     case rightShift = "RightShift"
@@ -223,37 +206,6 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
         }
     }
 }
-
-public struct AppRuleItem: Codable, Equatable, Sendable, Identifiable {
-    public var process_name: String
-    public var titlePattern: String
-    public var behavior: AppBehaviorKind
-
-    public var id: String {
-        "\(process_name.lowercased())\u{001F}\(titlePattern.lowercased())"
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case process_name
-        case titlePattern = "title_pattern"
-        case behavior
-    }
-
-    public init(process_name: String, titlePattern: String = "", behavior: AppBehaviorKind) {
-        self.process_name = process_name
-        self.titlePattern = titlePattern
-        self.behavior = behavior
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        process_name = try c.decodeIfPresent(String.self, forKey: .process_name) ?? ""
-        titlePattern = try c.decodeIfPresent(String.self, forKey: .titlePattern) ?? ""
-        behavior = try c.decodeIfPresent(AppBehaviorKind.self, forKey: .behavior) ?? .default
-    }
-}
-
-public typealias AppRule = AppRuleItem
 
 public struct ConfigProfile: Codable, Equatable, Sendable, Identifiable {
     public var name: String = "Mặc định"
@@ -443,7 +395,6 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
     public var run_as_admin: Bool = false
     public var show_on_startup: Bool = false
     public var theme: ThemeModeKind = .system
-    public var app_rules: [AppRuleItem] = []
     public var macros: [MacroItem] = []
     public var user_dict_words: [String] = []
     public var custom_keymap: CustomKeyMapModel = CustomKeyMapModel()
@@ -498,7 +449,6 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
         case run_as_admin
         case show_on_startup
         case theme
-        case app_rules
         case macros
         case user_dict_words
         case custom_keymap
@@ -556,7 +506,6 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
         run_as_admin = try c.decodeIfPresent(Bool.self, forKey: .run_as_admin) ?? d.run_as_admin
         show_on_startup = try c.decodeIfPresent(Bool.self, forKey: .show_on_startup) ?? d.show_on_startup
         theme = try c.decodeIfPresent(ThemeModeKind.self, forKey: .theme) ?? d.theme
-        app_rules = try c.decodeIfPresent([AppRuleItem].self, forKey: .app_rules) ?? d.app_rules
         macros = try c.decodeIfPresent([MacroItem].self, forKey: .macros) ?? d.macros
         user_dict_words = try c.decodeIfPresent([String].self, forKey: .user_dict_words) ?? d.user_dict_words
         custom_keymap = try c.decodeIfPresent(CustomKeyMapModel.self, forKey: .custom_keymap) ?? d.custom_keymap

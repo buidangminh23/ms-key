@@ -140,7 +140,6 @@ final class MSKeyMacTests: XCTestCase {
         cfg.quick_telex = true
         cfg.show_switch_osd = false
         cfg.send_delay_ms = 5
-        cfg.app_rules = [AppRuleItem(process_name: "Terminal", behavior: .forceEnglish)]
         cfg.macros = [MacroItem(shortcut: "vn", expansion: "Việt Nam\n2026", enabled: true)]
 
         let data = try? JSONEncoder().encode(cfg)
@@ -148,8 +147,6 @@ final class MSKeyMacTests: XCTestCase {
         let json = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 
         let engine = RustEngine(configJSON: json)
-        XCTAssertEqual(engine.behavior(for: "Terminal"), .forceEnglish)
-        XCTAssertEqual(engine.behavior(for: "Notes"), .default)
 
         let round = engine.getConfigJSON()
         let decoded = round.data(using: .utf8).flatMap { try? JSONDecoder().decode(MSKeyConfig.self, from: $0) }
@@ -168,6 +165,14 @@ final class MSKeyMacTests: XCTestCase {
         XCTAssertEqual(legacyDecoded?.auto_start, true)
         XCTAssertEqual(legacyDecoded?.show_on_startup, false)
         XCTAssertEqual(legacyDecoded?.custom_keymap.quick_u_horn, "w")
+
+        let removedKey = "app_rules"
+        let oldRulesJSON = "{\"vietnamese_enabled\":false,\"\(removedKey)\":[{\"process_name\":\"Terminal\",\"title_pattern\":\"\",\"behavior\":\"ForceEnglish\"}]}"
+        let oldRules = oldRulesJSON.data(using: .utf8).flatMap { try? JSONDecoder().decode(MSKeyConfig.self, from: $0) }
+        XCTAssertNotNil(oldRules)
+        XCTAssertEqual(oldRules?.vietnamese_enabled, false)
+        let oldRulesReencoded = oldRules.flatMap { try? JSONEncoder().encode($0) }.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertFalse(oldRulesReencoded.contains(removedKey))
 
         let oldOsdJSON = "{\"show_switch_osd\":true,\"show_caret_osd\":true}"
         let oldOsd = oldOsdJSON.data(using: .utf8).flatMap { try? JSONDecoder().decode(MSKeyConfig.self, from: $0) }
@@ -233,18 +238,6 @@ final class MSKeyMacTests: XCTestCase {
         XCTAssertEqual(MacKeycode.toPortableVK(UInt16(kVK_F6)), 0x75)
         XCTAssertEqual(MacKeycode.toPortableVK(UInt16(kVK_ANSI_LeftBracket)), 0xDB)
         XCTAssertEqual(MacKeycode.toPortableVK(UInt16(kVK_ANSI_Semicolon)), 0xBA)
-
-        var session = AppRuleSession(initialVE: true)
-        XCTAssertEqual(session.switchApp("Terminal", behavior: .forceEnglish), false)
-        XCTAssertEqual(session.switchApp("Notes", behavior: .default), true)
-        XCTAssertNil(session.switchApp("Notes", behavior: .default))
-        session.setUserVE(false)
-        XCTAssertEqual(session.switchApp("Claude", behavior: .default), false)
-        session.setUserVE(true)
-        session.invalidateActive()
-        XCTAssertEqual(session.switchApp("Claude", behavior: .default), true)
-        XCTAssertEqual(session.switchApp("Claude", behavior: .forceEnglish), false)
-        XCTAssertEqual(session.switchApp("Claude", behavior: .default), true)
 
         let rightShiftFlags = UInt64(CGEventFlags.maskShift.rawValue) | 0x0004
         let leftShiftFlags = UInt64(CGEventFlags.maskShift.rawValue) | 0x0002
@@ -313,7 +306,7 @@ final class MSKeyMacTests: XCTestCase {
         )
     }
 
-    func testNewConfigFieldsProfilesWindowRulesAndSyncStore() throws {
+    func testNewConfigFieldsProfilesAndSyncStore() throws {
         var cfg = MSKeyConfig()
         cfg.smartCodeBypass = false
         cfg.macroTriggerTabOnly = true
@@ -326,16 +319,11 @@ final class MSKeyMacTests: XCTestCase {
         cfg.checkUpdatesOnStart = true
         cfg.activeProfile = "CustomDev"
         cfg.syncConfigPath = "/tmp/mskey-sync-test.json"
-        cfg.app_rules = [
-            AppRule(process_name: "Code", titlePattern: "*terminal*", behavior: .forceEnglish),
-            AppRule(process_name: "Code", titlePattern: "", behavior: .forceVietnamese),
-        ]
         cfg.saveCurrentAsProfile("CustomDev")
 
         let data = try JSONEncoder().encode(cfg)
         let json = try XCTUnwrap(String(data: data, encoding: .utf8))
         XCTAssertTrue(json.contains("\"hold_english_key\":\"RightShift\""))
-        XCTAssertTrue(json.contains("\"title_pattern\":\"*terminal*\""))
         XCTAssertTrue(json.contains("\"smart_code_bypass\":false"))
         XCTAssertTrue(json.contains("\"macro_trigger_tab_only\":true"))
         XCTAssertTrue(json.contains("\"quick_capslock_switch\":true"))
@@ -364,7 +352,6 @@ final class MSKeyMacTests: XCTestCase {
         XCTAssertEqual(decoded.checkUpdatesOnStart, true)
         XCTAssertEqual(decoded.activeProfile, "CustomDev")
         XCTAssertEqual(decoded.profiles.count, 1)
-        XCTAssertEqual(decoded.app_rules.first?.titlePattern, "*terminal*")
         XCTAssertEqual(decoded.syncConfigPath, "/tmp/mskey-sync-test.json")
 
         let legacy = try JSONDecoder().decode(MSKeyConfig.self, from: XCTUnwrap("{}".data(using: .utf8)))
@@ -418,10 +405,6 @@ final class MSKeyMacTests: XCTestCase {
         )
 
         var cfg = MSKeyConfig()
-        cfg.app_rules = [
-            AppRule(process_name: "Code", titlePattern: "*terminal*", behavior: .forceEnglish),
-            AppRule(process_name: "Code", titlePattern: "", behavior: .forceVietnamese),
-        ]
         cfg.macros = [
             MacroItem(shortcut: "cb", expansion: "Hi {clipboard}", enabled: true),
             MacroItem(shortcut: "tag", expansion: "<b>{cursor}</b>", enabled: true),
@@ -429,10 +412,6 @@ final class MSKeyMacTests: XCTestCase {
         let jsonData = try JSONEncoder().encode(cfg)
         let jsonStr = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
         let engine = RustEngine(configJSON: jsonStr)
-
-        XCTAssertEqual(engine.behaviorForWindow(processName: "Code", windowTitle: "zsh - Terminal"), .forceEnglish)
-        XCTAssertEqual(engine.behaviorForWindow(processName: "Code", windowTitle: "App.swift"), .forceVietnamese)
-        XCTAssertEqual(engine.behaviorForWindow(processName: "Notes", windowTitle: ""), .default)
 
         XCTAssertFalse(engine.toggleLastCommittedWord().replace)
         XCTAssertEqual(typeTelex(engine, "vieejt "), "việt ")

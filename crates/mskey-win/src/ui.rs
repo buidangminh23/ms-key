@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::dialog_convert::{capture_hotkey_dialog, show_converter_dialog};
 use crate::dialog_custom::show_custom_keymap_dialog;
 use crate::dialog_helpers::{read_window_text, scale_px, window_dpi};
-use crate::dialogs::{prompt_profile_name_dialog, show_app_rules_dialog, show_macro_dialog};
+use crate::dialogs::{prompt_profile_name_dialog, show_macro_dialog};
 use crate::platform::{is_elevated, relaunch_as_admin, save_config, sync_startup_setting, to_wide};
 use crate::state::{
     WM_APP_CONVERT_SELECTION, WM_APP_OPEN_CONVERT, WM_APP_OPEN_MAIN, WM_APP_SYNC_UI,
@@ -28,16 +28,13 @@ use crate::state::{
 };
 use crate::theme::{apply_dwm_dark_titlebar, create_ui_font, palette_for, resolve_is_dark};
 use crate::tray::{
-    ID_TRAY_ADD_LAST_ESC, ID_TRAY_APPS, ID_TRAY_CHARSET_COMP, ID_TRAY_CHARSET_TCVN,
+    ID_TRAY_ADD_LAST_ESC, ID_TRAY_CHARSET_COMP, ID_TRAY_CHARSET_TCVN,
     ID_TRAY_CHARSET_UNI, ID_TRAY_CHARSET_VNI, ID_TRAY_CHECK_UPDATE, ID_TRAY_CONVERT,
     ID_TRAY_CONVERT_SELECTION, ID_TRAY_EXIT, ID_TRAY_MACROS, ID_TRAY_PROFILE_BASE,
     ID_TRAY_PROFILE_MAX, ID_TRAY_SHOW, ID_TRAY_TOGGLE_VE, ID_TRAY_TYPE_CUSTOM, ID_TRAY_TYPE_SIMPLE,
     ID_TRAY_TYPE_TELEX, ID_TRAY_TYPE_VIQR, ID_TRAY_TYPE_VNI, TrayController, show_tray_menu,
 };
-use crate::ui_actions::{
-    add_current_app_force_english, dump_layout_report, import_evkey_tree_via_dialog,
-    open_config_directory,
-};
+use crate::ui_actions::{dump_layout_report, import_evkey_tree_via_dialog, open_config_directory};
 use crate::ui_controls::*;
 use crate::ui_paint::{
     MainWinData, ctl_color_main, draw_main_item, paint_main_window, rebuild_theme_resources,
@@ -467,10 +464,6 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
                 refresh_ui_and_tray(hwnd);
             }
         }
-        IDC_BTN_APPS | ID_TRAY_APPS => {
-            show_app_rules_dialog(hwnd);
-            refresh_ui_and_tray(hwnd);
-        }
         IDC_BTN_TRY_TYPING | crate::tray::ID_TRAY_TRY_TYPING => crate::ui_extras::show_typing_preview(hwnd),
         IDC_BTN_EXTRAS | crate::tray::ID_TRAY_EXTRAS => {
             crate::ui_extras::show_extras_dialog(hwnd);
@@ -509,24 +502,12 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
             });
             refresh_ui_and_tray(hwnd);
         }
-        IDC_BTN_ADD_CUR_EN => {
-            add_current_app_force_english();
-            let eff = with_state(|st| {
-                st.reapply_current_window_rule();
-                st.effective_vietnamese()
-            });
-            crate::ui_osd::update_caret_osd(eff);
-            refresh_ui_and_tray(hwnd);
-        }
         IDC_BTN_CAP_SWITCH | IDC_BTN_CAP_CONV | IDC_BTN_CAP_UNDO | IDC_BTN_CAP_CONV_SEL => {
             handle_capture_hotkey(hwnd, id);
         }
         IDC_BTN_IMPORT_TREE => {
             import_evkey_tree_via_dialog(hwnd);
-            let eff = with_state(|st| {
-                st.reapply_current_window_rule();
-                st.effective_vietnamese()
-            });
+            let eff = with_state(|st| st.effective_vietnamese());
             rebuild_theme_resources(hwnd);
             crate::ui_osd::update_caret_osd(eff);
             refresh_ui_and_tray(hwnd);
@@ -544,9 +525,7 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
             sync_startup_setting(def.auto_start, def.run_as_admin);
             save_config(&def);
             let eff = with_state(|st| {
-                st.user_preferred_ve = def.vietnamese_enabled;
                 st.engine.update_config(def);
-                st.reapply_current_window_rule();
                 st.effective_vietnamese()
             });
             rebuild_theme_resources(hwnd);
@@ -579,10 +558,8 @@ fn apply_profile_by_index(hwnd: HWND, idx: usize) {
     let (changed, eff) = with_state(|st| {
         let mut cfg = st.engine.config().clone();
         if MainUiCtrls::apply_combo_selection(IDC_PROFILE_COMBO, idx, &mut cfg) {
-            st.user_preferred_ve = cfg.vietnamese_enabled;
             save_config(&cfg);
             st.engine.update_config(cfg);
-            st.reapply_current_window_rule();
             (true, st.effective_vietnamese())
         } else {
             (false, st.effective_vietnamese())
@@ -700,8 +677,7 @@ fn handle_control_change(hwnd: HWND, id: usize, code: usize) {
         if let Some(idx) = combo_sel {
             if MainUiCtrls::apply_combo_selection(id, idx, &mut cfg) {
                 if id == IDC_PROFILE_COMBO {
-                    st.user_preferred_ve = cfg.vietnamese_enabled;
-                    is_theme = true;
+                            is_theme = true;
                     is_caret = true;
                 } else {
                     is_theme = id == IDC_THEME;
@@ -715,9 +691,6 @@ fn handle_control_change(hwnd: HWND, id: usize, code: usize) {
         if did_change {
             save_config(&cfg);
             st.engine.update_config(cfg);
-            if id == IDC_PROFILE_COMBO {
-                st.reapply_current_window_rule();
-            }
         }
         (did_change, is_theme, is_caret, st.effective_vietnamese())
     });

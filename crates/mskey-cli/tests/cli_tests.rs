@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mskey_core::{AppBehavior, CaseTransform, Config, ConvertEncoding, SwitchPreset, convert_with_encoding};
+use mskey_core::{CaseTransform, Config, ConvertEncoding, SwitchPreset, convert_with_encoding};
 use serde_json::Value;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -313,10 +313,7 @@ fn import_evkey_writes_valid_config_json() {
     assert!(cfg.quick_end_consonant);
     assert_eq!(cfg.switch_preset, SwitchPreset::ShiftShift);
     assert!(cfg.show_switch_osd);
-    assert_eq!(
-        cfg.behavior_for_app("Google-chrome.exe"),
-        AppBehavior::ForceVietnamese
-    );
+    assert!(!cfg_raw.contains("chrome"));
     assert_eq!(cfg.macros.len(), 1);
     assert_eq!(cfg.macros[0].shortcut, "ddn");
     assert_eq!(cfg.macros[0].expansion, "Đà Nẵng\nVN");

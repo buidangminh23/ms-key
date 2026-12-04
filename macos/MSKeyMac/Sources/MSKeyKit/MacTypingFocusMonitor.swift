@@ -5,7 +5,6 @@ import Foundation
 struct MacTypingFocus: Equatable {
     let pid: pid_t
     let appName: String
-    let windowTitle: String
     let secureField: Bool
 
     func allowsTyping(targetPID: pid_t, frontPID: pid_t?, secureInput: Bool) -> Bool {
@@ -40,8 +39,6 @@ final class MacTypingFocusMonitor {
     private var fieldSubscription = MacFocusSubscription.pending
     private var windowSubscription = MacFocusSubscription.pending
     private var warmup: Task<Void, Never>?
-    private var titleSubscription = MacFocusSubscription.pending
-    private var checkedTitleRules = false
     private let timeout: Float = 0.1
 
     init(tap: EventTapManager) {
@@ -67,8 +64,7 @@ final class MacTypingFocusMonitor {
             }
         } else if observer == nil {
             attach(app)
-        } else if !ready || fieldSubscription != .active || windowSubscription == .pending ||
-                    (tap.hasWindowTitleRules && (!checkedTitleRules || windowSubscription != .active || titleSubscription != .active)) {
+        } else if !ready || fieldSubscription != .active || windowSubscription == .pending {
             refresh()
         }
     }
@@ -85,7 +81,6 @@ final class MacTypingFocusMonitor {
         field = nil
         fieldSubscription = .pending
         windowSubscription = .pending
-        titleSubscription = .pending
         pid = nil
         ready = false
         tap.updateTypingFocus(nil, targetChanged: true)
@@ -118,10 +113,6 @@ final class MacTypingFocusMonitor {
 
     private func notified(_ sender: AXObserver, element: AXUIElement, _ notice: String) {
         guard let observer, CFEqual(sender, observer) else { return }
-        if notice == kAXTitleChangedNotification && !tap.hasWindowTitleRules {
-            checkedTitleRules = false
-            return
-        }
         if ready && ((notice == kAXFocusedUIElementChangedNotification && element == field) ||
                      (notice == kAXFocusedWindowChangedNotification && element == window)) { return }
         ready = false
@@ -140,13 +131,6 @@ final class MacTypingFocusMonitor {
         let child = value as! AXUIElement
         AXUIElementSetMessagingTimeout(child, timeout)
         return (.success, child)
-    }
-
-    private func windowTitle(_ window: AXUIElement?, status: AXError) -> String? {
-        guard let window else { return status == .noValue || status == .attributeUnsupported ? "" : nil }
-        let (error, title) = attribute(kAXTitleAttribute, of: window)
-        if error == .noValue || error == .attributeUnsupported { return "" }
-        return error == .success ? title as? String : nil
     }
 
     nonisolated static func securityWithoutField(_ status: AXError, hasWindow: Bool) -> Bool? {
@@ -172,23 +156,13 @@ final class MacTypingFocusMonitor {
         let targetChanged = fieldChanged || windowChanged
         if ready && !targetChanged && fieldSubscription == .active &&
             (fieldStatus == .cannotComplete || windowStatus == .cannotComplete) { return }
-        if windowChanged {
-            if let window { AXObserverRemoveNotification(observer, window, kAXTitleChangedNotification as CFString) }
-            window = nextWindow
-            titleSubscription = .pending
-        }
-        if titleSubscription == .pending, let nextWindow {
-            titleSubscription = subscribe(nextWindow, kAXTitleChangedNotification, observer: observer)
-        }
+        if windowChanged { window = nextWindow }
         if fieldStatus != .cannotComplete { field = nextField }
         let nextFocus: MacTypingFocus?
-        checkedTitleRules = tap.hasWindowTitleRules
-        let title = windowTitle(nextWindow, status: windowStatus)
         let security = nextField.map(MacAppDetector.secureFieldStatus) ?? Self.securityWithoutField(fieldStatus, hasWindow: nextWindow != nil)
         if let secure = security,
-           let title = title ?? (checkedTitleRules ? nil : ""),
            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-            nextFocus = MacTypingFocus(pid: pid, appName: name, windowTitle: title, secureField: secure)
+            nextFocus = MacTypingFocus(pid: pid, appName: name, secureField: secure)
         } else {
             nextFocus = nil
         }

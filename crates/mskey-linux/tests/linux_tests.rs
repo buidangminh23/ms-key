@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use mskey_core::update::{ReleaseAsset, ReleaseInfo};
 use mskey_core::{
-    AppBehavior, Config, HoldEnglishKey, HotkeyCombo, InputMethod, MacroEntry, Mechanism,
+    Config, HoldEnglishKey, HotkeyCombo, InputMethod, MacroEntry, Mechanism,
     SwitchPreset,
 };
 use mskey_linux::config_store::{
@@ -155,22 +155,22 @@ fn hotkey_tracker_ctrl_shift_alt_z_and_convert() {
 }
 
 #[test]
-fn focus_in_app_rules_and_bus_xml_parsing() {
-    let mut cfg = Config::default();
-    cfg.set_app_rule("kitty", AppBehavior::ForceEnglish);
-    cfg.set_app_rule("obs", AppBehavior::Blacklist);
-    let mut sess = IbusSession::new(cfg);
+fn focus_in_keeps_ve_and_bus_xml_parsing() {
+    let mut sess = IbusSession::new(Config::default());
 
     let ops_kitty = sess.focus_in("kitty");
-    assert!(ops_kitty.contains(&IbusOp::SyncProperties));
-    assert!(!sess.engine.config().vietnamese_enabled);
-
-    let ops_gedit = sess.focus_in("gedit");
-    assert!(ops_gedit.contains(&IbusOp::SyncProperties));
+    assert!(!ops_kitty.contains(&IbusOp::SyncProperties));
     assert!(sess.engine.config().vietnamese_enabled);
 
+    sess.set_user_vietnamese(false);
+    let ops_gedit = sess.focus_in("gedit");
+    assert!(!ops_gedit.contains(&IbusOp::SyncProperties));
+    assert!(!sess.engine.config().vietnamese_enabled);
+
+    sess.set_user_vietnamese(true);
     let _ = sess.focus_in("obs");
-    assert!(!sess.process_key('a' as u32, 0, 0).handled);
+    assert!(sess.engine.config().vietnamese_enabled);
+    assert!(sess.process_key('a' as u32, 0, 0).handled);
 
     let sample = "# IBus bus info\nIBUS_ADDRESS='unix:path=/run/user/1000/ibus.sock'\nIBUS_PID=42\n";
     assert_eq!(parse_ibus_bus_file(sample).as_deref(), Some("unix:path=/run/user/1000/ibus.sock"));
@@ -366,7 +366,7 @@ fn config_sync_path_load_and_save() {
 }
 
 #[test]
-fn window_title_parsing_and_app_rules() {
+fn window_title_parsing_and_focus_keeps_ve() {
     assert_eq!(
         parse_hypr_active_window(r#"{"class":"firefox","title":"Docs - MS Key"}"#),
         Some(ActiveWindowInfo {
@@ -392,28 +392,21 @@ fn window_title_parsing_and_app_rules() {
         Some("Pull Request #1")
     );
 
-    let mut cfg = Config {
+    let cfg = Config {
         show_caret_osd: true,
         ..Config::default()
     };
-    cfg.set_window_rule("firefox", "*GitHub*", AppBehavior::ForceEnglish);
-    cfg.set_window_rule("firefox", "*Facebook*", AppBehavior::ForceVietnamese);
-    cfg.set_window_rule("obs", "", AppBehavior::Blacklist);
-
     let mut sess = IbusSession::new(cfg);
-    let ops_gh = sess.focus_in_window("firefox", "Pull Requests - GitHub");
-    assert!(!sess.engine.config().vietnamese_enabled);
-    assert!(ops_gh.contains(&IbusOp::SyncProperties));
-    assert!(ops_gh.contains(&IbusOp::ShowCaretHud(false)));
-
-    let ops_fb = sess.focus_in_window("firefox", "News Feed - Facebook");
+    let ops_firefox = sess.focus_in("firefox");
     assert!(sess.engine.config().vietnamese_enabled);
-    assert!(ops_fb.contains(&IbusOp::SyncProperties));
-    assert!(ops_fb.contains(&IbusOp::ShowCaretHud(true)));
+    assert!(!ops_firefox.contains(&IbusOp::SyncProperties));
+    assert!(ops_firefox.contains(&IbusOp::ShowCaretHud(true)));
 
-    let ops_bl = sess.focus_in_window("obs", "OBS Studio");
-    assert!(!ops_bl.contains(&IbusOp::ShowCaretHud(true)));
-    assert!(!ops_bl.contains(&IbusOp::ShowCaretHud(false)));
+    sess.set_user_vietnamese(false);
+    let ops_obs = sess.focus_in("obs");
+    assert!(!sess.engine.config().vietnamese_enabled);
+    assert!(!ops_obs.contains(&IbusOp::SyncProperties));
+    assert!(ops_obs.contains(&IbusOp::ShowCaretHud(false)));
 }
 
 #[test]

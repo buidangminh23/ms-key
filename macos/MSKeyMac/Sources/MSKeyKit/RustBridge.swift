@@ -214,35 +214,6 @@ public final class RustEngine: @unchecked Sendable {
         return name.withCString { mskey_apply_profile(h, $0) }
     }
 
-    private func behaviorKind(forCode code: UInt8) -> AppBehaviorKind {
-        switch code {
-        case 1: return .forceEnglish
-        case 2: return .forceVietnamese
-        case 3: return .blacklist
-        default: return .default
-        }
-    }
-
-    public func behavior(for appName: String) -> AppBehaviorKind {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let h = handle else { return .default }
-        let code = appName.withCString { mskey_behavior_for_app(h, $0) }
-        return behaviorKind(forCode: code)
-    }
-
-    public func behaviorForWindow(processName: String, windowTitle: String) -> AppBehaviorKind {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let h = handle else { return .default }
-        let code = processName.withCString { procPtr in
-            windowTitle.withCString { titlePtr in
-                mskey_behavior_for_window(h, procPtr, titlePtr)
-            }
-        }
-        return behaviorKind(forCode: code)
-    }
-
     public static func convertText(_ input: String, from: CharsetKind, to: CharsetKind, caseMode: UInt8 = 0) -> String {
         input.withCString { ptr in
             guard let out = mskey_convert_text(ptr, from.ffiCode, to.ffiCode, caseMode) else {

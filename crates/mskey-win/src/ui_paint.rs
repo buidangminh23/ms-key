@@ -161,7 +161,6 @@ pub fn paint_main_window(hwnd: HWND) {
         _ => {
             panel(20, 224, 600, 332);
             panel(20, 344, 600, 444);
-            panel(20, 456, 600, 564);
         }
     }
     fill_solid(hdc, &rect(20, 576, 620, 577), pal.border);
@@ -275,10 +274,8 @@ pub fn ctl_color_main(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             | IDC_LBL_CONV_SEL_HOTKEY
             | IDC_LBL_THEME
             | IDC_LBL_SYNC_PATH
-            | IDC_LBL_CUR_APP
-            | IDC_LBL_APP_HINT
     );
-    let fg = if matches!(id, IDC_LBL_FOOTER_VER | IDC_LBL_ACTIVE_APP | IDC_LBL_PROFILE | IDC_LBL_SUGGEST_TIP | IDC_LBL_APP_HINT) {
+    let fg = if matches!(id, IDC_LBL_FOOTER_VER | IDC_LBL_ACTIVE_APP | IDC_LBL_PROFILE | IDC_LBL_SUGGEST_TIP) {
         pal.subtle_text
     } else {
         pal.text
