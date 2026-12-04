@@ -2,6 +2,18 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.14] - 2026-12-04
+
+### Removed
+
+- **Per-app V/E rules** ("Danh sách ứng dụng": Always English, Always Vietnamese, Ignore). Switching windows or apps no longer changes the Vietnamese/English mode on Windows, macOS or Linux; it only changes when you switch it yourself with the hotkey, the tray or menu bar icon, or the settings window. The rules list, the "Quy tắc theo ứng dụng" settings section, the "Thêm app vào Tiếng Anh" button and the tray menu item are gone. Existing `app_rules` entries in `config.json` are ignored and dropped the next time the settings are saved. MS Key also no longer watches window titles.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.14/install-macos.sh | bash
+```
+
 ## [0.2.13] - 2026-11-22
 
 ### Fixed
