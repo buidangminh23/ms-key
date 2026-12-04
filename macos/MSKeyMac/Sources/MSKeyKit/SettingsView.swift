@@ -40,8 +40,6 @@ public struct SettingsView: View {
                 MacroManagerView(store: store)
             case .customKeymap:
                 CustomKeymapView(store: store)
-            case .appRules:
-                AppRulesView(store: store)
             case .converter:
                 ConverterView(store: store)
             case .sandbox:

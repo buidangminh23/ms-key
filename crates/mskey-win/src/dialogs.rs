@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ptr;
 
-use mskey_core::{AppBehavior, AppRule, MacroEntry};
+use mskey_core::MacroEntry;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HFONT, PAINTSTRUCT,
@@ -14,11 +14,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialog_helpers::{
-    combo_index, create_modal_window, current_palette, handle_ctl_color, handle_draw_combo_or_btn,
-    make_child, make_combo, make_edit, make_owner_button, read_window_text, register_tool_class,
-    reset_combo_items, run_modal_loop, scale_px, set_cue_banner, window_dpi, write_window_text,
+    create_modal_window, current_palette, handle_ctl_color, handle_draw_combo_or_btn, make_child,
+    make_edit, make_owner_button, read_window_text, register_tool_class, run_modal_loop, scale_px,
+    set_cue_banner, window_dpi, write_window_text,
 };
-use crate::platform::{enumerate_running_windows, save_config, to_wide};
+use crate::platform::{save_config, to_wide};
 use crate::state::with_state;
 use crate::theme::{create_ui_font, fill_solid};
 
@@ -33,7 +33,6 @@ const ID_MAC_IMPORT: usize = 6308;
 const ID_MAC_EXPORT: usize = 6309;
 const ID_MAC_SEARCH: usize = 6310;
 const LBN_SELCHANGE_CODE: usize = 1;
-const CBN_SELCHANGE_CODE: usize = 1;
 const EN_CHANGE_CODE: usize = 0x0300;
 
 #[derive(Clone, Copy)]
@@ -50,8 +49,6 @@ struct MacroDlg {
 thread_local! {
     static MACRO_STATE: RefCell<Option<MacroDlg>> = const { RefCell::new(None) };
     static MACRO_FILTER_IDX: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static APP_STATE: RefCell<Option<AppDlg>> = const { RefCell::new(None) };
-    static APP_WINDOWS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static PROF_STATE: RefCell<Option<ProfileDlg>> = const { RefCell::new(None) };
     static PROF_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -305,254 +302,6 @@ unsafe extern "system" fn macro_wnd_proc(
         }
         WM_DESTROY => {
             if let Some(st) = MACRO_STATE.with(|c| c.borrow_mut().take()) {
-                unsafe {
-                    DeleteObject(st.font);
-                    DeleteObject(st.bg_br);
-                    DeleteObject(st.in_br);
-                }
-            }
-            0
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-const ID_APP_LIST: usize = 6401;
-const ID_APP_NAME: usize = 6402;
-const ID_APP_MODE: usize = 6403;
-const ID_APP_ADD: usize = 6404;
-const ID_APP_DEL: usize = 6405;
-const ID_APP_CLOSE: usize = 6406;
-const ID_APP_TITLE: usize = 6407;
-const ID_APP_WINDOWS: usize = 6408;
-const ID_APP_REFRESH: usize = 6409;
-
-#[derive(Clone, Copy)]
-struct AppDlg {
-    font: HFONT,
-    bg_br: HBRUSH,
-    in_br: HBRUSH,
-    list: HWND,
-    name_edit: HWND,
-    title_edit: HWND,
-    mode_cb: HWND,
-    win_cb: HWND,
-}
-
-pub fn show_app_rules_dialog(parent: HWND) {
-    register_tool_class("MSKeyAppsDlg", app_wnd_proc);
-    let modal = create_modal_window(parent, "MSKeyAppsDlg", "Danh sách ứng dụng thông minh", 560, 432);
-    run_modal_loop(parent, modal);
-}
-
-fn reload_running_windows_combo(win_cb: HWND) {
-    let windows = enumerate_running_windows();
-    let mut labels = Vec::with_capacity(windows.len() + 1);
-    labels.push("— Chọn từ cửa sổ đang chạy —".to_string());
-    for (proc_name, title) in &windows {
-        let short_title: String = title.chars().take(48).collect();
-        let ellipsis = if title.chars().count() > 48 { "..." } else { "" };
-        labels.push(format!("{proc_name} — {short_title}{ellipsis}"));
-    }
-    APP_WINDOWS.with(|w| *w.borrow_mut() = windows);
-    reset_combo_items(win_cb, &labels, 0);
-}
-
-fn reload_app_list(list: HWND) {
-    unsafe {
-        SendMessageW(list, LB_RESETCONTENT, 0, 0);
-        with_state(|st| {
-            for r in &st.engine.config().app_rules {
-                let tag = match r.behavior {
-                    AppBehavior::ForceEnglish => "Luôn Tiếng Anh (E)",
-                    AppBehavior::ForceVietnamese => "Luôn Tiếng Việt (V)",
-                    AppBehavior::Blacklist => "Bỏ qua (Blacklist)",
-                    AppBehavior::Default => "Mặc định",
-                };
-                let line = if r.title_pattern.trim().is_empty() {
-                    format!("{}  —  {}", r.process_name, tag)
-                } else {
-                    format!("{} [{}]  —  {}", r.process_name, r.title_pattern, tag)
-                };
-                let w = to_wide(&line);
-                SendMessageW(list, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
-            }
-        });
-    }
-}
-
-fn handle_app_command(hwnd: HWND, id: usize, code: usize, st: AppDlg) {
-    match id {
-        ID_APP_REFRESH => {
-            reload_running_windows_combo(st.win_cb);
-        }
-        ID_APP_WINDOWS if code == CBN_SELCHANGE_CODE => {
-            let sel = combo_index(st.win_cb);
-            if sel > 0 {
-                APP_WINDOWS.with(|w| {
-                    if let Some((proc_name, title)) = w.borrow().get(sel - 1) {
-                        write_window_text(st.name_edit, proc_name);
-                        write_window_text(st.title_edit, title);
-                    }
-                });
-            }
-        }
-        ID_APP_LIST if code == LBN_SELCHANGE_CODE => {
-            let sel = unsafe { SendMessageW(st.list, LB_GETCURSEL, 0, 0) };
-            if sel >= 0 {
-                with_state(|app| {
-                    if let Some(rule) = app.engine.config().app_rules.get(sel as usize) {
-                        write_window_text(st.name_edit, &rule.process_name);
-                        write_window_text(st.title_edit, &rule.title_pattern);
-                        let mode_idx = match rule.behavior {
-                            AppBehavior::ForceVietnamese => 1,
-                            AppBehavior::Blacklist => 2,
-                            _ => 0,
-                        };
-                        unsafe {
-                            SendMessageW(
-                                st.mode_cb,
-                                windows_sys::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
-                                mode_idx,
-                                0,
-                            );
-                        }
-                    }
-                });
-            }
-        }
-        ID_APP_ADD => {
-            let name = read_window_text(st.name_edit).trim().to_string();
-            let title_pat = read_window_text(st.title_edit).trim().to_string();
-            if !name.is_empty() || !title_pat.is_empty() {
-                let b = match combo_index(st.mode_cb) {
-                    1 => AppBehavior::ForceVietnamese,
-                    2 => AppBehavior::Blacklist,
-                    _ => AppBehavior::ForceEnglish,
-                };
-                with_state(|app| {
-                    let mut cfg = app.engine.config().clone();
-                    cfg.set_window_rule(&name, &title_pat, b);
-                    save_config(&cfg);
-                    app.engine.update_config(cfg);
-                    app.reapply_current_window_rule();
-                });
-                reload_app_list(st.list);
-            }
-        }
-        ID_APP_DEL => {
-            let sel = unsafe { SendMessageW(st.list, LB_GETCURSEL, 0, 0) };
-            if sel >= 0 {
-                with_state(|app| {
-                    let mut cfg = app.engine.config().clone();
-                    if (sel as usize) < cfg.app_rules.len() {
-                        let _: AppRule = cfg.app_rules.remove(sel as usize);
-                        save_config(&cfg);
-                        app.engine.update_config(cfg);
-                        app.reapply_current_window_rule();
-                    }
-                });
-                reload_app_list(st.list);
-            }
-        }
-        ID_APP_CLOSE => unsafe {
-            DestroyWindow(hwnd);
-        },
-        _ => {}
-    }
-}
-
-unsafe extern "system" fn app_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let pal = current_palette();
-    match msg {
-        WM_CREATE => {
-            let dpi = window_dpi(hwnd);
-            let font = create_ui_font(scale_px(14, dpi), false);
-            let bg_br = unsafe { CreateSolidBrush(pal.card_bg) };
-            let in_br = unsafe { CreateSolidBrush(pal.input_bg) };
-            let (fg_now, fg_title) = with_state(|st| (st.fg_process.clone(), st.fg_title.clone()));
-            make_child(hwnd, "STATIC", "Cửa sổ đang mở (chọn để điền nhanh)", 0, 16, 14, 340, 22, 0, font, dpi);
-            let win_cb = make_combo(hwnd, 16, 38, 440, 28, ID_APP_WINDOWS, &[], 0, font, dpi);
-            make_owner_button(hwnd, "Làm mới", 464, 38, 80, 28, ID_APP_REFRESH, font, dpi);
-            reload_running_windows_combo(win_cb);
-            make_child(hwnd, "STATIC", "Tiến trình (hỗ trợ *)", 0, 16, 74, 148, 22, 0, font, dpi);
-            let name_edit = make_edit(hwnd, &fg_now, 16, 98, 148, 28, ID_APP_NAME, false, font, dpi);
-            set_cue_banner(name_edit, "vd: chrome.exe");
-            make_child(hwnd, "STATIC", "Tiêu đề cửa sổ (hỗ trợ *)", 0, 172, 74, 196, 22, 0, font, dpi);
-            let title_edit = make_edit(hwnd, &fg_title, 172, 98, 196, 28, ID_APP_TITLE, false, font, dpi);
-            set_cue_banner(title_edit, "vd: *GitHub* (trống = mọi tiêu đề)");
-            make_child(hwnd, "STATIC", "Quy tắc", 0, 376, 74, 120, 22, 0, font, dpi);
-            let modes = &["Luôn Tiếng Anh (E)", "Luôn Tiếng Việt (V)", "Bỏ qua (Blacklist)"];
-            let mode_cb = make_combo(hwnd, 376, 98, 168, 28, ID_APP_MODE, modes, 0, font, dpi);
-            make_owner_button(hwnd, "Lưu quy tắc", 16, 136, 136, 30, ID_APP_ADD, font, dpi);
-            make_owner_button(hwnd, "Xóa mục chọn", 160, 136, 136, 30, ID_APP_DEL, font, dpi);
-            make_owner_button(hwnd, "Đóng", 460, 136, 84, 30, ID_APP_CLOSE, font, dpi);
-            let list = make_child(
-                hwnd,
-                "LISTBOX",
-                "",
-                (LBS_NOTIFY as u32) | WS_BORDER | WS_VSCROLL | WS_TABSTOP,
-                16,
-                176,
-                528,
-                240,
-                ID_APP_LIST,
-                font,
-                dpi,
-            );
-            reload_app_list(list);
-            APP_STATE.with(|c| {
-                *c.borrow_mut() = Some(AppDlg {
-                    font,
-                    bg_br,
-                    in_br,
-                    list,
-                    name_edit,
-                    title_edit,
-                    mode_cb,
-                    win_cb,
-                });
-            });
-            0
-        }
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let mut rc: RECT = unsafe { std::mem::zeroed() };
-            unsafe { GetClientRect(hwnd, &mut rc) };
-            fill_solid(hdc, &rc, pal.card_bg);
-            unsafe { EndPaint(hwnd, &ps) };
-            0
-        }
-        WM_DRAWITEM => {
-            let font = APP_STATE.with(|c| c.borrow().map(|s| s.font).unwrap_or(ptr::null_mut()));
-            handle_draw_combo_or_btn(lparam, &[ID_APP_ADD as u32], pal, font).unwrap_or(0)
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let (b1, b2) = APP_STATE.with(|c| {
-                c.borrow().map(|s| (s.bg_br, s.in_br)).unwrap_or((ptr::null_mut(), ptr::null_mut()))
-            });
-            handle_ctl_color(msg, wparam as _, pal, b1, b2)
-        }
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let code = (wparam >> 16) & 0xFFFF;
-            if let Some(st) = APP_STATE.with(|c| *c.borrow()) {
-                handle_app_command(hwnd, id, code, st);
-            }
-            0
-        }
-        WM_CLOSE => {
-            unsafe { DestroyWindow(hwnd) };
-            0
-        }
-        WM_DESTROY => {
-            if let Some(st) = APP_STATE.with(|c| c.borrow_mut().take()) {
                 unsafe {
                     DeleteObject(st.font);
                     DeleteObject(st.bg_br);

@@ -174,8 +174,8 @@ pub fn hide_caret_osd() {
 }
 
 pub fn update_caret_osd(vietnamese: bool) {
-    let (enabled, blacklisted) = with_state(|st| (st.engine.config().show_caret_osd, st.is_blacklisted()));
-    if !enabled || blacklisted {
+    let enabled = with_state(|st| st.engine.config().show_caret_osd);
+    if !enabled {
         hide_caret_osd();
         return;
     }

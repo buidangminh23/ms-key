@@ -20,7 +20,7 @@ public final class EventTapManager: @unchecked Sendable {
     private var config: MSKeyConfig
     private var effectiveVE: Bool
     private var hotkeys = MacHotkeyTracker()
-    private var session: AppRuleSession
+    private var activeApp = ""
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var tapRunLoop: CFRunLoop?
@@ -40,7 +40,6 @@ public final class EventTapManager: @unchecked Sendable {
         self.rust = rust
         self.config = config
         self.effectiveVE = config.vietnamese_enabled
-        self.session = AppRuleSession(initialVE: config.vietnamese_enabled)
     }
 
     public static func hasAccessibilityPermission(prompt: Bool) -> Bool {
@@ -209,8 +208,7 @@ public final class EventTapManager: @unchecked Sendable {
         rust.setTemporaryEnglish(false)
         bufferActive = false
         hotkeys.reset()
-        session.invalidateActive()
-        session.setUserVE(cfg.vietnamese_enabled)
+        activeApp = ""
         lock.unlock()
     }
 
@@ -235,35 +233,24 @@ public final class EventTapManager: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func notifyAppActivated(_ appName: String, windowTitle: String = "") {
+    public func notifyAppActivated(_ appName: String) {
         lock.lock()
-        let sync = applyWindowCheckInsideLock(appName: appName, windowTitle: windowTitle)
+        let sync = applyActiveAppInsideLock(appName: appName)
         lock.unlock()
         if let sync {
             onSyncUI?(sync.0, sync.1, false)
         }
     }
 
-    private func applyWindowCheckInsideLock(appName: String, windowTitle: String) -> (Bool, String)? {
+    private func applyActiveAppInsideLock(appName: String) -> (Bool, String)? {
         let normApp = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normApp.isEmpty else { return nil }
-        let behavior = rust.behaviorForWindow(processName: appName, windowTitle: windowTitle)
-        let sameApp = (normApp == session.activeApp)
-        if sameApp && behavior == session.activeBehavior {
-            return nil
-        }
-        let switched = session.switchApp(appName, behavior: behavior)
-        if let nextVE = switched {
-            effectiveVE = nextVE
-            rust.setEnabled(nextVE)
-        }
+        guard !normApp.isEmpty, normApp != activeApp else { return nil }
+        activeApp = normApp
         rust.resetAll()
         rust.setTemporaryEnglish(false)
         bufferActive = false
-        if !sameApp {
-            hotkeys.reset()
-        }
-        return (effectiveVE, session.activeApp)
+        hotkeys.reset()
+        return (effectiveVE, activeApp)
     }
 
     private func makeSendOptionsInsideLock(activeApp: String) -> SendOptions {
@@ -474,15 +461,15 @@ public final class EventTapManager: @unchecked Sendable {
             Task { @MainActor in SelectionActionPanel.shared.cancel() }
         }
 
-        let detected = MacAppDetector.frontmostAppAndWindowTitle()
+        let detectedApp = MacAppDetector.frontmostAppIdentifier()
 
         lock.lock()
         if let holdState = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: nil) {
             rust.setTemporaryEnglish(holdState)
         }
         var pendingAppSync: (Bool, String)?
-        if !detected.appName.isEmpty {
-            pendingAppSync = applyWindowCheckInsideLock(appName: detected.appName, windowTitle: detected.windowTitle)
+        if !detectedApp.isEmpty {
+            pendingAppSync = applyActiveAppInsideLock(appName: detectedApp)
         }
         let sig = hotkeys.handleKeyDown(
             preset: config.switch_preset,
@@ -523,7 +510,7 @@ public final class EventTapManager: @unchecked Sendable {
             let undoAct = rust.toggleLastCommittedWord()
             if undoAct.replace {
                 bufferActive = false
-                let undoOpts = makeSendOptionsInsideLock(activeApp: session.activeApp)
+                let undoOpts = makeSendOptionsInsideLock(activeApp: activeApp)
                 lock.unlock()
                 if let s = pendingAppSync {
                     DispatchQueue.main.async { self.onSyncUI?(s.0, s.1, false) }
@@ -537,10 +524,9 @@ public final class EventTapManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        let activeApp = session.activeApp
         let modMask = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
         let hasAccelMod = (flags & modMask) != 0
-        if sandboxFocused || hasAccelMod || session.activeBehavior == .blacklist {
+        if sandboxFocused || hasAccelMod {
             if hasAccelMod {
                 rust.resetWord()
                 bufferActive = false
@@ -634,12 +620,11 @@ public final class EventTapManager: @unchecked Sendable {
         let next = !effectiveVE
         effectiveVE = next
         config.vietnamese_enabled = next
-        session.setUserVE(next)
         rust.setEnabled(next)
         rust.resetAll()
         rust.setTemporaryEnglish(false)
         bufferActive = false
-        return (next, session.activeApp, config.beep_on_switch)
+        return (next, activeApp, config.beep_on_switch)
     }
 
     private func dispatchSyncUI(ve: Bool, app: String, beep: Bool, userInitiated: Bool) {

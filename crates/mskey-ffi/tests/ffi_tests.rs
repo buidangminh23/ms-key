@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 
 use mskey_ffi::{
-    mskey_apply_profile, mskey_behavior_for_app, mskey_behavior_for_window, mskey_convert_text,
+    mskey_apply_profile, mskey_convert_text,
     mskey_convert_with_encoding, mskey_create, mskey_default_config_json, mskey_destroy,
     mskey_detect_charset, mskey_format_macro_text, mskey_free_action, mskey_free_string,
     mskey_get_config_json, mskey_hydrate_word, mskey_import_evkey_tree, mskey_is_active_delimiter,
@@ -56,14 +56,11 @@ fn ffi_lifecycle_typing_and_converter() {
         assert!(!mskey_is_enabled(handle));
         mskey_reset_all(handle);
 
-        let tree = CString::new("blacklist{\nTerminal.app\n}\n").unwrap();
+        let tree = CString::new("setting{\nQTelex=1\n}\n").unwrap();
         let cfg_ptr = mskey_import_evkey_tree(tree.as_ptr());
         assert!(!cfg_ptr.is_null());
         assert!(mskey_set_config_json(handle, cfg_ptr));
         mskey_free_string(cfg_ptr);
-
-        let app = CString::new("Terminal.app").unwrap();
-        assert_eq!(mskey_behavior_for_app(handle, app.as_ptr()), 3);
 
         let fetched = mskey_get_config_json(handle);
         assert!(!fetched.is_null());
@@ -131,11 +128,6 @@ fn ffi_lifecycle_typing_and_converter() {
         mskey_free_string(last_dict);
         let sp = mskey_process_key(h2, ' ' as u32);
         mskey_free_action(sp);
-        let _ = mskey_behavior_for_window(
-            h2,
-            CString::new("code.exe").unwrap().as_ptr(),
-            CString::new("Terminal").unwrap().as_ptr(),
-        );
         for ch in "tooi ".chars() {
             let a = mskey_process_key(h2, ch as u32);
             mskey_free_action(a);

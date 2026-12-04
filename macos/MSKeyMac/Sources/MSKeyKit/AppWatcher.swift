@@ -3,22 +3,8 @@ import ApplicationServices
 import Carbon
 import Foundation
 
-public struct RunningWindowInfo: Identifiable, Hashable, Sendable {
-    public let id: String
-    public let processName: String
-    public let windowTitle: String
-    public let bundleIdentifier: String
-
-    public init(processName: String, windowTitle: String, bundleIdentifier: String) {
-        self.processName = processName
-        self.windowTitle = windowTitle
-        self.bundleIdentifier = bundleIdentifier
-        self.id = "\(processName.lowercased())\u{001F}\(windowTitle.lowercased())\u{001F}\(bundleIdentifier)"
-    }
-}
-
 public enum MacAppDetector {
-    public static func frontmostAppAndWindowTitle() -> (appName: String, windowTitle: String) {
+    public static func frontmostAppIdentifier() -> String {
         if AXIsProcessTrusted() {
             let sys = AXUIElementCreateSystemWide()
             var focusedRef: CFTypeRef?
@@ -28,68 +14,14 @@ public enum MacAppDetector {
                 var pid: pid_t = 0
                 if AXUIElementGetPid(axApp, &pid) == .success,
                    let running = NSRunningApplication(processIdentifier: pid) {
-                    return (canonicalName(for: running), focusedWindowTitle(of: axApp))
+                    return canonicalName(for: running)
                 }
             }
         }
         if let app = NSWorkspace.shared.frontmostApplication {
-            let title = AXIsProcessTrusted()
-                ? focusedWindowTitle(of: AXUIElementCreateApplication(app.processIdentifier))
-                : ""
-            return (canonicalName(for: app), title)
+            return canonicalName(for: app)
         }
-        return ("", "")
-    }
-
-    public static func frontmostAppIdentifier() -> String {
-        frontmostAppAndWindowTitle().appName
-    }
-
-    public static func focusedWindowTitle(of axApp: AXUIElement) -> String {
-        guard AXIsProcessTrusted() else { return "" }
-        var windowRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
-              let win = windowRef else {
-            return ""
-        }
-        let axWindow = win as! AXUIElement
-        var titleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success,
-              let title = titleRef as? String else {
-            return ""
-        }
-        return title
-    }
-
-    public static func listRunningWindows() -> [RunningWindowInfo] {
-        let selfBundle = Bundle.main.bundleIdentifier
-        let axTrusted = AXIsProcessTrusted()
-        var seen = Set<String>()
-        var results: [RunningWindowInfo] = []
-        for app in NSWorkspace.shared.runningApplications {
-            guard app.activationPolicy == .regular else { continue }
-            if let selfBundle, app.bundleIdentifier == selfBundle { continue }
-            let proc = canonicalName(for: app).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !proc.isEmpty else { continue }
-            let title = axTrusted
-                ? focusedWindowTitle(of: AXUIElementCreateApplication(app.processIdentifier)).trimmingCharacters(in: .whitespacesAndNewlines)
-                : ""
-            let dedupeKey = "\(proc.lowercased())\u{001F}\(title.lowercased())"
-            if seen.insert(dedupeKey).inserted {
-                results.append(RunningWindowInfo(
-                    processName: proc,
-                    windowTitle: title,
-                    bundleIdentifier: app.bundleIdentifier ?? ""
-                ))
-            }
-        }
-        results.sort {
-            let lhs = $0.processName.lowercased()
-            let rhs = $1.processName.lowercased()
-            if lhs != rhs { return lhs < rhs }
-            return $0.windowTitle.lowercased() < $1.windowTitle.lowercased()
-        }
-        return results
+        return ""
     }
 
     public static func surroundingWordBeforeCaret(maxChars: Int = 32) -> String? {
@@ -567,42 +499,5 @@ public struct MacHotkeyTracker: Sendable {
             && alt == combo.alt
             && cmd == combo.win_cmd
             && vk == combo.key_code
-    }
-}
-
-public struct AppRuleSession: Sendable {
-    public private(set) var userPreferredVE: Bool
-    public private(set) var activeApp: String = ""
-    public private(set) var activeBehavior: AppBehaviorKind = .default
-
-    public init(initialVE: Bool) {
-        self.userPreferredVE = initialVE
-    }
-
-    public mutating func setUserVE(_ enabled: Bool) {
-        userPreferredVE = enabled
-    }
-
-    public mutating func invalidateActive() {
-        activeApp = ""
-        activeBehavior = .default
-    }
-
-    public mutating func switchApp(_ appName: String, behavior: AppBehaviorKind) -> Bool? {
-        let key = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !key.isEmpty else { return nil }
-        if key == activeApp && behavior == activeBehavior {
-            return nil
-        }
-        activeApp = key
-        activeBehavior = behavior
-        switch behavior {
-        case .forceEnglish, .blacklist:
-            return false
-        case .forceVietnamese:
-            return true
-        case .default:
-            return userPreferredVE
-        }
     }
 }

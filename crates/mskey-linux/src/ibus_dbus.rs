@@ -390,7 +390,7 @@ fn dispatch_non_key_method(
                 let st = b.as_mut().expect("daemon state");
                 st.active_path = path.to_string();
                 st.session.set_us_layout(us);
-                st.session.focus_in_window(&info.app, &info.title)
+                st.session.focus_in(&info.app)
             });
             for op in ops {
                 apply_dbus_op(conn, path, op);

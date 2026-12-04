@@ -174,19 +174,6 @@ public struct SettingsTabsView: View {
                 }
             }
 
-            SettingsSection("Quy tắc V/E theo ứng dụng") {
-                let activeApp = store.lastActiveApp.isEmpty ? "Chưa xác định" : store.lastActiveApp
-                Text("Ứng dụng gần nhất: \(activeApp)")
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help(activeApp)
-                HStack(spacing: 8) {
-                    Button("Danh sách ứng dụng…") { store.openSheet(.appRules) }
-                    Button("Thêm ứng dụng vào Tiếng Anh") { store.addLastAppForceEnglish() }
-                        .disabled(store.lastActiveApp.isEmpty)
-                }
-            }
-
             SettingsSection("Đồng bộ & cập nhật") {
                 HStack(spacing: 8) {
                     Text("Tệp đồng bộ")

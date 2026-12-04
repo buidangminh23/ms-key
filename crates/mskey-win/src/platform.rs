@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::env;
 use std::ffi::c_void;
 use std::fs;
@@ -10,7 +9,7 @@ use std::ptr;
 use std::time::Duration;
 
 use mskey_core::Config;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
@@ -34,8 +33,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetWindowThreadProcessId, PostMessageW, SW_SHOWNORMAL,
 };
 
 use crate::state::WM_APP_OPEN_MAIN;
@@ -491,23 +490,10 @@ fn process_name_from_pid(pid: u32) -> String {
     String::new()
 }
 
-pub fn query_window_title(hwnd: HWND) -> String {
-    if hwnd.is_null() {
-        return String::new();
-    }
-    let mut buf = [0u16; 512];
-    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    if len > 0 {
-        from_wide_slice(&buf[..len as usize])
-    } else {
-        String::new()
-    }
-}
-
-pub fn query_foreground_info() -> (HWND, String, String, String, bool) {
+pub fn query_foreground_info() -> (HWND, String, String, bool) {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
-        return (ptr::null_mut(), String::new(), String::new(), String::new(), true);
+        return (ptr::null_mut(), String::new(), String::new(), true);
     }
     let mut pid = 0u32;
     let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -525,52 +511,7 @@ pub fn query_foreground_info() -> (HWND, String, String, String, bool) {
     };
 
     let proc_name = process_name_from_pid(pid);
-    let title = query_window_title(hwnd);
-    (hwnd, proc_name, class_name, title, is_latin_us)
-}
-
-unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
-    if unsafe { IsWindowVisible(hwnd) } == 0 {
-        return 1;
-    }
-    let title = query_window_title(hwnd);
-    if title.trim().is_empty() {
-        return 1;
-    }
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut pid);
-    }
-    let proc_name = process_name_from_pid(pid);
-    if !proc_name.is_empty() && lparam != 0 {
-        let out = unsafe { &mut *(lparam as *mut Vec<(String, String)>) };
-        out.push((proc_name, title));
-    }
-    1
-}
-
-pub fn enumerate_running_windows() -> Vec<(String, String)> {
-    let mut raw = Vec::<(String, String)>::new();
-    unsafe {
-        EnumWindows(
-            Some(enum_windows_proc),
-            (&mut raw as *mut Vec<(String, String)>) as LPARAM,
-        );
-    }
-    let mut seen = HashSet::new();
-    let mut list = Vec::with_capacity(raw.len());
-    for (proc_name, title) in raw {
-        let key = (proc_name.to_ascii_lowercase(), title.clone());
-        if seen.insert(key) {
-            list.push((proc_name, title));
-        }
-    }
-    list.sort_by(|a, b| {
-        a.0.to_ascii_lowercase()
-            .cmp(&b.0.to_ascii_lowercase())
-            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
-    });
-    list
+    (hwnd, proc_name, class_name, is_latin_us)
 }
 
 pub fn read_clipboard_text() -> Option<String> {

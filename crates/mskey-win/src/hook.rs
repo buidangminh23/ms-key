@@ -23,14 +23,13 @@ use crate::hook_send::{
     convert_clipboard_now, dispatch_payload, forward_typing_key, output_pending, send_capslock_tap,
 };
 use crate::platform::{
-    play_switch_beep, query_foreground_info, query_window_title, save_config,
+    play_switch_beep, query_foreground_info, save_config,
 };
 use crate::state::{
     AppState, WM_APP_CONVERT_SELECTION, WM_APP_SYNC_UI, WM_APP_UPDATE_CARET_OSD, with_state,
 };
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
-const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 
@@ -62,7 +61,6 @@ pub struct HookGuard {
     kb_hook: HHOOK,
     mouse_hook: HHOOK,
     win_event: HWINEVENTHOOK,
-    name_event: HWINEVENTHOOK,
 }
 
 impl Drop for HookGuard {
@@ -76,9 +74,6 @@ impl Drop for HookGuard {
             }
             if !self.win_event.is_null() {
                 UnhookWinEvent(self.win_event);
-            }
-            if !self.name_event.is_null() {
-                UnhookWinEvent(self.name_event);
             }
         }
     }
@@ -100,23 +95,11 @@ pub fn install_hooks() -> HookGuard {
             flags,
         )
     };
-    let name_event = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_NAMECHANGE,
-            EVENT_OBJECT_NAMECHANGE,
-            ptr::null_mut(),
-            Some(win_event_proc),
-            0,
-            0,
-            flags,
-        )
-    };
     refresh_foreground();
     HookGuard {
         kb_hook,
         mouse_hook,
         win_event,
-        name_event,
     }
 }
 
@@ -134,74 +117,34 @@ fn post_caret_osd_if_enabled(hwnd: HWND, is_vi: bool, force_show: bool, caret_en
 }
 
 fn refresh_foreground() {
-    let (hwnd, proc_name, class_name, title, is_us) = query_foreground_info();
+    let (hwnd, proc_name, class_name, is_us) = query_foreground_info();
     crate::uia::reset_cached();
     if let Ok(mut caps) = CAPS_TAP.lock() {
         caps.reset();
     }
-    let (notify_hw, changed_ve, is_vi, caret_on) = with_state(|st| {
-        let before_active = st.effective_vietnamese();
-        let before_blacklisted = st.is_blacklisted();
+    let (notify_hw, is_vi, caret_on) = with_state(|st| {
         st.engine.set_temporary_english(false);
-        st.update_foreground(hwnd as usize, proc_name, class_name, title, is_us);
-        let after_active = st.effective_vietnamese();
-        let after_blacklisted = st.is_blacklisted();
+        st.update_foreground(hwnd as usize, proc_name, class_name, is_us);
         (
             st.main_window(),
-            after_active != before_active || after_blacklisted != before_blacklisted,
-            after_active,
+            st.effective_vietnamese(),
             st.engine.config().show_caret_osd,
         )
     });
     if !notify_hw.is_null() {
-        if changed_ve {
-            unsafe {
-                PostMessageW(notify_hw, WM_APP_SYNC_UI, 0, 0);
-            }
-        }
         post_caret_osd_if_enabled(notify_hw, is_vi, false, caret_on);
     }
 }
 
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
     _thread: u32,
     _time: u32,
 ) {
-    if event == EVENT_OBJECT_NAMECHANGE {
-        if id_object != 0 || id_child != 0 || hwnd.is_null() {
-            return;
-        }
-        let fg = unsafe { GetForegroundWindow() };
-        if hwnd != fg {
-            return;
-        }
-        let title = query_window_title(hwnd);
-        let notify = with_state(|st| {
-            if st.fg_hwnd == hwnd as usize && st.update_foreground_title(title) {
-                Some((
-                    st.main_window(),
-                    st.effective_vietnamese(),
-                    st.engine.config().show_caret_osd,
-                ))
-            } else {
-                None
-            }
-        });
-        if let Some((hw, is_vi, caret_on)) = notify
-            && !hw.is_null()
-        {
-            unsafe {
-                PostMessageW(hw, WM_APP_SYNC_UI, 0, 0);
-            }
-            post_caret_osd_if_enabled(hw, is_vi, false, caret_on);
-        }
-        return;
-    }
     refresh_foreground();
 }
 
@@ -661,7 +604,7 @@ fn dispatch_typing_key(st: &mut AppState, vk: u16, scan: u32, focus: HWND) -> Ke
     } else {
         true
     };
-    if st.is_blacklisted() || (cfg.disable_on_non_us_layout && !us_layout) {
+    if cfg.disable_on_non_us_layout && !us_layout {
         return KeyDecision::Pass;
     }
     if st.ctrl_down || st.alt_down || st.win_down {

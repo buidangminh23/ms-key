@@ -1,5 +1,5 @@
 
-use mskey_core::{AppBehavior, Config, Engine, EngineAction, Mechanism};
+use mskey_core::{Config, Engine, EngineAction, Mechanism};
 
 use crate::config_store::local_utc_offset_secs;
 use crate::keyval::{
@@ -39,9 +39,7 @@ pub struct IbusProcessResult {
 pub struct IbusSession {
     pub engine: Engine,
     pub hotkeys: HotkeyTracker,
-    pub user_preferred_ve: bool,
     pub active_app: String,
-    pub active_title: String,
     pub preedit: String,
     pub caps: u32,
     pub us_layout: bool,
@@ -56,15 +54,12 @@ pub struct IbusSession {
 
 impl IbusSession {
     pub fn new(config: Config) -> Self {
-        let pref = config.vietnamese_enabled;
         let mut engine = Engine::new(config);
         engine.set_clock_offset_secs(local_utc_offset_secs() as i64);
         Self {
             engine,
             hotkeys: HotkeyTracker::default(),
-            user_preferred_ve: pref,
             active_app: String::new(),
-            active_title: String::new(),
             preedit: String::new(),
             caps: IBUS_CAP_PREEDIT_TEXT,
             us_layout: true,
@@ -128,13 +123,10 @@ impl IbusSession {
     }
 
     pub fn update_config(&mut self, cfg: Config) {
-        self.user_preferred_ve = cfg.vietnamese_enabled;
         self.engine.update_config(cfg);
-        self.apply_app_policy();
     }
 
     pub fn set_user_vietnamese(&mut self, enabled: bool) {
-        self.user_preferred_ve = enabled;
         self.engine.set_vietnamese_enabled(enabled);
         self.preedit.clear();
     }
@@ -144,10 +136,6 @@ impl IbusSession {
     }
 
     pub fn focus_in(&mut self, app_name: &str) -> Vec<IbusOp> {
-        self.focus_in_window(app_name, "")
-    }
-
-    pub fn focus_in_window(&mut self, app_name: &str, window_title: &str) -> Vec<IbusOp> {
         let mut ops = Vec::new();
         self.flush_preedit(&mut ops);
         self.engine.reset_all();
@@ -160,16 +148,8 @@ impl IbusSession {
         let trimmed = app_name.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
             self.active_app = trimmed;
-            self.active_title = window_title.trim().to_string();
-        } else if !window_title.trim().is_empty() {
-            self.active_title = window_title.trim().to_string();
         }
-        if self.apply_app_policy() {
-            ops.push(IbusOp::SyncProperties);
-        }
-        let cfg = self.engine.config();
-        let behavior = cfg.behavior_for_window(&self.active_app, &self.active_title);
-        if cfg.show_caret_osd && behavior != AppBehavior::Blacklist {
+        if self.engine.config().show_caret_osd {
             ops.push(IbusOp::ShowCaretHud(self.engine.is_vietnamese_active()));
         }
         ops
@@ -197,22 +177,6 @@ impl IbusSession {
         self.hydrated_surrounding_len = 0;
         self.record_self_surrounding_edits(&ops);
         ops
-    }
-
-    fn apply_app_policy(&mut self) -> bool {
-        let cfg = self.engine.config().clone();
-        let target = match cfg.behavior_for_window(&self.active_app, &self.active_title) {
-            AppBehavior::ForceEnglish | AppBehavior::Blacklist => false,
-            AppBehavior::ForceVietnamese => true,
-            AppBehavior::Default => self.user_preferred_ve,
-        };
-        if cfg.vietnamese_enabled != target {
-            self.engine.set_vietnamese_enabled(target);
-            self.preedit.clear();
-            true
-        } else {
-            false
-        }
     }
 
     fn flush_preedit(&mut self, ops: &mut Vec<IbusOp>) {
@@ -361,24 +325,12 @@ impl IbusSession {
                 return IbusProcessResult { handled: true, ops };
             }
             HotkeySignal::UndoLastWord => {
-                if !self.active_app.is_empty()
-                    && cfg.behavior_for_window(&self.active_app, &self.active_title)
-                        == AppBehavior::Blacklist
-                {
-                    return IbusProcessResult { handled: false, ops: Vec::new() };
-                }
                 return self.process_undo_last_word(keycode, state);
             }
             HotkeySignal::None => {}
         }
 
         if is_release || is_modifier_keyval(keyval) {
-            return IbusProcessResult { handled: false, ops: Vec::new() };
-        }
-        if !self.active_app.is_empty()
-            && self.engine.config().behavior_for_window(&self.active_app, &self.active_title)
-                == AppBehavior::Blacklist
-        {
             return IbusProcessResult { handled: false, ops: Vec::new() };
         }
         if self.engine.config().disable_on_non_us_layout && !self.us_layout {

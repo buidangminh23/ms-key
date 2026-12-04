@@ -1,6 +1,6 @@
 use std::sync::{Mutex, OnceLock};
 
-use mskey_core::{AppBehavior, Config, Engine};
+use mskey_core::{Config, Engine};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
 
@@ -19,12 +19,10 @@ pub struct AppState {
     pub main_hwnd: usize,
     pub fg_process: String,
     pub fg_class: String,
-    pub fg_title: String,
     pub fg_is_us: bool,
     pub fg_hwnd: usize,
     focused_control: usize,
     pub last_typing_hwnd: usize,
-    pub user_preferred_ve: bool,
     pub suspend_typing_for_hotkey: bool,
     pub pending_ctrl_shift: bool,
     pub ctrl_down: bool,
@@ -80,7 +78,6 @@ fn is_shell_or_own_window(class_name: &str, process: &str) -> bool {
 
 impl AppState {
     pub fn new(config: Config) -> Self {
-        let pref = config.vietnamese_enabled;
         let engine = Engine::new(config);
         let caps_init = (unsafe { GetKeyState(VK_CAPITAL as i32) } & 1) != 0;
         AppState {
@@ -88,12 +85,10 @@ impl AppState {
             main_hwnd: 0,
             fg_process: String::new(),
             fg_class: String::new(),
-            fg_title: String::new(),
             fg_is_us: true,
             fg_hwnd: 0,
             focused_control: 0,
             last_typing_hwnd: 0,
-            user_preferred_ve: pref,
             suspend_typing_for_hotkey: false,
             pending_ctrl_shift: false,
             ctrl_down: false,
@@ -134,46 +129,12 @@ impl AppState {
         true
     }
 
-    pub fn current_window_behavior(&self) -> AppBehavior {
-        if self.fg_process.is_empty() {
-            AppBehavior::Default
-        } else {
-            self.engine
-                .config()
-                .behavior_for_window(&self.fg_process, &self.fg_title)
-        }
-    }
-
-    pub fn is_blacklisted(&self) -> bool {
-        self.current_window_behavior() == AppBehavior::Blacklist
-    }
-
     pub fn effective_vietnamese(&self) -> bool {
         self.engine.is_vietnamese_active()
     }
 
     pub fn set_user_vietnamese(&mut self, enabled: bool) {
-        self.user_preferred_ve = enabled;
         self.engine.set_vietnamese_enabled(enabled);
-    }
-
-    fn apply_window_behavior(&mut self) {
-        match self.current_window_behavior() {
-            AppBehavior::ForceEnglish => {
-                self.engine.set_vietnamese_enabled(false);
-            }
-            AppBehavior::ForceVietnamese => {
-                self.engine.set_vietnamese_enabled(true);
-            }
-            AppBehavior::Blacklist => {}
-            AppBehavior::Default => {
-                self.engine.set_vietnamese_enabled(self.user_preferred_ve);
-            }
-        }
-    }
-
-    pub fn reapply_current_window_rule(&mut self) {
-        self.apply_window_behavior();
     }
 
     pub fn update_foreground(
@@ -181,7 +142,6 @@ impl AppState {
         hwnd: usize,
         process: String,
         class_name: String,
-        title: String,
         is_us: bool,
     ) {
         if is_shell_or_own_window(&class_name, &process) {
@@ -189,8 +149,6 @@ impl AppState {
             self.engine.reset_all();
             return;
         }
-        let same_app = self.fg_process.eq_ignore_ascii_case(&process) && !process.is_empty();
-        let prev_behavior = self.current_window_behavior();
         self.fg_hwnd = hwnd;
         if hwnd != 0
             && hwnd != self.main_hwnd
@@ -209,44 +167,14 @@ impl AppState {
         self.fg_class = class_name;
         self.fg_is_us = is_us;
         self.engine.reset_all();
-        if same_app {
-            self.fg_title = title;
-            if self.current_window_behavior() != prev_behavior {
-                self.apply_window_behavior();
-            }
-            return;
-        }
         self.fg_process = process;
-        self.fg_title = title;
-        self.apply_window_behavior();
-    }
-
-    pub fn update_foreground_title(&mut self, title: String) -> bool {
-        if self.fg_title == title || self.fg_process.is_empty() {
-            return false;
-        }
-        let prev_behavior = self.current_window_behavior();
-        let prev_active = self.engine.is_vietnamese_active();
-        let prev_blacklisted = prev_behavior == AppBehavior::Blacklist;
-        let new_behavior = self
-            .engine
-            .config()
-            .behavior_for_window(&self.fg_process, &title);
-        if new_behavior == prev_behavior {
-            self.fg_title = title;
-            return false;
-        }
-        self.fg_title = title;
-        self.apply_window_behavior();
-        prev_active != self.engine.is_vietnamese_active()
-            || prev_blacklisted != self.is_blacklisted()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mskey_core::{AppRule, EngineAction};
+    use mskey_core::EngineAction;
 
     #[test]
     fn first_letter_in_a_new_control_starts_its_own_word() {
@@ -264,40 +192,19 @@ mod tests {
         assert_eq!(st.engine.current_word(), "s");
     }
 
-    fn state_with_explorer_rule() -> AppState {
-        AppState::new(Config {
-            vietnamese_enabled: true,
-            app_rules: vec![AppRule {
-                process_name: "explorer.exe".to_string(),
-                title_pattern: String::new(),
-                behavior: AppBehavior::ForceEnglish,
-            }],
-            ..Config::default()
-        })
-    }
-
     #[test]
-    fn taskbar_and_own_windows_keep_the_current_app_mode() {
-        let mut st = state_with_explorer_rule();
-        st.update_foreground(10, "chrome.exe".into(), "Chrome_WidgetWin_1".into(), "Tab".into(), true);
-        assert!(st.effective_vietnamese());
-
-        st.update_foreground(11, "explorer.exe".into(), "Shell_TrayWnd".into(), String::new(), true);
-        assert!(st.effective_vietnamese());
-        assert_eq!(st.fg_process, "chrome.exe");
-
-        st.update_foreground(12, "explorer.exe".into(), "Shell_SecondaryTrayWnd".into(), String::new(), true);
-        assert!(st.effective_vietnamese());
-
-        let own = own_process_name().to_string();
-        st.update_foreground(13, own, "MSKeyMainWindow".into(), "MS Key".into(), true);
-        assert!(st.effective_vietnamese());
-        assert_eq!(st.fg_process, "chrome.exe");
-
-        st.update_foreground(14, "explorer.exe".into(), "CabinetWClass".into(), "Downloads".into(), true);
+    fn switching_windows_never_changes_the_vietnamese_mode() {
+        let mut st = AppState::new(Config::default());
+        st.set_user_vietnamese(false);
+        st.update_foreground(10, "chrome.exe".into(), "Chrome_WidgetWin_1".into(), true);
         assert!(!st.effective_vietnamese());
-
-        st.update_foreground(10, "chrome.exe".into(), "Chrome_WidgetWin_1".into(), "Tab".into(), true);
+        st.update_foreground(11, "explorer.exe".into(), "CabinetWClass".into(), true);
+        assert!(!st.effective_vietnamese());
+        st.set_user_vietnamese(true);
+        st.update_foreground(12, "code.exe".into(), "Chrome_WidgetWin_1".into(), true);
         assert!(st.effective_vietnamese());
+        st.update_foreground(13, "explorer.exe".into(), "Shell_TrayWnd".into(), true);
+        assert!(st.effective_vietnamese());
+        assert_eq!(st.fg_process, "code.exe");
     }
 }

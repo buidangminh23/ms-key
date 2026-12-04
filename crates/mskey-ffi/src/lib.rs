@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use mskey_core::{
-    AppBehavior, CaseTransform, Charset, Config, ConvertEncoding, Engine, EngineAction,
+    CaseTransform, Charset, Config, ConvertEncoding, Engine, EngineAction,
     convert_text, convert_with_encoding, detect_convert_encoding, normalize_tone_style, update,
 };
 
@@ -271,39 +271,6 @@ pub unsafe extern "C" fn mskey_process_escape(handle: *mut MsKeyHandle) -> MsKey
         map_action(guard.process_escape())
     })
     .unwrap_or_else(|_| MsKeyAction::pass_through())
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mskey_behavior_for_app(
-    handle: *mut MsKeyHandle,
-    process_name: *const c_char,
-) -> u8 {
-    unsafe { mskey_behavior_for_window(handle, process_name, ptr::null()) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mskey_behavior_for_window(
-    handle: *mut MsKeyHandle,
-    process_name: *const c_char,
-    window_title: *const c_char,
-) -> u8 {
-    catch_unwind(|| {
-        let Some(h) = (unsafe { handle.as_ref() }) else {
-            return 0;
-        };
-        let Some(name) = from_c_str(process_name) else {
-            return 0;
-        };
-        let title = from_c_str(window_title).unwrap_or_default();
-        let guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.config().behavior_for_window(&name, &title) {
-            AppBehavior::Default => 0,
-            AppBehavior::ForceEnglish => 1,
-            AppBehavior::ForceVietnamese => 2,
-            AppBehavior::Blacklist => 3,
-        }
-    })
-    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]

@@ -8,14 +8,14 @@ use std::ptr;
 use std::thread;
 use std::time::Instant;
 
-use mskey_core::{AppBehavior, Config, HotkeyCombo, SwitchPreset};
+use mskey_core::{Config, HotkeyCombo, SwitchPreset};
 
 use crate::config_store::{config_dir, load_config, save_config, sync_linux_autostart};
 use crate::gio_ffi::{cstr, g_idle_add, gdk_beep};
 use crate::gtk_dialogs::{
     capture_hotkey_dialog, pick_and_import_evkey_tree, pick_sync_file_path, show_converter_dialog,
 };
-use crate::gtk_dialogs_edit::{show_app_rules_dialog, show_custom_keymap_dialog, show_macro_dialog};
+use crate::gtk_dialogs_edit::{show_custom_keymap_dialog, show_macro_dialog};
 use crate::gtk_extras::{show_extras_dialog, show_sandbox_dialog, show_user_dict_dialog};
 use crate::gtk_ffi::{
     GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER, GTK_WIN_POS_CENTER, GTK_WINDOW_TOPLEVEL, GtkAllocation,
@@ -36,13 +36,12 @@ use crate::gtk_ui_tabs::{
 };
 use crate::linux_extra::{
     LinuxInstallOutcome, acquire_setup_lock, apply_linux_staged_update, check_latest_release,
-    detect_active_app, download_and_verify_linux_update, format_update_check_message,
+    download_and_verify_linux_update, format_update_check_message,
     select_linux_update_asset, show_linux_switch_osd,
 };
 
 thread_local! {
     static UI: RefCell<Option<UiState>> = const { RefCell::new(None) };
-    static LAST_APP: RefCell<String> = const { RefCell::new(String::new()) };
     static IS_INIT: Cell<bool> = const { Cell::new(false) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
     static UPDATE_MODAL_CHOICE: Cell<u8> = const { Cell::new(0) };
@@ -91,7 +90,6 @@ pub fn run_setup_ui(smoke_out: Option<&str>) -> i32 {
     }
     let cfg = load_config();
     apply_gtk_theme(cfg.theme);
-    LAST_APP.with(|c| *c.borrow_mut() = detect_active_app().unwrap_or_else(|| "-".to_string()));
     let check_updates_start = cfg.check_updates_on_start;
     let st = build_main_window(cfg, smoke_out.is_none());
     let win = st.win;
@@ -239,8 +237,6 @@ fn connect_main_signals(st: &UiState) {
     connect_signal(st.btn_sync_clear, "clicked", on_sync_clear as *const c_void, 0);
     connect_signal(st.ed_sync_path, "activate", on_widget_changed as *const c_void, 0);
     connect_signal(st.btn_check_update, "clicked", on_check_update as *const c_void, 0);
-    connect_signal(st.btn_apps, "clicked", on_open_apps as *const c_void, 0);
-    connect_signal(st.btn_add_app, "clicked", on_add_cur_app as *const c_void, 0);
     connect_signal(st.btn_sandbox, "clicked", on_open_sandbox as *const c_void, 0);
     connect_signal(st.btn_extras, "clicked", on_open_extras as *const c_void, 0);
     connect_signal(st.btn_user_dict, "clicked", on_open_user_dict as *const c_void, 0);
@@ -250,11 +246,10 @@ fn connect_main_signals(st: &UiState) {
 }
 
 fn sync_widgets_from_config() {
-    let cur_app = LAST_APP.with(|c| c.borrow().clone());
     SYNCING.with(|s| s.set(true));
     UI.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
-            st.sync_from_config(&cur_app);
+            st.sync_from_config();
         }
     });
     SYNCING.with(|s| s.set(false));
@@ -367,32 +362,6 @@ unsafe extern "C" fn on_open_macro(_: *mut GtkWidget, _: *mut c_void) {
                 }
             });
         }
-}
-
-unsafe extern "C" fn on_open_apps(_: *mut GtkWidget, _: *mut c_void) {
-    let pair = UI.with(|c| c.borrow().as_ref().map(|s| (s.win, s.cfg.clone())));
-    if let Some((win, mut cfg)) = pair
-        && show_app_rules_dialog(win, &mut cfg) {
-            save_config(&cfg);
-            UI.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.cfg = cfg;
-                }
-            });
-        }
-}
-
-unsafe extern "C" fn on_add_cur_app(_: *mut GtkWidget, _: *mut c_void) {
-    let app = LAST_APP.with(|c| c.borrow().clone());
-    if app.is_empty() || app == "-" {
-        return;
-    }
-    UI.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.cfg.set_app_rule(&app, AppBehavior::ForceEnglish);
-            save_config(&st.cfg);
-        }
-    });
 }
 
 fn capture_and_apply_hotkey(

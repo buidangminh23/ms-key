@@ -40,12 +40,6 @@ uint32_t mskey_take_pending_cursor_left(MsKeyHandle *handle);
 char *mskey_last_word_for_dict(MsKeyHandle *handle);
 bool mskey_apply_profile(MsKeyHandle *handle, const char *name);
 
-uint8_t mskey_behavior_for_app(MsKeyHandle *handle, const char *process_name);
-uint8_t mskey_behavior_for_window(
-    MsKeyHandle *handle,
-    const char *process_name,
-    const char *window_title
-);
 char *mskey_convert_text(
     const char *input,
     uint8_t from_charset,

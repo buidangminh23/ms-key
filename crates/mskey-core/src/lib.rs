@@ -13,7 +13,7 @@ pub mod transform;
 pub mod update;
 
 pub use config::{
-    AppBehavior, AppRule, Charset, Config, ConfigProfile, CustomKeyMap, HoldEnglishKey,
+    Charset, Config, ConfigProfile, CustomKeyMap, HoldEnglishKey,
     HotkeyCombo, InputMethod, MacroEntry, Mechanism, SwitchPreset, ThemeMode,
 };
 pub use converter::{CaseTransform, apply_case_transform, convert_text};

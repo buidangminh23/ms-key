@@ -1,5 +1,5 @@
 use mskey_core::{
-    AppBehavior, AppRule, CaseTransform, Charset, Config, ConvertEncoding, CustomKeyMap, Engine,
+    CaseTransform, Charset, Config, ConvertEncoding, CustomKeyMap, Engine,
     EngineAction, InputMethod, SwitchPreset, convert_text, convert_with_encoding,
     detect_convert_encoding, normalize_tone_style, strip_vietnamese_diacritics, update,
 };
@@ -198,7 +198,7 @@ fn encoding_detect_viqr_strip_title_and_evkey_import() {
     assert!(imported.quick_telex && imported.quick_start_consonant && imported.quick_end_consonant);
     assert_eq!(imported.switch_preset, SwitchPreset::ShiftShift);
     assert!(imported.show_switch_osd);
-    assert_eq!(imported.behavior_for_app("Google-chrome.exe"), AppBehavior::ForceVietnamese);
+    assert!(!imported.to_json_pretty().expect("serialize").contains("chrome"));
     assert_eq!(imported.macros.len(), 1);
     assert_eq!(imported.macros[0].expansion, "Đà Nẵng\nVN");
 }
@@ -321,7 +321,7 @@ fn macro_cursor_clipboard_dates_tab_only_and_esc_user_dict() {
 }
 
 #[test]
-fn tone_normalization_window_rules_profiles_and_update_helpers() {
+fn tone_normalization_profiles_and_update_helpers() {
     assert_eq!(normalize_tone_style("hòa khóa thúy English", true), "hoà khoá thuý English");
     assert_eq!(normalize_tone_style("hoà khoá thuý English", false), "hòa khóa thúy English");
     assert_eq!(
@@ -330,20 +330,6 @@ fn tone_normalization_window_rules_profiles_and_update_helpers() {
     );
 
     let mut cfg = Config::default();
-    cfg.app_rules.push(AppRule {
-        process_name: "code.exe".to_string(),
-        title_pattern: "*terminal*".to_string(),
-        behavior: AppBehavior::ForceEnglish,
-    });
-    cfg.set_app_rule("code.exe", AppBehavior::ForceVietnamese);
-    assert_eq!(
-        cfg.behavior_for_window("code.exe", "bash - Terminal"),
-        AppBehavior::ForceEnglish
-    );
-    assert_eq!(
-        cfg.behavior_for_window("code.exe", "README.md"),
-        AppBehavior::ForceVietnamese
-    );
 
     assert!(cfg.apply_profile("Lập trình"));
     assert!(cfg.smart_code_bypass);

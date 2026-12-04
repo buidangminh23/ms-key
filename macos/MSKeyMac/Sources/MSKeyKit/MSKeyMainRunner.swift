@@ -7,7 +7,6 @@ import SwiftUI
 public enum ActiveSheetKind: String, Identifiable, Sendable {
     case macros
     case customKeymap
-    case appRules
     case converter
     case sandbox
     case extras
@@ -24,7 +23,6 @@ public enum ActiveSheetKind: String, Identifiable, Sendable {
 public final class MSKeyStore: ObservableObject {
     @Published public var config: MSKeyConfig
     @Published public var effectiveVE: Bool
-    @Published public var lastActiveApp: String = ""
     @Published public var activeSheet: ActiveSheetKind?
     @Published public var accessibilityGranted: Bool
     @Published public var presentationID = 0
@@ -46,11 +44,10 @@ public final class MSKeyStore: ObservableObject {
         let initialJSON = (try? enc.encode(loaded)).flatMap { String(data: $0, encoding: .utf8) }
         self.rust = RustEngine(configJSON: initialJSON)
         self.tapManager = EventTapManager(rust: self.rust, config: loaded)
-        self.tapManager.onSyncUI = { [weak self] ve, app, userInitiated in
+        self.tapManager.onSyncUI = { [weak self] ve, _, userInitiated in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.effectiveVE = ve
-                if !app.isEmpty { self.lastActiveApp = app }
                 if userInitiated {
                     self.config.vietnamese_enabled = ve
                     MacConfigStore.save(self.config)
@@ -71,10 +68,9 @@ public final class MSKeyStore: ObservableObject {
     public func startRuntime(allowAutomaticUpdateCheck: Bool = true) {
         UpdatePanelController.applyTheme(config.theme)
         menuBar = MenuBarController(store: self)
-        let current = MacAppDetector.frontmostAppAndWindowTitle()
-        if !current.appName.isEmpty {
-            lastActiveApp = current.appName
-            tapManager.notifyAppActivated(current.appName, windowTitle: current.windowTitle)
+        let current = MacAppDetector.frontmostAppIdentifier()
+        if !current.isEmpty {
+            tapManager.notifyAppActivated(current)
         }
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -83,13 +79,9 @@ public final class MSKeyStore: ObservableObject {
         ) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let name = app.map(MacAppDetector.canonicalName(for:)) ?? ""
-            let pid = app?.processIdentifier ?? 0
             DispatchQueue.main.async {
                 guard let self, !name.isEmpty else { return }
-                let title = AXIsProcessTrusted() && pid > 0
-                    ? MacAppDetector.focusedWindowTitle(of: AXUIElementCreateApplication(pid))
-                    : ""
-                self.tapManager.notifyAppActivated(name, windowTitle: title)
+                self.tapManager.notifyAppActivated(name)
             }
         }
         inputSourceObserver = DistributedNotificationCenter.default().addObserver(
@@ -236,20 +228,6 @@ public final class MSKeyStore: ObservableObject {
             cfg.profiles.removeAll { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
             if cfg.activeProfile.caseInsensitiveCompare(trimmed) == .orderedSame {
                 cfg.activeProfile = "Mặc định"
-            }
-        }
-    }
-
-    public func addLastAppForceEnglish() {
-        let app = lastActiveApp.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !app.isEmpty else { return }
-        updateConfig { cfg in
-            if let idx = cfg.app_rules.firstIndex(where: {
-                $0.process_name.caseInsensitiveCompare(app) == .orderedSame && $0.titlePattern.isEmpty
-            }) {
-                cfg.app_rules[idx].behavior = .forceEnglish
-            } else {
-                cfg.app_rules.append(AppRuleItem(process_name: app, titlePattern: "", behavior: .forceEnglish))
             }
         }
     }

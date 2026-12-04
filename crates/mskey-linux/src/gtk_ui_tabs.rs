@@ -6,7 +6,7 @@ use crate::gio_ffi::cstr;
 use crate::gtk_ffi::{
     GtkWidget, PANGO_WRAP_WORD_CHAR, gtk_grid_attach, gtk_grid_set_column_homogeneous,
     gtk_label_set_line_wrap, gtk_label_set_line_wrap_mode, gtk_label_set_mnemonic_widget,
-    gtk_widget_set_sensitive, gtk_widget_set_tooltip_text,
+    gtk_widget_set_tooltip_text,
 };
 use crate::gtk_helpers::{
     get_combo, get_input_method, get_toggle, make_button, make_check, make_combo, make_entry_placeholder,
@@ -27,7 +27,6 @@ pub struct UiState {
     pub cb_hold_en: *mut GtkWidget,
     pub cb_profile: *mut GtkWidget,
     pub btn_ve: *mut GtkWidget,
-    pub lbl_cur_app: *mut GtkWidget,
     pub lbl_switch_custom: *mut GtkWidget,
     pub lbl_conv_hotkey: *mut GtkWidget,
     pub lbl_sel_conv_hotkey: *mut GtkWidget,
@@ -79,8 +78,6 @@ pub struct UiState {
     pub btn_cap_undo: *mut GtkWidget,
     pub btn_import: *mut GtkWidget,
     pub btn_dir: *mut GtkWidget,
-    pub btn_apps: *mut GtkWidget,
-    pub btn_add_app: *mut GtkWidget,
     pub btn_sync_pick: *mut GtkWidget,
     pub btn_sync_clear: *mut GtkWidget,
     pub btn_check_update: *mut GtkWidget,
@@ -359,17 +356,6 @@ pub fn build_tab_system(st: &mut UiState) -> *mut GtkWidget {
     pack(sync, config_tools, false, false, 0);
     pack(page, sync, false, false, 0);
 
-    let app_rules = make_section("Quy tắc theo ứng dụng");
-    st.lbl_cur_app = make_wrapped_label("Ứng dụng gần nhất · —", true);
-    let app_tools = make_hbox(8);
-    st.btn_apps = make_button("Danh sách ứng dụng...", false);
-    st.btn_add_app = make_button("Luôn gõ Tiếng Anh cho ứng dụng này", false);
-    pack(app_tools, st.btn_apps, true, true, 0);
-    pack(app_tools, st.btn_add_app, true, true, 0);
-    pack(app_rules, st.lbl_cur_app, false, false, 0);
-    pack(app_rules, app_tools, false, false, 0);
-    pack(page, app_rules, false, false, 0);
-
     let updates = make_section("Cập nhật");
     st.chk_check_updates = make_check("Tự kiểm tra khi khởi động");
     st.btn_check_update = make_button("Kiểm tra cập nhật", false);
@@ -397,7 +383,6 @@ impl UiState {
             cb_hold_en: n,
             cb_profile: n,
             btn_ve: n,
-            lbl_cur_app: n,
             lbl_switch_custom: n,
             lbl_conv_hotkey: n,
             lbl_sel_conv_hotkey: n,
@@ -449,8 +434,6 @@ impl UiState {
             btn_cap_undo: n,
             btn_import: n,
             btn_dir: n,
-            btn_apps: n,
-            btn_add_app: n,
             btn_sync_pick: n,
             btn_sync_clear: n,
             btn_check_update: n,
@@ -459,14 +442,14 @@ impl UiState {
         }
     }
 
-    pub fn sync_from_config(&mut self, cur_app: &str) {
+    pub fn sync_from_config(&mut self) {
         self.syncing = true;
-        self.sync_combos_and_labels(cur_app);
+        self.sync_combos_and_labels();
         self.sync_toggles();
         self.syncing = false;
     }
 
-    fn sync_combos_and_labels(&self, cur_app: &str) {
+    fn sync_combos_and_labels(&self) {
         let c = &self.cfg;
         set_combo(
             self.cb_charset,
@@ -507,9 +490,6 @@ impl UiState {
         write_entry(self.ed_sync_path, &c.sync_config_path);
 
         set_language_button(self.btn_ve, c.vietnamese_enabled);
-        let recent_app = if cur_app == "-" || cur_app.is_empty() { "—" } else { cur_app };
-        set_label_text(self.lbl_cur_app, &format!("Ứng dụng gần nhất · {recent_app}"));
-        unsafe { gtk_widget_set_sensitive(self.btn_add_app, i32::from(recent_app != "—")) };
         set_label_text(
             self.lbl_switch_custom,
             &format!("Tổ hợp tùy chọn · {}", format_hotkey_linux(c.custom_switch_hotkey)),
