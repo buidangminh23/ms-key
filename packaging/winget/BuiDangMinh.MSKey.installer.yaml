@@ -1,5 +1,5 @@
 PackageIdentifier: BuiDangMinh.MSKey
-PackageVersion: 0.2.11
+PackageVersion: 0.2.14
 MinimumOSVersion: 10.0.0.0
 InstallerType: nullsoft
 Scope: user
@@ -10,14 +10,14 @@ InstallerSwitches:
   Silent: /S
   SilentWithProgress: /S
 UpgradeBehavior: install
-ReleaseDate: 2026-11-22
+ReleaseDate: 2026-12-04
 AppsAndFeaturesEntries:
   - DisplayName: MS Key
     Publisher: Bui Dang Minh
-    DisplayVersion: 0.2.11
+    DisplayVersion: 0.2.14
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/buidangminh23/ms-key/releases/download/v0.2.11/MSKey-Setup-0.2.11-windows-x64.exe
-    InstallerSha256: 0ECFAB8DD01FAFA002DAAFF53E47C1AB0628E31BA8CCBBF6039B8661C90E09DA
+    InstallerUrl: https://github.com/buidangminh23/ms-key/releases/download/v0.2.14/MSKey-Setup-0.2.14-windows-x64.exe
+    InstallerSha256: 8CA931B9B68CE310948878DA9D359EDF21579DA475782D417D0AB28083CA5C9A
 ManifestType: installer
 ManifestVersion: 1.6.0

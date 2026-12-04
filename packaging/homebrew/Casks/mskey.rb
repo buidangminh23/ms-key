@@ -1,6 +1,6 @@
 cask "mskey" do
-  version "0.2.11"
-  sha256 "d37f14d89e751e76bb3cd35744234f2d020ebb108a847f5853468d57326af934"
+  version "0.2.14"
+  sha256 "83dc4836b77aa23743008cc3e1540795f4e92cae54af157a7a66da69f0d1f0cc"
 
   url "https://github.com/buidangminh23/ms-key/releases/download/v#{version}/MSKey-#{version}-macos-universal.dmg"
   name "MS Key"
