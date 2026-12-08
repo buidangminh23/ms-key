@@ -2,7 +2,7 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.2.16] - 2026-12-09
+## [0.2.17] - 2026-12-09
 
 ### Added
 
@@ -17,6 +17,25 @@ All notable changes to MS Key are documented here. The format follows [Keep a Ch
 - Windows: with the trace on, 20 phrase runs through the real keyboard hook matched the engine’s expected text, and the saved trace listed keys, engine steps, output and MS Key’s own injected keys in order. The run was stopped at 20 of 48 because the PC was in use.
 - Linux: 33 tests pass on Ubuntu 26.04, and the `--trace` commands were run there. The trace was not tried in a desktop IBus session.
 - macOS: compiled and tested by CI only. It was not tried on a Mac.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.17/install-macos.sh | bash
+```
+
+## [0.2.16] - 2026-12-08
+
+### Fixed
+
+- On macOS, opening MS Key while it is already running now shows the control panel. MS Key runs in the menu bar with no Dock icon and no window, so opening it again from Launchpad, Finder or Spotlight used to do nothing and looked as if the app would not start.
+
+Windows and Linux only change the version number.
+
+### Verification
+
+- macOS: with the app installed in `/Applications`, the first launch stays in the menu bar with no window; a second `open` shows one window in the same process. 20 of 20 Swift tests pass.
+- Whether the menu bar icon is visible on a MacBook with a notch and many menu bar items was not checked.
 
 ### macOS installation
 
