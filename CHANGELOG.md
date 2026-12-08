@@ -2,6 +2,52 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.15] - 2026-12-08
+
+### Fixed
+
+- **Fast typing on Linux no longer loses or doubles letters.** MS Key used to reload the word being typed from the text the app reports back to the input method. During fast typing those reports arrive late, so MS Key stepped back to an older state of the word and the next key was applied to the wrong letters (`khoong` could stay “khoong”, and a tone key could delete or retype letters). MS Key now keeps its own state while you type and ignores reports that only repeat what the last keys already produced. Clicking elsewhere, arrow keys, and typing after a short pause still load the word under the cursor.
+- On Linux, Backspace followed quickly by another key keeps the word. The reset that GTK apps send after Backspace no longer clears it, so `nguowil`, Backspace, `f` gives “người”.
+- The optional Fcitx5 addon builds again with Fcitx5 5.1 and has the same fast-typing fix.
+- Backspace right after switching between Vietnamese and English, or after typing with Vietnamese off, no longer pulls an earlier word back into the engine. Before, the next tone key could rewrite letters outside the word being typed.
+- The undo-last-word hotkey restores the word exactly, including when it is pressed twice.
+- On Windows, clicking a row in the macro list or the dictionary list no longer freezes MS Key.
+- On Windows, a key that arrives while MS Key is sending text can no longer freeze the app.
+- On Windows, the hold-to-type-English key no longer leaves Ctrl, Shift or Alt logically stuck after it is used in a shortcut such as Ctrl+C.
+- On Windows, CapsLock pressed by another program (for example a keyboard-sharing tool) no longer inverts upper and lower case.
+- On Windows, with “disable on non-US layout” on, switching layouts in the middle of a word no longer leaves half a word behind in the engine.
+- On Windows, the tray icon comes back after Explorer restarts.
+- On Windows, settings are written to a temporary file and then renamed, so a crash during save cannot leave an empty `config.json`.
+- On Windows, saving settings no longer waits for the autostart task to be updated. With “run as administrator” on, saving from a non-elevated MS Key keeps the existing autostart task instead of removing it.
+- On Windows, the clipboard-convert hotkey runs outside the keyboard hook, so a slow clipboard cannot delay typing.
+- On Windows, sending text through the clipboard keeps clipboard contents up to 64 MB (was 4 MB per format). With more than that on the clipboard, MS Key types the text directly and leaves the clipboard alone.
+- On Windows, the updater checks the SHA-256 of the downloaded package again right before it runs it, and checks the extracted `MSKey.exe` again before copying it into place.
+- On Linux, updating in place works when the running binary was already replaced on disk. The updater extracts into a private folder and only follows HTTPS redirects.
+- On Linux, MS Key no longer reads window titles.
+- `npx @minhspark/ms-key` installs the arm64 package on Linux arm64.
+- `mskey update --apply` uses a new private temporary folder, rejects `--to-dir`, and only installs the binary found at the top of the archive.
+- TCVN3 conversion keeps unaccented capital letters. Decomposed (NFD) Unicode input is detected, and a UTF-8 byte-order mark is removed before conversion.
+- Exported macro files keep tabs, line breaks and backslashes in expansions. Files exported by earlier versions still import.
+- A custom date format only replaces whole tokens, so letters inside ordinary words are left alone.
+
+### Added
+
+- `install-macos.sh --version X` (or `MSKEY_VERSION=X`) installs a specific release.
+
+### Verification
+
+- Windows: 6 phrases typed through the real keyboard hook into an edit control at 0, 0.3, 1.5 and 6 ms between keys, with and without overlapping key presses. 48 of 48 runs matched the engine’s expected text.
+- Engine: 40,000 random sentences with typos and Backspace, and 23,355 adjacent-key swaps, with the screen compared against the engine after every key. No mismatch.
+- Linux: 4 phrases typed with the app’s text reports arriving 0 to 3 keys late. All 16 runs matched. The same tests fail with the fix switched off.
+- The Fcitx5 addon was compiled against Fcitx5 5.1.19 but not run in a desktop session.
+- Lost or doubled letters during fast typing on Windows and macOS were not reproduced in these tests.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.15/install-macos.sh | bash
+```
+
 ## [0.2.14] - 2026-12-04
 
 ### Removed
