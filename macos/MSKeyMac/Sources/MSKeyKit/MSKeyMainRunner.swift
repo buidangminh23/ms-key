@@ -399,6 +399,11 @@ public final class MSKeyAppDelegate: NSObject, NSApplicationDelegate {
         return parent.appendingPathComponent(name, isDirectory: false)
     }
 
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        store.showMainWindow()
+        return false
+    }
+
     public func applicationWillTerminate(_ notification: Notification) {
         store.tapManager.stop()
     }
