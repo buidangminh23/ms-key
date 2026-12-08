@@ -75,11 +75,12 @@ enum CGEventEmitter {
         return source
     }
 
-    static func postVirtualKey(_ vk: CGKeyCode, flags: CGEventFlags, delayMs: Int, proxy: CGEventTapProxy? = nil) {
+    @discardableResult
+    static func postVirtualKey(_ vk: CGKeyCode, flags: CGEventFlags, delayMs: Int, proxy: CGEventTapProxy? = nil) -> Bool {
         let src = makeEventSource()
         guard let down = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: true),
               let up = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false) else {
-            return
+            return false
         }
         down.flags = flags
         up.flags = flags
@@ -95,26 +96,35 @@ enum CGEventEmitter {
         if delayMs > 0 {
             usleep(UInt32(delayMs) * 1000)
         }
+        return true
     }
 
-    static func postBackspaces(_ count: Int, delayMs: Int, proxy: CGEventTapProxy) {
+    @discardableResult
+    static func postBackspaces(_ count: Int, delayMs: Int, proxy: CGEventTapProxy) -> Int {
+        var posted = 0
         for _ in 0..<count {
-            postVirtualKey(CGKeyCode(kVK_Delete), flags: [], delayMs: delayMs, proxy: proxy)
+            if postVirtualKey(CGKeyCode(kVK_Delete), flags: [], delayMs: delayMs, proxy: proxy) {
+                posted += 1
+            }
         }
+        return posted
     }
 
-    static func postUnicodeText(_ text: String, paceEachKey: Bool, delayMs: Int, post: (CGEvent) -> Void) {
+    @discardableResult
+    static func postUnicodeText(_ text: String, paceEachKey: Bool, delayMs: Int, post: (CGEvent) -> Void) -> Int {
         let src = makeEventSource()
+        var posted = 0
         for scalar in text.unicodeScalars {
             var units = Array(String(scalar).utf16)
             guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return }
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return posted }
             for event in [down, up] {
                 event.flags = []
                 event.setIntegerValueField(.eventSourceUserData, value: mskeyEventTag)
                 event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
                 post(event)
             }
+            posted += 1
             if paceEachKey && delayMs > 0 {
                 usleep(UInt32(delayMs) * 1000)
             }
@@ -122,6 +132,7 @@ enum CGEventEmitter {
         if !paceEachKey && delayMs > 0 {
             usleep(UInt32(delayMs) * 1000)
         }
+        return posted
     }
 }
 

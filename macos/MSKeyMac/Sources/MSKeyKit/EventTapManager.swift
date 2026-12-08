@@ -211,7 +211,7 @@ public final class EventTapManager: @unchecked Sendable {
         effectiveVE = cfg.vietnamese_enabled
         rust.setConfig(cfg)
         rust.setTemporaryEnglish(false)
-        markBufferInactive()
+        markBufferInactive("config")
         hotkeys.reset()
         activeApp = ""
         lock.unlock()
@@ -224,7 +224,7 @@ public final class EventTapManager: @unchecked Sendable {
         usesUSKeyboardLayout = isUS
         if config.disable_on_non_us_layout {
             rust.resetAll()
-            markBufferInactive()
+            markBufferInactive("layout")
         }
     }
 
@@ -233,20 +233,30 @@ public final class EventTapManager: @unchecked Sendable {
         sandboxFocused = focused
         if focused {
             rust.resetAll()
-            markBufferInactive()
+            markBufferInactive("sandbox")
         }
         lock.unlock()
     }
 
     func updateTypingFocus(_ focus: MacTypingFocus?, targetChanged: Bool) {
         lock.lock()
+        if TypingTrace.isEnabled, targetChanged || typingFocus != focus {
+            let changed = targetChanged ? 1 : 0
+            if let focus {
+                let app = TypingTrace.quoted(focus.appName, tail: 32)
+                let secure = focus.secureField ? 1 : 0
+                TypingTrace.record("focus", "app=\(app) pid=\(focus.pid) sec=\(secure) target=\(changed)")
+            } else {
+                TypingTrace.record("focus", "app=none target=\(changed)")
+            }
+        }
         typingFocus = focus
         if focus != nil { requestedFocusPID = nil }
         if targetChanged {
             rust.resetAll()
             rust.setTemporaryEnglish(false)
             hotkeys.reset()
-            markBufferInactive()
+            markBufferInactive("focus-target")
         }
         let sync = focus.flatMap { applyActiveAppInsideLock(appName: $0.appName) }
         lock.unlock()
@@ -259,7 +269,7 @@ public final class EventTapManager: @unchecked Sendable {
         activeApp = normApp
         rust.resetAll()
         rust.setTemporaryEnglish(false)
-        markBufferInactive()
+        markBufferInactive("app")
         hotkeys.reset()
         return (effectiveVE, activeApp)
     }
@@ -290,7 +300,7 @@ public final class EventTapManager: @unchecked Sendable {
         pasteGeneration &+= 1
         pendingSavedPasteboard = nil
         rust.resetAll()
-        markBufferInactive()
+        markBufferInactive("convert-selection")
         lock.unlock()
 
         selectionQueue.async { [weak self] in
@@ -400,20 +410,23 @@ public final class EventTapManager: @unchecked Sendable {
             rust.resetAll()
             rust.setTemporaryEnglish(false)
             hotkeys.reset()
-            markBufferInactive()
+            markBufferInactive(type == .tapDisabledByTimeout ? "tap-timeout" : "tap-user-input", always: true)
             let tap = eventTap
             lock.unlock()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
         if event.getIntegerValueField(.eventSourceUserData) == mskeyEventTag {
+            if TypingTrace.isEnabled {
+                traceEcho(type: type, event: event)
+            }
             return Unmanaged.passUnretained(event)
         }
         if type == .leftMouseDown || type == .rightMouseDown {
             lock.lock()
             rust.resetWord()
             rust.setTemporaryEnglish(false)
-            markBufferInactive()
+            markBufferInactive("mouse")
             hotkeys.reset()
             lock.unlock()
             return Unmanaged.passUnretained(event)
@@ -437,18 +450,38 @@ public final class EventTapManager: @unchecked Sendable {
             quickCapslockSwitch: config.quickCapslockSwitch,
             keyCode: keyCode
         )
-        if let holdState = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: keyCode) {
+        let holdChange = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: keyCode)
+        if let holdState = holdChange {
             rust.setTemporaryEnglish(holdState)
         }
+        let hidden = typingFocus?.secureField == true
         let uiSync = sig == .toggleVE ? toggleVEInsideLock() : nil
         lock.unlock()
+        if TypingTrace.isEnabled {
+            traceFlagsChanged(event, keyCode: keyCode, hidden: hidden, hold: holdChange)
+        }
         if let uiSync {
             dispatchSyncUI(ve: uiSync.0, app: uiSync.1, beep: uiSync.2, userInitiated: true)
         }
         return Unmanaged.passUnretained(event)
     }
 
+    private struct KeyTrace {
+        var route = "engine"
+        var hidden = false
+        var hold: Bool?
+    }
+
     private func handleKeyDown(_ event: CGEvent, proxy: CGEventTapProxy) -> Unmanaged<CGEvent>? {
+        var trace = KeyTrace()
+        let result = routeKeyDown(event, proxy: proxy, trace: &trace)
+        if TypingTrace.isEnabled {
+            traceKeyDown(event, trace: trace, consumed: result == nil)
+        }
+        return result
+    }
+
+    private func routeKeyDown(_ event: CGEvent, proxy: CGEventTapProxy, trace: inout KeyTrace) -> Unmanaged<CGEvent>? {
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let vk = MacKeycode.toPortableVK(keyCode)
         let flags = event.flags.rawValue
@@ -459,11 +492,13 @@ public final class EventTapManager: @unchecked Sendable {
         if popupOpen {
             let modMask = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
             if Int(keyCode) == kVK_Escape {
+                trace.route = "popup"
                 clearSelectionPopupFlag()
                 Task { @MainActor in SelectionActionPanel.shared.cancel() }
                 return nil
             }
             if (flags & modMask) == 0, let choice = MacKeycode.selectionDigit(for: keyCode) {
+                trace.route = "popup"
                 clearSelectionPopupFlag()
                 Task { @MainActor in SelectionActionPanel.shared.triggerShortcutKey(choice) }
                 return nil
@@ -479,9 +514,11 @@ public final class EventTapManager: @unchecked Sendable {
         lock.lock()
         if let holdState = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: nil) {
             rust.setTemporaryEnglish(holdState)
+            trace.hold = holdState
         }
         var pendingAppSync: (Bool, String)?
         let focus = typingFocus
+        trace.hidden = secureInput || focus?.secureField == true
         if let frontPID, focus?.pid != frontPID, requestedFocusPID != frontPID {
             requestedFocusPID = frontPID
             onFocusRefresh?()
@@ -499,14 +536,16 @@ public final class EventTapManager: @unchecked Sendable {
             convertSelectionHotkey: config.convertSelectionHotkey
         )
         if sig == .toggleVE {
+            trace.route = "toggle-ve"
             let uiSync = toggleVEInsideLock()
             lock.unlock()
             dispatchSyncUI(ve: uiSync.0, app: uiSync.1, beep: uiSync.2, userInitiated: true)
             return nil
         }
         if sig == .convertClipboard {
+            trace.route = "convert-clipboard"
             rust.resetAll()
-            markBufferInactive()
+            markBufferInactive("convert-clipboard")
             lock.unlock()
             if let s = pendingAppSync {
                 DispatchQueue.main.async { self.onSyncUI?(s.0, s.1, false) }
@@ -516,8 +555,10 @@ public final class EventTapManager: @unchecked Sendable {
         }
         let skipFocus = focus?.allowsTyping(targetPID: targetPID, frontPID: frontPID, secureInput: secureInput) != true
         if skipFocus {
+            let gate = Self.traceGate(focus, targetPID: targetPID, frontPID: frontPID, secureInput: secureInput)
+            trace.route = gate
             rust.resetAll()
-            markBufferInactive()
+            markBufferInactive(gate)
             lock.unlock()
             if let s = pendingAppSync {
                 DispatchQueue.main.async { self.onSyncUI?(s.0, s.1, false) }
@@ -525,8 +566,9 @@ public final class EventTapManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         if sig == .convertSelection {
+            trace.route = "convert-selection"
             rust.resetAll()
-            markBufferInactive()
+            markBufferInactive("convert-selection")
             lock.unlock()
             if let s = pendingAppSync {
                 DispatchQueue.main.async { self.onSyncUI?(s.0, s.1, false) }
@@ -535,9 +577,15 @@ public final class EventTapManager: @unchecked Sendable {
             return nil
         }
         if sig == .undoLastWord {
+            trace.route = "undo"
+            let undoTracing = TypingTrace.isEnabled
+            let undoBefore = undoTracing ? rust.currentWord() : ""
             let undoAct = rust.toggleLastCommittedWord()
+            if undoTracing {
+                traceEngine("undo", before: undoBefore, act: undoAct)
+            }
             if undoAct.replace {
-                markBufferInactive()
+                markBufferInactive("undo")
                 let undoOpts = makeSendOptionsInsideLock(activeApp: activeApp)
                 lock.unlock()
                 if let s = pendingAppSync {
@@ -556,9 +604,10 @@ public final class EventTapManager: @unchecked Sendable {
         let hasAccelMod = (flags & modMask) != 0
         let inSandbox = sandboxFocused && focus?.pid == ProcessInfo.processInfo.processIdentifier
         if inSandbox || hasAccelMod {
+            trace.route = hasAccelMod ? "accel" : "sandbox"
             if hasAccelMod {
                 rust.resetWord()
-                markBufferInactive()
+                markBufferInactive("accel")
                 pasteGeneration &+= 1
                 pendingSavedPasteboard = nil
             }
@@ -577,21 +626,33 @@ public final class EventTapManager: @unchecked Sendable {
             DispatchQueue.main.async { self.onSyncUI?(s.0, s.1, false) }
         }
         if bypassLayout {
+            trace.route = "layout"
             return Unmanaged.passUnretained(event)
         }
-        return processKeyAction(event: event, keyCode: keyCode, opts: opts, proxy: proxy)
+        return processKeyAction(event: event, keyCode: keyCode, opts: opts, proxy: proxy, trace: &trace)
     }
 
     static let accessibilitySettleSeconds: TimeInterval = 0.6
 
-    private func processKeyAction(event: CGEvent, keyCode: UInt16, opts: SendOptions, proxy: CGEventTapProxy) -> Unmanaged<CGEvent>? {
+    private func processKeyAction(
+        event: CGEvent,
+        keyCode: UInt16,
+        opts: SendOptions,
+        proxy: CGEventTapProxy,
+        trace: inout KeyTrace
+    ) -> Unmanaged<CGEvent>? {
         lock.lock()
         defer { lastKeyUptime = ProcessInfo.processInfo.systemUptime }
+        let tracing = TypingTrace.isEnabled
         var cursorLeft = 0
         let act: KeyActionResult
         if Int(keyCode) == kVK_Escape {
+            let before = tracing ? rust.currentWord() : ""
             act = rust.processEscape()
-            markBufferInactive()
+            if tracing {
+                traceEngine("esc", before: before, act: act)
+            }
+            markBufferInactive("escape")
         } else if Int(keyCode) == kVK_Delete {
             let restoresEngineWord = previousWordFromEngine
             let axSettled = ProcessInfo.processInfo.systemUptime - lastKeyUptime > Self.accessibilitySettleSeconds
@@ -604,11 +665,29 @@ public final class EventTapManager: @unchecked Sendable {
                     let remaining = String(word.dropLast())
                     rust.hydrateWord(remaining)
                     bufferActive = true
+                    if tracing {
+                        let read = TypingTrace.quoted(word, tail: 16)
+                        let hydrated = TypingTrace.quoted(remaining, tail: 16)
+                        TypingTrace.record("sur", "src=ax read=\(read) use=1 word=\(hydrated)")
+                    }
+                    trace.route = "reedit"
                     lock.unlock()
                     return Unmanaged.passUnretained(event)
                 }
+                if tracing {
+                    let read = surrounding.map { TypingTrace.quoted($0, tail: 16) } ?? "none"
+                    TypingTrace.record("sur", "src=ax read=\(read) use=0")
+                }
+            } else if tracing && config.reeditSurroundingWord && effectiveVE && !bufferActive {
+                let previous = restoresEngineWord ? 1 : 0
+                let settled = axSettled ? 1 : 0
+                TypingTrace.record("sur", "src=ax skip prev=\(previous) settled=\(settled)")
             }
+            let before = tracing ? rust.currentWord() : ""
             act = rust.processBackspace()
+            if tracing {
+                traceEngine("bksp", before: before, act: act)
+            }
             if restoresEngineWord {
                 previousWordFromEngine = false
                 bufferActive = true
@@ -617,8 +696,9 @@ public final class EventTapManager: @unchecked Sendable {
                 cursorLeft = rust.takePendingCursorLeft()
             }
         } else if MacKeycode.isNavigationKey(keyCode) {
+            trace.route = "nav"
             rust.resetWord()
-            markBufferInactive()
+            markBufferInactive("nav")
             lock.unlock()
             return Unmanaged.passUnretained(event)
         } else if let scalar = Self.extractScalar(from: event, keyCode: keyCode) {
@@ -632,15 +712,20 @@ public final class EventTapManager: @unchecked Sendable {
                 rust.setClipboardText(clip)
             }
             let isDelim = rust.isActiveDelimiter(scalar: scalar) || scalar == 10 || scalar == 9
+            let before = tracing ? rust.currentWord() : ""
             act = rust.processKey(scalar: scalar)
+            if tracing {
+                traceEngine("key", before: before, act: act)
+            }
             bufferActive = !isDelim
             previousWordFromEngine = isDelim && rust.isActiveDelimiter(scalar: scalar)
             if act.replace {
                 cursorLeft = rust.takePendingCursorLeft()
             }
         } else {
+            trace.route = "no-scalar"
             rust.resetWord()
-            markBufferInactive()
+            markBufferInactive("no-scalar")
             lock.unlock()
             return Unmanaged.passUnretained(event)
         }
@@ -648,7 +733,13 @@ public final class EventTapManager: @unchecked Sendable {
         return applyAction(act, original: event, triggerKeyCode: keyCode, opts: opts, cursorLeft: cursorLeft, proxy: proxy)
     }
 
-    private func markBufferInactive() {
+    private func markBufferInactive(_ reason: @autoclosure () -> String, always: Bool = false) {
+        if TypingTrace.isEnabled, always || bufferActive || previousWordFromEngine {
+            let why = reason()
+            let buffer = bufferActive ? 1 : 0
+            let previous = previousWordFromEngine ? 1 : 0
+            TypingTrace.record("reset", "why=\(why) buf=\(buffer) prev=\(previous)")
+        }
         bufferActive = false
         previousWordFromEngine = false
     }
@@ -660,8 +751,114 @@ public final class EventTapManager: @unchecked Sendable {
         rust.setEnabled(next)
         rust.resetAll()
         rust.setTemporaryEnglish(false)
-        markBufferInactive()
+        markBufferInactive(next ? "toggle-vi" : "toggle-en", always: true)
         return (next, activeApp, config.beep_on_switch)
+    }
+
+    private func traceEngine(_ operation: String, before: String, act: KeyActionResult) {
+        let after = rust.currentWord()
+        let action = act.replace ? "repl" : "pass"
+        let vietnamese = effectiveVE ? 1 : 0
+        let from = TypingTrace.quoted(before, tail: 16)
+        let to = TypingTrace.quoted(after, tail: 16)
+        TypingTrace.record("eng", "op=\(operation) act=\(action) vi=\(vietnamese) word=\(from)->\(to)")
+    }
+
+    private func traceKeyDown(_ event: CGEvent, trace: KeyTrace, consumed: Bool) {
+        let decision = consumed ? "eat" : "pass"
+        let repeated = event.getIntegerValueField(.keyboardEventAutorepeat) != 0 ? 1 : 0
+        let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+        let injected = sourcePID != 0 ? 1 : 0
+        if trace.hidden {
+            TypingTrace.record(
+                "key",
+                "\(TypingTrace.hiddenKey) dn rep=\(repeated) inj=\(injected) via=\(trace.route) -> \(decision)"
+            )
+            return
+        }
+        let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let code = Self.traceHex(keyCode)
+        let portable = Self.traceHex(MacKeycode.toPortableVK(keyCode))
+        let characters = Self.traceCharacters(event)
+        let modifiers = Self.traceModifiers(event.flags.rawValue)
+        var detail = "kc=\(code) vk=\(portable) ch=\(characters) dn mods=\(modifiers) rep=\(repeated) inj=\(injected)"
+        if sourcePID != 0 {
+            detail += " spid=\(sourcePID)"
+        }
+        if let hold = trace.hold {
+            detail += " hold=\(hold ? 1 : 0)"
+        }
+        detail += " age=\(Self.traceAge(event)) via=\(trace.route) -> \(decision)"
+        TypingTrace.record("key", detail)
+    }
+
+    private func traceFlagsChanged(_ event: CGEvent, keyCode: UInt16, hidden: Bool, hold: Bool?) {
+        let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+        let injected = sourcePID != 0 ? 1 : 0
+        if hidden || IsSecureEventInputEnabled() {
+            TypingTrace.record("key", "\(TypingTrace.hiddenKey) fl inj=\(injected) -> pass")
+            return
+        }
+        let code = Self.traceHex(keyCode)
+        let modifiers = Self.traceModifiers(event.flags.rawValue)
+        var detail = "kc=\(code) fl mods=\(modifiers) inj=\(injected)"
+        if sourcePID != 0 {
+            detail += " spid=\(sourcePID)"
+        }
+        if let hold {
+            detail += " hold=\(hold ? 1 : 0)"
+        }
+        detail += " age=\(Self.traceAge(event)) -> pass"
+        TypingTrace.record("key", detail)
+    }
+
+    private func traceEcho(type: CGEventType, event: CGEvent) {
+        let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let code = Self.traceHex(keyCode)
+        let modifiers = Self.traceModifiers(event.flags.rawValue)
+        if type == .keyDown {
+            let characters = Self.traceCharacters(event)
+            TypingTrace.record("echo", "kc=\(code) ch=\(characters) dn mods=\(modifiers)")
+        } else if type == .flagsChanged {
+            TypingTrace.record("echo", "kc=\(code) fl mods=\(modifiers)")
+        }
+    }
+
+    private static func traceGate(_ focus: MacTypingFocus?, targetPID: pid_t, frontPID: pid_t?, secureInput: Bool) -> String {
+        guard let focus else { return "no-focus" }
+        if secureInput { return "secure-input" }
+        if focus.secureField { return "secure-field" }
+        if frontPID != focus.pid { return "front-mismatch" }
+        return "target-mismatch"
+    }
+
+    private static func traceHex<T: BinaryInteger>(_ value: T) -> String {
+        let text = String(value, radix: 16, uppercase: true)
+        return text.count < 2 ? "0" + text : text
+    }
+
+    private static func traceModifiers(_ flags: UInt64) -> String {
+        var out = ""
+        if (flags & CGEventFlags.maskShift.rawValue) != 0 { out += "S" }
+        if (flags & CGEventFlags.maskControl.rawValue) != 0 { out += "C" }
+        if (flags & CGEventFlags.maskAlternate.rawValue) != 0 { out += "A" }
+        if (flags & CGEventFlags.maskCommand.rawValue) != 0 { out += "M" }
+        if (flags & CGEventFlags.maskAlphaShift.rawValue) != 0 { out += "L" }
+        if (flags & CGEventFlags.maskSecondaryFn.rawValue) != 0 { out += "F" }
+        return out.isEmpty ? "-" : out
+    }
+
+    private static func traceCharacters(_ event: CGEvent) -> String {
+        var length = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
+        let text = String(decoding: chars.prefix(min(max(length, 0), 4)), as: UTF16.self)
+        return TypingTrace.quoted(text, tail: 4)
+    }
+
+    private static func traceAge(_ event: CGEvent) -> Int {
+        let seconds = ProcessInfo.processInfo.systemUptime - Double(event.timestamp) / 1_000_000_000
+        return Int(min(max(seconds * 1000, 0), 999_999))
     }
 
     private func dispatchSyncUI(ve: Bool, app: String, beep: Bool, userInitiated: Bool) {
@@ -703,6 +900,29 @@ public final class EventTapManager: @unchecked Sendable {
             trailingVK = CGKeyCode(kVK_Tab)
         }
 
+        let tracing = TypingTrace.isEnabled
+        let startedAt = tracing ? ProcessInfo.processInfo.systemUptime : 0
+        let pastes = tracing && !body.isEmpty && opts.useClipboard && body.count > 1
+        if tracing {
+            let text = TypingTrace.quoted(body, tail: 24)
+            let trail = trailingVK.map { Self.traceHex($0) } ?? "-"
+            let method: String
+            if body.isEmpty {
+                method = "none"
+            } else if pastes {
+                method = opts.pasteShiftInsert ? "paste-shift-insert" : "paste-cmd-v"
+            } else {
+                method = opts.standardMode ? "unicode-paced" : "unicode"
+            }
+            let fix = (opts.browserFix1 ? 1 : 0) + (opts.browserFix2 ? 2 : 0)
+            TypingTrace.record(
+                "out",
+                "bs=\(act.backspaces) text=\(text) trail=\(trail) via=\(method) left=\(cursorLeft) delay=\(opts.delayMs) fix=\(fix)"
+            )
+        }
+        var sentBackspaces = 0
+        var sentScalars = 0
+
         if act.backspaces > 0 {
             if opts.browserFix1 {
                 CGEventEmitter.postUnicodeText("\u{200B}", paceEachKey: true, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
@@ -711,13 +931,13 @@ public final class EventTapManager: @unchecked Sendable {
             if opts.browserFix2 {
                 CGEventEmitter.postVirtualKey(CGKeyCode(kVK_RightArrow), flags: [], delayMs: opts.delayMs, proxy: proxy)
             }
-            CGEventEmitter.postBackspaces(act.backspaces, delayMs: opts.delayMs, proxy: proxy)
+            sentBackspaces = CGEventEmitter.postBackspaces(act.backspaces, delayMs: opts.delayMs, proxy: proxy)
         }
         if !body.isEmpty {
             if opts.useClipboard && body.count > 1 {
                 emitViaPasteboard(body, pasteShiftInsert: opts.pasteShiftInsert, delayMs: opts.delayMs, proxy: proxy)
             } else {
-                CGEventEmitter.postUnicodeText(body, paceEachKey: opts.standardMode, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
+                sentScalars = CGEventEmitter.postUnicodeText(body, paceEachKey: opts.standardMode, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
             }
         }
         if let trailingVK {
@@ -730,6 +950,12 @@ public final class EventTapManager: @unchecked Sendable {
             for _ in 0..<cursorLeft {
                 CGEventEmitter.postVirtualKey(CGKeyCode(kVK_LeftArrow), flags: [], delayMs: opts.delayMs, proxy: proxy)
             }
+        }
+        if tracing {
+            let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+            let micros = Int(min(max(elapsed * 1_000_000, 0), 99_999_999))
+            let delivered = pastes ? "paste" : "\(sentScalars)/\(body.unicodeScalars.count)"
+            TypingTrace.record("send", "bs=\(sentBackspaces)/\(act.backspaces) text=\(delivered) us=\(micros)")
         }
         return nil
     }

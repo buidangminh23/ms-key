@@ -451,6 +451,7 @@ public enum MSKeyMainRunner {
             try? report.write(toFile: outPath, atomically: true, encoding: .utf8)
             return
         }
+        TypingTrace.loadAtStartup()
         let app = NSApplication.shared
         let delegate = MSKeyAppDelegate(openConverterOnLaunch: args.contains("--convert"))
         app.delegate = delegate

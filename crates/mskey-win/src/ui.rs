@@ -493,6 +493,8 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
         IDC_BTN_CHECK_UPDATE | ID_TRAY_CHECK_UPDATE => {
             crate::update_win::check_for_updates_async(hwnd, false);
         }
+        crate::tray::ID_TRAY_TRACE_TOGGLE => crate::trace_win::toggle_from_menu(hwnd),
+        crate::tray::ID_TRAY_TRACE_SAVE => crate::trace_win::save_from_menu(hwnd),
         IDC_BTN_BROWSE_SYNC => {
             let current = with_state(|st| st.engine.config().sync_config_path.clone());
             if let Some(path) = crate::platform_extra::browse_sync_file_dialog(hwnd, &current) {

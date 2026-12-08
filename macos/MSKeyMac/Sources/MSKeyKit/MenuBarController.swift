@@ -106,6 +106,20 @@ public final class MenuBarController: NSObject {
         osdItem.state = store.config.show_switch_osd ? .on : .off
         menu.addItem(osdItem)
         menu.addItem(.separator())
+
+        let traceEnabled = TypingTrace.isEnabled
+        let traceMenu = NSMenu()
+        traceMenu.autoenablesItems = false
+        let traceToggle = makeItem("Ghi vết gõ", action: #selector(onToggleTypingTrace))
+        traceToggle.state = traceEnabled ? .on : .off
+        traceMenu.addItem(traceToggle)
+        let traceSave = makeItem("Lưu vết gõ vừa rồi…", action: #selector(onSaveTypingTrace))
+        traceSave.isEnabled = traceEnabled
+        traceMenu.addItem(traceSave)
+        let traceRoot = NSMenuItem(title: "Chẩn đoán lỗi gõ", action: nil, keyEquivalent: "")
+        traceRoot.submenu = traceMenu
+        menu.addItem(traceRoot)
+
         menu.addItem(makeItem("Kiểm tra cập nhật...", action: #selector(onCheckUpdates)))
         menu.addItem(makeItem("Thoát MS Key", action: #selector(onQuit), key: "q"))
         self.menu = menu
@@ -120,6 +134,7 @@ public final class MenuBarController: NSObject {
             store?.toggleVE()
             return
         }
+        rebuildMenu()
         item.menu = menu
         button.performClick(nil)
         item.menu = nil
@@ -171,6 +186,40 @@ public final class MenuBarController: NSObject {
     @objc private func onConvertSelection() { store?.triggerConvertSelection() }
     @objc private func onAddLastEscWord() { _ = store?.addLastEscWordToUserDict() }
     @objc private func onCheckUpdates() { store?.checkForUpdates(manual: true) }
+
+    @objc private func onToggleTypingTrace() {
+        if TypingTrace.isEnabled {
+            TypingTrace.setEnabled(false)
+            rebuildMenu()
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Ghi vết gõ"
+        alert.informativeText = "Khi bật, MS Key nhớ vài trăm thao tác phím gần nhất trong bộ nhớ, gồm cả chữ bạn gõ (trừ ô mật khẩu mà MS Key nhận ra).\n\nKhông có gì được ghi ra đĩa hay gửi đi đâu cho tới khi bạn chọn “Lưu vết gõ vừa rồi”. Tắt ghi vết sẽ xoá phần đang nhớ.\n\nBật ghi vết gõ?"
+        alert.addButton(withTitle: "Bật")
+        let cancel = alert.addButton(withTitle: "Huỷ")
+        cancel.keyEquivalent = "\u{1B}"
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            TypingTrace.setEnabled(true)
+        }
+        rebuildMenu()
+    }
+
+    @objc private func onSaveTypingTrace() {
+        do {
+            let file = try TypingTrace.save()
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Không lưu được vết gõ: \(error.localizedDescription)"
+            alert.addButton(withTitle: "Đóng")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
     @objc private func onQuit() { NSApp.terminate(nil) }
 
     @objc private func onPickMethod(_ sender: NSMenuItem) {

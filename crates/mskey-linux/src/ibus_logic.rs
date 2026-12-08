@@ -1,9 +1,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use mskey_core::{Config, Engine, EngineAction, Mechanism};
+use mskey_core::trace::{self, HIDDEN_KEY};
+use mskey_core::{Config, Engine, EngineAction, Mechanism, trace_event};
 
 use crate::config_store::local_utc_offset_secs;
+use crate::ibus_trace::{
+    IBUS_FORWARD_MASK, KeyChar, Mods, OpsLine, Word, has_output, is_secure_purpose,
+};
 use crate::keyval::{
     HotkeySignal, HotkeyTracker, IBUS_CONTROL_MASK, IBUS_MOD1_MASK, IBUS_MOD4_MASK,
     IBUS_RELEASE_MASK, KEY_BACKSPACE, KEY_ESCAPE, KEY_KP_ENTER, KEY_KP_TAB, KEY_LEFT,
@@ -41,6 +45,13 @@ pub struct IbusProcessResult {
     pub ops: Vec<IbusOp>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EngineNote {
+    op: &'static str,
+    replace: bool,
+    backspaces: usize,
+}
+
 pub struct IbusSession {
     pub engine: Engine,
     pub hotkeys: HotkeyTracker,
@@ -51,6 +62,9 @@ pub struct IbusSession {
     pub cursor_rect: (i32, i32, i32, i32),
     pub surrounding_text: String,
     pub surrounding_cursor: u32,
+    pub surrounding_anchor: u32,
+    pub content_purpose: u32,
+    pub secure_input: bool,
     pub hold_english_active: bool,
     pub suppress_surrounding_count: u32,
     pub expected_surrounding_tail: Option<String>,
@@ -59,6 +73,7 @@ pub struct IbusSession {
     pub last_typing_key_at: Option<Instant>,
     pub backspace_echo_until: Option<Instant>,
     pub surrounding_pending: bool,
+    engine_note: Option<EngineNote>,
 }
 
 impl IbusSession {
@@ -75,6 +90,9 @@ impl IbusSession {
             cursor_rect: (0, 0, 0, 0),
             surrounding_text: String::new(),
             surrounding_cursor: 0,
+            surrounding_anchor: 0,
+            content_purpose: 0,
+            secure_input: false,
             hold_english_active: false,
             suppress_surrounding_count: 0,
             expected_surrounding_tail: None,
@@ -83,6 +101,7 @@ impl IbusSession {
             last_typing_key_at: None,
             backspace_echo_until: None,
             surrounding_pending: false,
+            engine_note: None,
         }
     }
 
@@ -114,9 +133,19 @@ impl IbusSession {
     }
 
     pub fn set_surrounding_text(&mut self, text: String, cursor: u32) {
+        self.set_surrounding_text_at(text, cursor, cursor);
+    }
+
+    pub fn set_surrounding_text_at(&mut self, text: String, cursor: u32, anchor: u32) {
         let before_cursor: String = text.chars().take(cursor as usize).collect();
         self.surrounding_text = text;
         self.surrounding_cursor = cursor;
+        self.surrounding_anchor = anchor;
+        let decision = self.apply_surrounding_report(&before_cursor);
+        self.trace_surrounding(&before_cursor, decision);
+    }
+
+    fn apply_surrounding_report(&mut self, before_cursor: &str) -> &'static str {
         if self.suppress_surrounding_count > 0 {
             self.suppress_surrounding_count -= 1;
             if let Some(ref tail) = self.expected_surrounding_tail
@@ -125,23 +154,45 @@ impl IbusSession {
                 self.suppress_surrounding_count = 0;
                 self.expected_surrounding_tail = None;
             }
-            return;
+            return "suppressed";
         }
         if !self.preedit.is_empty() || !self.engine.config().reedit_surrounding_word {
             self.surrounding_pending = false;
-            return;
+            return if self.preedit.is_empty() { "ignored-reedit-off" } else { "ignored-preedit" };
         }
-        let tail = trailing_word(&before_cursor);
+        let tail = trailing_word(before_cursor);
         if tail == self.engine.current_word() {
             self.surrounding_pending = false;
-            return;
+            return "same";
         }
         self.forget_old_words();
         if self.recent_words.iter().any(|(word, _)| word.starts_with(tail)) {
             self.surrounding_pending = true;
+            return "stale-pending";
+        }
+        self.hydrate_from_surrounding(before_cursor);
+        "hydrate"
+    }
+
+    fn trace_surrounding(&self, before_cursor: &str, decision: &'static str) {
+        if !trace::enabled() {
             return;
         }
-        self.hydrate_from_surrounding(&before_cursor);
+        if self.secure_input {
+            trace_event!("sur", "text=hidden -> {}", decision);
+            return;
+        }
+        let word = self.engine.current_word();
+        trace_event!(
+            "sur",
+            "cur={} anc={} sup={} -> {} w={} tail={}",
+            self.surrounding_cursor,
+            self.surrounding_anchor,
+            self.suppress_surrounding_count,
+            decision,
+            Word(&word),
+            Word(before_cursor)
+        );
     }
 
     fn hydrate_from_surrounding(&mut self, before_cursor: &str) {
@@ -167,6 +218,7 @@ impl IbusSession {
             || self.suppress_surrounding_count > 0
             || !self.engine.config().reedit_surrounding_word
         {
+            trace_event!("sur", "-> pending-dropped why=busy");
             return;
         }
         let before_cursor: String = self
@@ -176,10 +228,16 @@ impl IbusSession {
             .collect();
         if trailing_word(&before_cursor) != self.engine.current_word() {
             self.hydrate_from_surrounding(&before_cursor);
+            self.trace_surrounding(&before_cursor, "pending-hydrate");
+        } else {
+            self.trace_surrounding(&before_cursor, "pending-same");
         }
     }
 
     fn caret_left_typed_word(&mut self) {
+        if self.surrounding_pending {
+            trace_event!("sur", "-> pending-dropped why=caret-left");
+        }
         self.recent_words.clear();
         self.last_typing_key_at = None;
         self.backspace_echo_until = None;
@@ -204,6 +262,25 @@ impl IbusSession {
         self.caps = caps;
     }
 
+    pub fn set_content_purpose(&mut self, purpose: u32) {
+        if purpose == self.content_purpose {
+            return;
+        }
+        self.content_purpose = purpose;
+        self.secure_input = is_secure_purpose(purpose);
+        trace_event!("focus", "purpose={} secure={}", purpose, u8::from(self.secure_input));
+    }
+
+    fn trace_flushed_ops(&self, ops: &[IbusOp]) {
+        if trace::enabled() && !self.secure_input && has_output(ops) {
+            trace_event!("out", "mode={}{}", self.trace_mode(), OpsLine(ops));
+        }
+    }
+
+    fn trace_mode(&self) -> &'static str {
+        if self.uses_preedit_mode() { "preedit" } else { "direct" }
+    }
+
     pub fn focus_in(&mut self, app_name: &str) -> Vec<IbusOp> {
         let mut ops = Vec::new();
         self.flush_preedit(&mut ops);
@@ -222,6 +299,13 @@ impl IbusSession {
         if self.engine.config().show_caret_osd {
             ops.push(IbusOp::ShowCaretHud(self.engine.is_vietnamese_active()));
         }
+        trace_event!(
+            "focus",
+            "in vi={} app={}",
+            u8::from(self.engine.is_vietnamese_active()),
+            trace::esc(&self.active_app)
+        );
+        self.trace_flushed_ops(&ops);
         ops
     }
 
@@ -229,8 +313,10 @@ impl IbusSession {
         if self.preedit.is_empty()
             && self.backspace_echo_until.is_some_and(|until| Instant::now() < until)
         {
+            trace_event!("reset", "src=ibus -> ignored why=bs-echo");
             return Vec::new();
         }
+        let dropped = self.traced_word();
         let mut ops = Vec::new();
         self.flush_preedit(&mut ops);
         self.engine.reset_word();
@@ -240,6 +326,11 @@ impl IbusSession {
         self.hydrated_surrounding_len = 0;
         self.caret_left_typed_word();
         self.record_self_surrounding_edits(&ops);
+        match dropped {
+            Some(word) => trace_event!("reset", "src=ibus -> honoured w={}", Word(&word)),
+            None => trace_event!("reset", "src=ibus -> honoured"),
+        }
+        self.trace_flushed_ops(&ops);
         ops
     }
 
@@ -253,7 +344,97 @@ impl IbusSession {
         self.hydrated_surrounding_len = 0;
         self.caret_left_typed_word();
         self.record_self_surrounding_edits(&ops);
+        trace_event!("focus", "out");
+        self.trace_flushed_ops(&ops);
         ops
+    }
+
+    fn traced_word(&self) -> Option<String> {
+        if trace::enabled() && !self.secure_input {
+            Some(self.engine.current_word())
+        } else {
+            None
+        }
+    }
+
+    fn note_engine(&mut self, op: &'static str, action: EngineAction) -> EngineAction {
+        if trace::enabled() {
+            self.engine_note = Some(match &action {
+                EngineAction::Replace { backspaces, .. } => {
+                    EngineNote { op, replace: true, backspaces: *backspaces }
+                }
+                EngineAction::PassThrough => EngineNote { op, replace: false, backspaces: 0 },
+            });
+        }
+        action
+    }
+
+    fn engine_key(&mut self, ch: char) -> EngineAction {
+        let action = self.engine.process_key(ch);
+        self.note_engine("key", action)
+    }
+
+    fn engine_backspace(&mut self) -> EngineAction {
+        let action = self.engine.process_backspace();
+        self.note_engine("bs", action)
+    }
+
+    fn engine_escape(&mut self) -> EngineAction {
+        let action = self.engine.process_escape();
+        self.note_engine("esc", action)
+    }
+
+    fn engine_undo(&mut self) -> EngineAction {
+        let action = self.engine.toggle_last_committed_word();
+        self.note_engine("undo", action)
+    }
+
+    fn process_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
+        if !trace::enabled() {
+            return self.handle_key_event(keyval, keycode, state);
+        }
+        let direction = if (state & IBUS_RELEASE_MASK) != 0 { "up" } else { "dn" };
+        if self.secure_input {
+            let res = self.handle_key_event(keyval, keycode, state);
+            trace_event!("key", "{} {} -> {}", HIDDEN_KEY, direction, decision_label(res.handled));
+            return res;
+        }
+        let before = self.engine.current_word();
+        self.engine_note = None;
+        let res = self.handle_key_event(keyval, keycode, state);
+        trace_event!(
+            "key",
+            "kv={:X}{} kc={} {} st={:X} mods={} inj={} vi={} -> {}",
+            keyval,
+            KeyChar(keyval),
+            keycode,
+            direction,
+            state,
+            Mods(state),
+            u8::from((state & IBUS_FORWARD_MASK) != 0),
+            u8::from(self.engine.is_vietnamese_active()),
+            decision_label(res.handled)
+        );
+        let after = self.engine.current_word();
+        match self.engine_note.take() {
+            Some(note) if note.replace => trace_event!(
+                "eng",
+                "op={} act=replace bs={} w={}->{}",
+                note.op,
+                note.backspaces,
+                Word(&before),
+                Word(&after)
+            ),
+            Some(note) => {
+                trace_event!("eng", "op={} act=pass w={}->{}", note.op, Word(&before), Word(&after))
+            }
+            None if before != after => {
+                trace_event!("reset", "src=key w={}->{}", Word(&before), Word(&after))
+            }
+            None => {}
+        }
+        self.trace_flushed_ops(&res.ops);
+        res
     }
 
     fn flush_preedit(&mut self, ops: &mut Vec<IbusOp>) {
@@ -358,7 +539,7 @@ impl IbusSession {
         res
     }
 
-    fn process_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
+    fn handle_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
         let is_release = (state & IBUS_RELEASE_MASK) != 0;
         let cfg = self.engine.config().clone();
         if let Some(hold_kv) = hold_english_keyval(cfg.hold_english_key)
@@ -465,7 +646,7 @@ impl IbusSession {
     fn process_undo_last_word(&mut self, keycode: u32, state: u32) -> IbusProcessResult {
         let mut ops = Vec::new();
         if self.uses_preedit_mode() && !self.preedit.is_empty() {
-            match self.engine.toggle_last_committed_word() {
+            match self.engine_undo() {
                 EngineAction::Replace { backspaces, text } => {
                     apply_replace_to_buf(&mut self.preedit, backspaces, &text);
                     if self.preedit.is_empty() {
@@ -482,7 +663,7 @@ impl IbusSession {
                 }
             }
         }
-        match self.engine.toggle_last_committed_word() {
+        match self.engine_undo() {
             EngineAction::Replace { backspaces, text } => {
                 self.hydrated_surrounding_len = 0;
                 self.emit_direct_replace(backspaces, &text, keycode, state, &mut ops);
@@ -502,7 +683,7 @@ impl IbusSession {
                 self.engine.reset_word();
                 return IbusProcessResult { handled: false, ops };
             }
-            let act = self.engine.process_escape();
+            let act = self.engine_escape();
             if let EngineAction::Replace { backspaces, text } = act {
                 apply_replace_to_buf(&mut self.preedit, backspaces, &text);
                 self.flush_preedit(&mut ops);
@@ -518,7 +699,7 @@ impl IbusSession {
             if self.preedit.is_empty() {
                 if self.hydrated_surrounding_len > 0 {
                     self.hydrated_surrounding_len -= 1;
-                    let _ = self.engine.process_backspace();
+                    let _ = self.engine_backspace();
                     self.suppress_surrounding_count = self.suppress_surrounding_count.saturating_add(1);
                     let word = self.engine.current_word();
                     self.expected_surrounding_tail = if word.is_empty() { None } else { Some(word) };
@@ -527,7 +708,7 @@ impl IbusSession {
                 }
                 return IbusProcessResult { handled: false, ops };
             }
-            let _ = self.engine.process_backspace();
+            let _ = self.engine_backspace();
             self.preedit = self.engine.current_word();
             if self.preedit.is_empty() {
                 ops.push(IbusOp::HidePreedit);
@@ -545,7 +726,7 @@ impl IbusSession {
                 && !self.engine.is_temporary_english();
             if active_typing && (!self.preedit.is_empty() || self.hydrated_surrounding_len > 0) {
                 let hydrated = std::mem::take(&mut self.hydrated_surrounding_len);
-                if let EngineAction::Replace { backspaces, text } = self.engine.process_key(delim) {
+                if let EngineAction::Replace { backspaces, text } = self.engine_key(delim) {
                     if !self.preedit.is_empty() {
                         let trailing = text.chars().last().filter(|c| *c == '\n' || *c == '\t');
                         let body = if trailing.is_some() { &text[..text.len() - 1] } else { &text };
@@ -596,7 +777,7 @@ impl IbusSession {
         if self.engine.is_active_delimiter(ch) {
             let hydrated = std::mem::take(&mut self.hydrated_surrounding_len);
             let had_preedit = !self.preedit.is_empty();
-            let act = self.engine.process_key(ch);
+            let act = self.engine_key(ch);
             match act {
                 EngineAction::Replace { backspaces, text } => {
                     if had_preedit {
@@ -621,7 +802,7 @@ impl IbusSession {
         }
 
         let hydrated = std::mem::take(&mut self.hydrated_surrounding_len);
-        let act = self.engine.process_key(ch);
+        let act = self.engine_key(ch);
         let cur = self.engine.current_word();
         if hydrated > 0 {
             if let EngineAction::Replace { backspaces, text } = act {
@@ -664,7 +845,7 @@ impl IbusSession {
             return IbusProcessResult { handled: false, ops };
         }
         if keyval == KEY_ESCAPE {
-            if let EngineAction::Replace { backspaces, text } = self.engine.process_escape() {
+            if let EngineAction::Replace { backspaces, text } = self.engine_escape() {
                 self.emit_direct_replace(backspaces, &text, keycode, state, &mut ops);
                 self.push_pending_cursor_left(&mut ops);
                 return IbusProcessResult { handled: true, ops };
@@ -672,7 +853,7 @@ impl IbusSession {
             return IbusProcessResult { handled: false, ops };
         }
         if keyval == KEY_BACKSPACE {
-            if let EngineAction::Replace { backspaces, text } = self.engine.process_backspace() {
+            if let EngineAction::Replace { backspaces, text } = self.engine_backspace() {
                 self.emit_direct_replace(backspaces, &text, keycode, state, &mut ops);
                 self.push_pending_cursor_left(&mut ops);
                 return IbusProcessResult { handled: true, ops };
@@ -681,7 +862,7 @@ impl IbusSession {
         }
         if matches!(keyval, KEY_TAB | KEY_KP_TAB | KEY_RETURN | KEY_KP_ENTER) {
             let delim = if matches!(keyval, KEY_TAB | KEY_KP_TAB) { '\t' } else { '\n' };
-            if let EngineAction::Replace { backspaces, text } = self.engine.process_key(delim) {
+            if let EngineAction::Replace { backspaces, text } = self.engine_key(delim) {
                 self.emit_direct_replace(backspaces, &text, keycode, state, &mut ops);
                 self.push_pending_cursor_left(&mut ops);
                 return IbusProcessResult { handled: true, ops };
@@ -697,7 +878,7 @@ impl IbusSession {
             self.engine.reset_word();
             return IbusProcessResult { handled: false, ops };
         };
-        match self.engine.process_key(ch) {
+        match self.engine_key(ch) {
             EngineAction::Replace { backspaces, text } => {
                 self.emit_direct_replace(backspaces, &text, keycode, state, &mut ops);
                 self.push_pending_cursor_left(&mut ops);
@@ -763,6 +944,10 @@ impl IbusSession {
             ops.push(IbusOp::ForwardKey(kv, keycode, state & !IBUS_RELEASE_MASK));
         }
     }
+}
+
+fn decision_label(handled: bool) -> &'static str {
+    if handled { "eat" } else { "pass" }
 }
 
 fn trailing_word(before_cursor: &str) -> &str {

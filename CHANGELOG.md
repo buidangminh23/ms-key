@@ -2,6 +2,28 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.17] - 2026-12-09
+
+### Added
+
+- **Typing trace, for reporting lost or doubled letters.** It is off by default. When you turn it on, MS Key keeps the most recent key events in memory: which keys arrived, what the engine did with each one, the text MS Key sent to the app, and the timing between them. Nothing is written to disk until you choose to save, and the saved text file stays on your computer. Keys typed in a password field that MS Key recognises are recorded as `key=hidden`. Turning the trace off erases what was kept.
+  - Windows: tray menu → **Chẩn đoán lỗi gõ** → **Ghi vết gõ**. Right after the problem happens, choose **Lưu vết gõ vừa rồi…**. Files go to `%APPDATA%\MSKey\traces`.
+  - macOS: the same two items in the menu bar menu. Files go to `~/.config/mskey/traces`.
+  - Linux (IBus): `mskey-linux --trace on`, then `mskey-linux --trace save` after the problem happens. `--trace status` and `--trace off` are also available. Files go to `~/.config/mskey/traces` and are written at the next key press after `--trace save`.
+- The optional Fcitx5 addon does not have the typing trace.
+
+### Verification
+
+- Windows: with the trace on, 20 phrase runs through the real keyboard hook matched the engine’s expected text, and the saved trace listed keys, engine steps, output and MS Key’s own injected keys in order. The run was stopped at 20 of 48 because the PC was in use.
+- Linux: 33 tests pass on Ubuntu 26.04, and the `--trace` commands were run there. The trace was not tried in a desktop IBus session.
+- macOS: compiled and tested by CI only. It was not tried on a Mac.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.17/install-macos.sh | bash
+```
+
 ## [0.2.16] - 2026-12-08
 
 ### Fixed

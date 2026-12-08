@@ -9,6 +9,7 @@ mod engine_roles;
 pub mod syllable;
 mod syllable_rimes;
 pub mod tables;
+pub mod trace;
 pub mod transform;
 pub mod update;
 

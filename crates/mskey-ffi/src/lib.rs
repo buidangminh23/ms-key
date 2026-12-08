@@ -7,7 +7,8 @@ use std::sync::Mutex;
 
 use mskey_core::{
     CaseTransform, Charset, Config, ConvertEncoding, Engine, EngineAction,
-    convert_text, convert_with_encoding, detect_convert_encoding, normalize_tone_style, update,
+    convert_text, convert_with_encoding, detect_convert_encoding, normalize_tone_style, trace,
+    update,
 };
 
 pub struct MsKeyHandle {
@@ -50,6 +51,21 @@ fn from_c_str(ptr: *const c_char) -> Option<String> {
         .to_str()
         .ok()
         .map(ToOwned::to_owned)
+}
+
+fn trace_kind(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("on") => "on",
+        Some("key") => "key",
+        Some("eng") => "eng",
+        Some("out") => "out",
+        Some("send") => "send",
+        Some("echo") => "echo",
+        Some("reset") => "reset",
+        Some("focus") => "focus",
+        Some("sur") => "sur",
+        _ => "info",
+    }
 }
 
 fn map_action(action: EngineAction) -> MsKeyAction {
@@ -522,6 +538,53 @@ pub unsafe extern "C" fn mskey_set_clock_offset(handle: *mut MsKeyHandle, offset
             guard.set_clock_offset_secs(offset_secs);
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mskey_trace_set_enabled(enabled: bool) {
+    let _ = catch_unwind(|| trace::set_enabled(enabled));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mskey_trace_enabled() -> bool {
+    trace::enabled()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_trace_record(kind: *const c_char, detail: *const c_char) {
+    let _ = catch_unwind(|| {
+        if !trace::enabled() {
+            return;
+        }
+        let kind = if kind.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(kind) }.to_str().ok()
+        };
+        let detail = if detail.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(detail) }.to_string_lossy())
+        };
+        trace::record(trace_kind(kind), format_args!("{}", detail.as_deref().unwrap_or("")));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_trace_render(
+    version: *const c_char,
+    platform: *const c_char,
+    saved_at: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let version = from_c_str(version).unwrap_or_else(|| "unknown".to_string());
+        let platform = from_c_str(platform).unwrap_or_else(|| "unknown".to_string());
+        let saved_at = from_c_str(saved_at).unwrap_or_else(|| "unknown".to_string());
+        trace::render(&version, &platform, &saved_at)
+            .map(|text| to_c_string(&text))
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]

@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::env;
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int};
@@ -8,11 +9,11 @@ use std::time::Duration;
 
 use mskey_core::{
     CaseTransform, Charset, Config, ConvertEncoding, InputMethod, Mechanism,
-    convert_with_encoding, detect_convert_encoding,
+    convert_with_encoding, detect_convert_encoding, trace, trace_event,
 };
 
 use crate::config_store::{
-    effective_config_mtime_nanos, load_config, resolve_ibus_address, save_config,
+    config_dir, effective_config_mtime_nanos, load_config, resolve_ibus_address, save_config,
     save_last_esc_word,
 };
 use crate::gio_ffi::{
@@ -29,15 +30,16 @@ use crate::gio_ffi::{
 use crate::ibus_logic::{IbusOp, IbusSession};
 use crate::ibus_variant::{
     emit_commit_text, emit_delete_surrounding, emit_forward_key, emit_no_args, emit_preedit,
-    extract_cursor_rect, extract_str_arg, extract_surrounding_args, extract_u32_arg,
-    register_panel_properties,
+    extract_content_type, extract_cursor_rect, extract_str_arg, extract_surrounding_args,
+    extract_u32_arg, register_panel_properties,
 };
-use crate::keyval::KEY_ESCAPE;
+use crate::keyval::{IBUS_RELEASE_MASK, KEY_ESCAPE};
 use crate::linux_extra::{
     apply_clipboard_paste_linux, detect_active_app, ensure_gtk_init,
     hide_linux_caret_hud, is_terminal_app, is_us_keyboard_layout, read_clipboard_text,
     show_linux_caret_hud, show_linux_switch_osd, trigger_copy_keystroke, write_clipboard_text,
 };
+use crate::trace_store::{TraceStore, VERSION};
 
 const FACTORY_XML: &str = "<node><interface name='org.freedesktop.IBus.Factory'><method name='CreateEngine'><arg direction='in' type='s' name='name'/><arg direction='out' type='o'/></method><method name='Destroy'/></interface></node>";
 
@@ -55,6 +57,7 @@ const ENGINE_XML: &str = "\
 <method name='Reset'/><method name='Enable'/><method name='Disable'/>\
 <method name='PageUp'/><method name='PageDown'/><method name='CursorUp'/><method name='CursorDown'/>\
 <method name='CandidateClicked'><arg direction='in' type='u' name='index'/><arg direction='in' type='u' name='button'/><arg direction='in' type='u' name='state'/></method>\
+<property name='ContentType' type='(uu)' access='write'/>\
 </interface></node>";
 
 struct DaemonState {
@@ -64,11 +67,37 @@ struct DaemonState {
     active_path: String,
     session: IbusSession,
     last_mtime: u128,
+    purposes: HashMap<String, u32>,
+}
+
+impl DaemonState {
+    fn activate_path(&mut self, path: &str) {
+        if self.active_path != path {
+            self.active_path = path.to_string();
+        }
+        let purpose = self.purposes.get(path).copied().unwrap_or(0);
+        self.session.set_content_purpose(purpose);
+    }
 }
 
 thread_local! {
     static DAEMON: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
     static MAIN_LOOP: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+    static TRACE_STORE: TraceStore = TraceStore::new(&config_dir());
+}
+
+fn sync_trace_marker() {
+    TRACE_STORE.with(|store| {
+        store.sync_enabled(VERSION);
+    });
+}
+
+fn serve_trace_request() {
+    if trace::enabled() {
+        TRACE_STORE.with(|store| {
+            store.serve_save_request(VERSION);
+        });
+    }
 }
 
 pub fn run_ibus_service() -> i32 {
@@ -107,6 +136,7 @@ pub fn run_ibus_service() -> i32 {
     let e_name = cstr("org.freedesktop.IBus.Engine");
     let e_iface = unsafe { g_dbus_node_info_lookup_interface(e_node, e_name.as_ptr()) };
 
+    sync_trace_marker();
     let mut session = IbusSession::new(load_config());
     session.set_us_layout(is_us_keyboard_layout());
     let initial_mtime = effective_config_mtime_nanos(session.engine.config());
@@ -118,6 +148,7 @@ pub fn run_ibus_service() -> i32 {
             active_path: String::new(),
             session,
             last_mtime: initial_mtime,
+            purposes: HashMap::new(),
         });
     });
 
@@ -310,7 +341,9 @@ fn handle_process_key(
     let (res, esc_word) = DAEMON.with(|d| {
         let mut b = d.borrow_mut();
         let st_d = b.as_mut().expect("daemon state");
-        st_d.active_path = path.to_string();
+        if st_d.active_path != path {
+            st_d.activate_path(path);
+        }
         if need_clip {
             st_d.session.set_clipboard_text(clip_opt);
         }
@@ -332,6 +365,9 @@ fn handle_process_key(
         let bv = g_variant_new_boolean(if res.handled { 1 } else { 0 });
         let ret = g_variant_new_tuple(&bv, 1);
         g_dbus_method_invocation_return_value(invocation, ret);
+    }
+    if (st & IBUS_RELEASE_MASK) == 0 {
+        serve_trace_request();
     }
 }
 
@@ -362,9 +398,22 @@ fn dispatch_non_key_method(
         }
         "SetSurroundingText" => {
             if let Some((txt, cur)) = unsafe { extract_surrounding_args(parameters) } {
+                let anchor = unsafe { extract_u32_arg(parameters, 2) }.unwrap_or(cur);
                 DAEMON.with(|d| {
                     if let Some(st) = d.borrow_mut().as_mut() {
-                        st.session.set_surrounding_text(txt, cur);
+                        st.session.set_surrounding_text_at(txt, cur, anchor);
+                    }
+                });
+            }
+        }
+        "Set" => {
+            if let Some((purpose, _hints)) = unsafe { extract_content_type(parameters) } {
+                DAEMON.with(|d| {
+                    if let Some(st) = d.borrow_mut().as_mut() {
+                        st.purposes.insert(path.to_string(), purpose);
+                        if st.active_path == path {
+                            st.session.set_content_purpose(purpose);
+                        }
                     }
                 });
             }
@@ -379,23 +428,29 @@ fn dispatch_non_key_method(
                 .filter(|a| !a.trim().is_empty())
                 .unwrap_or(client);
             let us = is_us_keyboard_layout();
+            sync_trace_marker();
             let ops = DAEMON.with(|d| {
                 let mut b = d.borrow_mut();
                 let st = b.as_mut().expect("daemon state");
-                st.active_path = path.to_string();
+                st.activate_path(path);
                 st.session.set_us_layout(us);
                 st.session.focus_in(&app)
             });
             for op in ops {
                 apply_dbus_op(conn, path, op);
             }
+            serve_trace_request();
         }
         "FocusOut" | "FocusOutId" | "Disable" => {
             hide_linux_caret_hud();
+            if method == "Disable" {
+                trace_event!("focus", "disable");
+            }
             let ops = DAEMON.with(|d| d.borrow_mut().as_mut().map(|s| s.session.focus_out()).unwrap_or_default());
             for op in ops {
                 apply_dbus_op(conn, path, op);
             }
+            serve_trace_request();
         }
         "Reset" => {
             let ops = DAEMON.with(|d| d.borrow_mut().as_mut().map(|s| s.session.reset()).unwrap_or_default());
@@ -405,6 +460,7 @@ fn dispatch_non_key_method(
         }
         "Enable" => {
             let us = is_us_keyboard_layout();
+            trace_event!("focus", "enable us={}", u8::from(us));
             let cfg = DAEMON.with(|d| {
                 let mut b = d.borrow_mut();
                 let st = b.as_mut().expect("daemon state");

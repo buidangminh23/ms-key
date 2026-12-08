@@ -208,6 +208,9 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
         panic!("the test edit is not in the foreground or a keyboard-sharing tool owns the pointer");
     }
 
+    let traced = std::env::var_os("MSKEY_E2E_TRACE").is_some();
+    let _trace_guard = crate::trace_win::test_guard();
+    mskey_core::trace::set_enabled(traced);
     let _hooks = install_hooks();
     e2e_gate::TAG.store(TAG, Ordering::Release);
 
@@ -263,6 +266,13 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
         PostThreadMessageW(app_tid, WM_QUIT, 0, 0);
     }
     app.join().unwrap();
+    let trace = mskey_core::trace::render(env!("CARGO_PKG_VERSION"), "windows", "e2e");
+    mskey_core::trace::set_enabled(false);
+    if let Some(trace) = &trace {
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/e2e-trace.txt");
+        std::fs::write(&out, trace).unwrap();
+        println!("trace written to {}", out.display());
+    }
     println!(
         "runs {runs} forwarded {} injected {}",
         e2e_gate::FORWARDED.load(Ordering::Relaxed),
@@ -273,4 +283,9 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
     }
     assert!(!lost_focus, "the keyboard left the test edit after {runs} runs");
     assert!(failures.is_empty(), "{} of {runs} runs differ", failures.len());
+    if let Some(trace) = trace {
+        for kind in [" key   vk=", " eng   word=", " out   bs=", " send  n=", " echo  vk="] {
+            assert!(trace.contains(kind), "the trace has no {kind:?} line");
+        }
+    }
 }
