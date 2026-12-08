@@ -57,6 +57,34 @@ pub unsafe fn extract_cursor_rect(params: *mut GVariant) -> Option<(i32, i32, i3
     }
 }
 
+pub unsafe fn extract_content_type(params: *mut GVariant) -> Option<(u32, u32)> {
+    if unsafe { g_variant_n_children(params) } < 3 {
+        return None;
+    }
+    if unsafe { extract_str_arg(params, 1) }.as_deref() != Some("ContentType") {
+        return None;
+    }
+    unsafe {
+        let boxed = g_variant_get_child_value(params, 2);
+        let inner = g_variant_get_variant(boxed);
+        let content = if !inner.is_null() && g_variant_n_children(inner) >= 2 {
+            let purpose = g_variant_get_child_value(inner, 0);
+            let hints = g_variant_get_child_value(inner, 1);
+            let pair = (g_variant_get_uint32(purpose), g_variant_get_uint32(hints));
+            g_variant_unref(purpose);
+            g_variant_unref(hints);
+            Some(pair)
+        } else {
+            None
+        };
+        if !inner.is_null() {
+            g_variant_unref(inner);
+        }
+        g_variant_unref(boxed);
+        content
+    }
+}
+
 pub unsafe fn extract_surrounding_args(params: *mut GVariant) -> Option<(String, u32)> {
     if unsafe { g_variant_n_children(params) } < 2 {
         return None;

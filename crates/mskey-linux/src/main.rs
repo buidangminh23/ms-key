@@ -6,6 +6,10 @@ use mskey_linux::config_store::render_ibus_component_xml;
 #[cfg(target_os = "linux")]
 fn run_platform(args: &[String]) -> i32 {
     use mskey_linux::config_store::{ensure_ibus_daemon_running, sync_autostart_from_config};
+    if let Some(pos) = args.iter().position(|a| a == "--trace") {
+        let action = args.get(pos + 1).map(|s| s.as_str());
+        return mskey_linux::trace_store::run_trace_command(action);
+    }
     if args.iter().any(|a| a == "--ibus") {
         sync_autostart_from_config();
         return mskey_linux::ibus_dbus::run_ibus_service();

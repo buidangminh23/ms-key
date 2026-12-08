@@ -2,8 +2,10 @@
 
 pub mod config_store;
 pub mod ibus_logic;
+pub mod ibus_trace;
 pub mod keyval;
 pub mod linux_extra;
+pub mod trace_store;
 
 #[cfg(target_os = "linux")]
 pub mod gio_ffi;
