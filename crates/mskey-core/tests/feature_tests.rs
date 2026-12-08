@@ -1,24 +1,28 @@
 use mskey_core::{
     CaseTransform, Charset, Config, ConvertEncoding, CustomKeyMap, Engine,
-    EngineAction, InputMethod, SwitchPreset, convert_text, convert_with_encoding,
+    EngineAction, InputMethod, MacroEntry, SwitchPreset, convert_text, convert_with_encoding,
     detect_convert_encoding, normalize_tone_style, strip_vietnamese_diacritics, update,
 };
 
 fn simulate(engine: &mut Engine, input: &str) -> String {
     let mut screen = String::new();
+    feed(engine, &mut screen, input);
+    screen
+}
+
+fn feed(engine: &mut Engine, screen: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '\x08' => match engine.process_backspace() {
                 EngineAction::PassThrough => {
                     screen.pop();
                 }
-                act @ EngineAction::Replace { .. } => apply_action(&mut screen, act, None),
+                act @ EngineAction::Replace { .. } => apply_action(screen, act, None),
             },
-            '\x1B' => apply_action(&mut screen, engine.process_escape(), None),
-            _ => apply_action(&mut screen, engine.process_key(ch), Some(ch)),
+            '\x1B' => apply_action(screen, engine.process_escape(), None),
+            _ => apply_action(screen, engine.process_key(ch), Some(ch)),
         }
     }
-    screen
 }
 
 fn apply_action(screen: &mut String, action: EngineAction, passthrough_ch: Option<char>) {
@@ -441,4 +445,271 @@ fn legacy_config_turns_switch_popup_off_once() {
     let fresh = Config::from_json_str(&Config::default().to_json_pretty().unwrap()).unwrap();
     assert_eq!(fresh, Config::default());
     assert!(!fresh.show_switch_osd);
+}
+
+#[test]
+fn keys_typed_outside_vietnamese_mode_forget_the_previous_word() {
+    let mut engine = Engine::new(Config::default());
+    let mut screen = String::new();
+    feed(&mut engine, &mut screen, "vieetj ");
+    engine.set_vietnamese_enabled(false);
+    feed(&mut engine, &mut screen, "abc");
+    engine.set_vietnamese_enabled(true);
+    feed(&mut engine, &mut screen, "\x08s");
+    assert_eq!(screen, "việt abs");
+    assert_eq!(engine.current_word(), "s");
+
+    let mut held = Engine::new(Config::default());
+    let mut held_screen = String::new();
+    feed(&mut held, &mut held_screen, "vieetj ");
+    held.set_temporary_english(true);
+    feed(&mut held, &mut held_screen, "abc");
+    held.set_temporary_english(false);
+    feed(&mut held, &mut held_screen, "\x08s");
+    assert_eq!(held_screen, "việt abs");
+
+    let mut synced = Engine::new(Config::default());
+    let mut synced_screen = String::new();
+    feed(&mut synced, &mut synced_screen, "vieetj ");
+    let on = synced.config().clone();
+    synced.update_config(Config {
+        vietnamese_enabled: false,
+        ..on.clone()
+    });
+    feed(&mut synced, &mut synced_screen, "abc");
+    synced.update_config(on);
+    feed(&mut synced, &mut synced_screen, "\x08s");
+    assert_eq!(synced_screen, "việt abs");
+
+    for temporary in [false, true] {
+        let mut bypassed = Engine::new(Config::default());
+        let mut bypassed_screen = String::new();
+        feed(&mut bypassed, &mut bypassed_screen, "vieetj ");
+        if temporary {
+            bypassed.set_temporary_english(true);
+            bypassed.set_temporary_english(false);
+        } else {
+            bypassed.set_vietnamese_enabled(false);
+            bypassed.set_vietnamese_enabled(true);
+        }
+        bypassed_screen.push_str("abc");
+        feed(&mut bypassed, &mut bypassed_screen, "\x08s");
+        assert_eq!(bypassed_screen, "việt abs", "temporary {temporary}");
+    }
+}
+
+#[test]
+fn undo_toggle_on_the_active_word_always_rewrites_the_screen() {
+    let mut engine = Engine::new(Config::default());
+    let mut screen = String::new();
+    feed(&mut engine, &mut screen, "pass");
+    assert_eq!(screen, "pas");
+    assert_eq!(engine.raw_word(), "pass");
+
+    let to_raw = engine.toggle_last_committed_word();
+    assert_eq!(
+        to_raw,
+        EngineAction::Replace {
+            backspaces: 0,
+            text: "s".into()
+        }
+    );
+    apply_action(&mut screen, to_raw, None);
+    assert_eq!(screen, "pass");
+    assert_eq!(engine.current_word(), "pass");
+
+    let back = engine.toggle_last_committed_word();
+    apply_action(&mut screen, back, None);
+    assert_eq!(screen, "pas");
+    assert_eq!(engine.current_word(), "pas");
+
+    let mut plain = Engine::new(Config::default());
+    let mut plain_screen = String::new();
+    feed(&mut plain, &mut plain_screen, "pa");
+    assert_eq!(plain.toggle_last_committed_word(), EngineAction::PassThrough);
+}
+
+#[test]
+fn undo_toggle_twice_keeps_backspace_in_step_with_the_raw_keys() {
+    let untouched = type_with(|_| {}, "vieetj\x08\x08k ");
+    assert_eq!(untouched, "vik ");
+
+    let mut engine = Engine::new(Config::default());
+    let mut screen = String::new();
+    feed(&mut engine, &mut screen, "vieetj");
+    let to_raw = engine.toggle_last_committed_word();
+    apply_action(&mut screen, to_raw, None);
+    assert_eq!(screen, "vieetj");
+    let back = engine.toggle_last_committed_word();
+    apply_action(&mut screen, back, None);
+    assert_eq!(screen, "việt");
+    feed(&mut engine, &mut screen, "\x08\x08");
+    assert_eq!(engine.raw_word(), "vi");
+    feed(&mut engine, &mut screen, "k ");
+    assert_eq!(screen, untouched);
+}
+
+#[test]
+fn tcvn3_keeps_plain_capitals_and_lowers_only_accented_ones() {
+    let to_tcvn3 = |s: &str| convert_text(s, Charset::Unicode, Charset::Tcvn3, CaseTransform::None);
+    assert_eq!(to_tcvn3("ANH EM"), "ANH EM");
+    assert_eq!(to_tcvn3("AEIOUY aeiouy Anh Yeu"), "AEIOUY aeiouy Anh Yeu");
+    assert_eq!(to_tcvn3("Á È Ỷ"), to_tcvn3("á è ỷ"));
+    assert_ne!(to_tcvn3("ĐĂÂÊÔƠƯ"), to_tcvn3("đăâêôơư"));
+    assert_eq!(
+        to_tcvn3("VIỆT NAM"),
+        format!("VI{}T NAM", to_tcvn3("ệ"))
+    );
+    let shout = "ANH YÊU EM";
+    let back = convert_text(&to_tcvn3(shout), Charset::Tcvn3, Charset::Unicode, CaseTransform::None);
+    assert_eq!(back, "ANH YÊU EM");
+}
+
+#[test]
+fn composite_text_is_detected_after_a_leading_wide_letter() {
+    for sample in ["Đường ước", "ước mơ", "Ưu tiên số một", "Đắk Lắk"] {
+        let nfd = convert_text(sample, Charset::Unicode, Charset::UnicodeComposite, CaseTransform::None);
+        assert_ne!(nfd, sample);
+        assert_eq!(detect_convert_encoding(&nfd), ConvertEncoding::UnicodeComposite, "{sample}");
+        assert_eq!(detect_convert_encoding(sample), ConvertEncoding::Unicode, "{sample}");
+        assert_eq!(
+            convert_with_encoding(&nfd, detect_convert_encoding(&nfd), ConvertEncoding::Unicode, CaseTransform::None),
+            sample
+        );
+    }
+}
+
+#[test]
+fn macro_text_round_trips_any_expansion_and_still_reads_older_files() {
+    let expansions = [
+        r"C:\new\notes",
+        r"\\server\share\",
+        "Trân trọng, ",
+        "   ",
+        "\tindented\t",
+        "line one\nline two\r\nline three\n",
+        "lone return\r",
+        r"literal \n, \e, \r and \\",
+        "trailing nbsp\u{a0}",
+        "",
+        " leading space",
+        "a:b:c",
+        "# not a comment",
+    ];
+    let cfg = Config {
+        macros: expansions
+            .iter()
+            .enumerate()
+            .map(|(i, expansion)| MacroEntry {
+                shortcut: format!("m{i}"),
+                expansion: (*expansion).into(),
+                enabled: true,
+            })
+            .collect(),
+        ..Config::default()
+    };
+    let text = cfg.format_macro_text();
+    assert_eq!(text.lines().count(), expansions.len() + 1);
+    assert!(text.lines().any(|line| line == r"m0:C:\\new\\notes"));
+    assert_eq!(Config::parse_macro_text(&text), cfg.macros);
+    let notepad_copy = format!("\u{feff}{}", text.replace('\n', "\r\n"));
+    assert_eq!(Config::parse_macro_text(&notepad_copy), cfg.macros);
+    let reexported = Config {
+        macros: Config::parse_macro_text(&text),
+        ..Config::default()
+    };
+    assert_eq!(reexported.format_macro_text(), text);
+
+    let older = [
+        "# MS Key Macros",
+        r"path:C:\Users\me",
+        r"unc:\\server\share",
+        r"nl:a\nb",
+        r"end:tail\e ",
+        "",
+    ]
+    .join("\n");
+    let parsed = Config::parse_macro_text(&older);
+    let read: Vec<(&str, &str)> = parsed
+        .iter()
+        .map(|m| (m.shortcut.as_str(), m.expansion.as_str()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("path", r"C:\Users\me"),
+            ("unc", r"\\server\share"),
+            ("nl", "a\nb"),
+            ("end", r"tail\e"),
+        ]
+    );
+    let bare = Config::parse_macro_text(&format!("\u{feff}{}\n", r"unc:\\server\share"));
+    assert_eq!(bare[0].shortcut, "unc");
+    assert_eq!(bare[0].expansion, r"\\server\share");
+}
+
+#[test]
+fn custom_date_format_keeps_single_letters_between_tokens() {
+    let cfg = Config {
+        macros: Config::parse_macro_text(
+            "iso:{date:YYYY-MM-DDTHH:mm:ssZ}\ngio:{date:HHhmm}\njp:{date:YYYY年MM月DD日}\nword:{date:hmm common DDth}\n",
+        ),
+        ..Config::default()
+    };
+    let mut engine = Engine::new(cfg);
+    engine.set_clock_offset_secs(7 * 3_600);
+    let shape = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_ascii_digit() { '9' } else { c })
+            .collect()
+    };
+
+    let iso = simulate(&mut engine, "iso ");
+    assert_eq!(shape(iso.trim_end()), "9999-99-99T99:99:99Z", "{iso}");
+
+    let gio = simulate(&mut engine, "gio ");
+    assert_eq!(shape(gio.trim_end()), "99h99", "{gio}");
+
+    let jp = simulate(&mut engine, "jp ");
+    assert_eq!(shape(jp.trim_end()), "9999年99月99日", "{jp}");
+
+    let word = simulate(&mut engine, "word ");
+    assert_eq!(word.trim_end(), "hmm common DDth", "{word}");
+}
+
+#[test]
+fn custom_date_format_replaces_tokens_but_not_letters_inside_words() {
+    let cfg = Config {
+        macros: Config::parse_macro_text(
+            "vn:{date:DD tháng MM năm YYYY}\nen:{date:Month M, day D at H:m:s}\ntg:{date:YYYYMMDD-HHmmss}\nlit:{date:Ms MD Hm sms YYY ddd}\n",
+        ),
+        ..Config::default()
+    };
+    let mut engine = Engine::new(cfg);
+    engine.set_clock_offset_secs(7 * 3_600);
+    let digits = |s: &str, n: usize| s.len() == n && s.chars().all(|c| c.is_ascii_digit());
+    let number = |s: &str| !s.is_empty() && s.len() <= 2 && s.chars().all(|c| c.is_ascii_digit());
+
+    let vn = simulate(&mut engine, "vn ");
+    let vn_parts: Vec<&str> = vn.trim_end().split(' ').collect();
+    assert_eq!(vn_parts.len(), 5, "{vn}");
+    assert_eq!((vn_parts[1], vn_parts[3]), ("tháng", "năm"), "{vn}");
+    assert!(digits(vn_parts[0], 2) && digits(vn_parts[2], 2) && digits(vn_parts[4], 4), "{vn}");
+
+    let en = simulate(&mut engine, "en ");
+    let en_rest = en.trim_end().strip_prefix("Month ").unwrap_or_else(|| panic!("{en}"));
+    let (month, en_rest) = en_rest.split_once(", day ").unwrap_or_else(|| panic!("{en}"));
+    let (day, clock) = en_rest.split_once(" at ").unwrap_or_else(|| panic!("{en}"));
+    let clock_parts: Vec<&str> = clock.split(':').collect();
+    assert!(number(month) && number(day), "{en}");
+    assert!(clock_parts.len() == 3 && clock_parts.iter().all(|p| number(p)), "{en}");
+
+    let tg = simulate(&mut engine, "tg ");
+    let (date, time) = tg.trim_end().split_once('-').unwrap_or_else(|| panic!("{tg}"));
+    assert!(digits(date, 8) && digits(time, 6), "{tg}");
+    assert_eq!(&date[..4], vn_parts[4]);
+
+    let lit = simulate(&mut engine, "lit ");
+    let weekday = lit.trim_end().strip_prefix("Ms MD Hm sms YYY ").unwrap_or_else(|| panic!("{lit}"));
+    assert!(weekday.starts_with("Thứ ") || weekday == "Chủ Nhật", "{lit}");
 }

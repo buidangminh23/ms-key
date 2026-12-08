@@ -78,6 +78,29 @@ fn assert_file_exists(path: &Path) {
     assert!(path.exists(), "expected file to exist: {}", path.display());
 }
 
+fn cli_asset_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => match std::env::consts::ARCH {
+            "aarch64" => "mskey-cli-9.9.9-windows-arm64.zip",
+            _ => "mskey-cli-9.9.9-windows-x64.zip",
+        },
+        "macos" => "mskey-cli-9.9.9-macos-universal.tar.gz",
+        _ => match std::env::consts::ARCH {
+            "aarch64" => "mskey-cli-9.9.9-linux-arm64.tar.gz",
+            _ => "mskey-cli-9.9.9-linux-amd64.tar.gz",
+        },
+    }
+}
+
+fn dir_entry_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("list directory")
+        .map(|entry| entry.expect("directory entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn help_and_version_commands() {
     for flag in ["--help", "-h", "help"] {
@@ -415,17 +438,7 @@ fn update_command_checks_and_downloads_with_sha256_verification() {
             _ => "MSKey-9.9.9-linux-amd64.tar.gz",
         },
     };
-    let cli_name = match std::env::consts::OS {
-        "windows" => match std::env::consts::ARCH {
-            "aarch64" => "mskey-cli-9.9.9-windows-arm64.zip",
-            _ => "mskey-cli-9.9.9-windows-x64.zip",
-        },
-        "macos" => "mskey-cli-9.9.9-macos-universal.tar.gz",
-        _ => match std::env::consts::ARCH {
-            "aarch64" => "mskey-cli-9.9.9-linux-arm64.tar.gz",
-            _ => "mskey-cli-9.9.9-linux-amd64.tar.gz",
-        },
-    };
+    let cli_name = cli_asset_name();
 
     let src_payload = b"mskey-release-archive-bytes";
     let src_file = dir.file(pkg_name);
@@ -514,4 +527,211 @@ fn update_command_checks_and_downloads_with_sha256_verification() {
     assert!(!bad_out.status.success());
     assert!(stderr_str(&bad_out).contains("SHA-256 verification failed"));
     assert!(!bad_dir.join(pkg_name).exists());
+}
+
+#[test]
+fn update_apply_works_in_its_own_directory_and_never_in_a_caller_one() {
+    let dir = TempDir::new("mskey_cli_apply");
+    let cli_name = cli_asset_name();
+    let payload = b"not-a-real-archive";
+    let src_file = dir.file(cli_name);
+    fs::write(&src_file, payload).expect("write fake cli package");
+    let digest = mskey_core::update::sha256_bytes(payload);
+    let file_url = format!("file:///{}", src_file.to_string_lossy().trim_start_matches('/'));
+    let manifest_json = serde_json::json!({
+        "draft": false,
+        "tag_name": "v9.9.9",
+        "html_url": "https://github.com/buidangminh23/ms-key/releases/tag/v9.9.9",
+        "body": "Test release",
+        "assets": [
+            {
+                "name": cli_name,
+                "browser_download_url": file_url,
+                "size": payload.len()
+            }
+        ]
+    });
+    let manifest_path = dir.file("release.json");
+    fs::write(&manifest_path, manifest_json.to_string()).expect("write manifest");
+    let sums_path = dir.file("SHA256SUMS");
+    fs::write(&sums_path, format!("{digest}  {cli_name}\n")).expect("write sums");
+
+    let user_dir = dir.file("documents");
+    fs::create_dir_all(&user_dir).expect("create user dir");
+    fs::write(user_dir.join("thesis.txt"), "years of work").expect("write user file");
+
+    let refused = run_args(&[
+        "update",
+        "--apply",
+        "--to-dir",
+        &user_dir.to_string_lossy(),
+        "--manifest",
+        &manifest_path.to_string_lossy(),
+        "--checksums",
+        &sums_path.to_string_lossy(),
+    ]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr_str(&refused).contains("--to-dir cannot be combined with --apply"),
+        "{}",
+        stderr_str(&refused)
+    );
+    assert_eq!(dir_entry_names(&user_dir), ["thesis.txt"]);
+    assert_eq!(
+        fs::read_to_string(user_dir.join("thesis.txt")).expect("read user file"),
+        "years of work"
+    );
+
+    let temp_root = dir.file("temp");
+    fs::create_dir_all(&temp_root).expect("create temp root");
+    let broken = mskey_cmd()
+        .args([
+            "update",
+            "--apply",
+            "--manifest",
+            &manifest_path.to_string_lossy(),
+            "--checksums",
+            &sums_path.to_string_lossy(),
+        ])
+        .env("TMPDIR", &temp_root)
+        .env("TMP", &temp_root)
+        .env("TEMP", &temp_root)
+        .output()
+        .expect("failed to run mskey binary");
+    assert!(!broken.status.success());
+    assert!(stderr_str(&broken).contains("extract"), "{}", stderr_str(&broken));
+    let leftovers: Vec<String> = dir_entry_names(&temp_root)
+        .into_iter()
+        .filter(|name| name.starts_with("mskey-cli-update-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(run_args(&["--version"]).status.success());
+}
+
+#[test]
+fn convert_to_tcvn3_keeps_plain_capital_letters() {
+    let shout = run_with_stdin(&["convert", "--from", "unicode", "--to", "tcvn3"], b"ANH EM");
+    assert!(shout.status.success(), "{}", stderr_str(&shout));
+    assert_eq!(stdout_str(&shout), "ANH EM");
+
+    let mixed = run_with_stdin(
+        &["convert", "--from", "unicode", "--to", "tcvn3"],
+        "YÊU EM Anh".as_bytes(),
+    );
+    assert!(mixed.status.success(), "{}", stderr_str(&mixed));
+    let back = run_with_stdin(&["convert", "--from", "tcvn3", "--to", "unicode"], &mixed.stdout);
+    assert!(back.status.success(), "{}", stderr_str(&back));
+    assert_eq!(stdout_str(&back), "YÊU EM Anh");
+}
+
+#[test]
+fn detection_skips_a_bom_and_sees_composite_marks_after_wide_letters() {
+    let sample = "Đường ước";
+    let nfd = convert_with_encoding(sample, ConvertEncoding::Unicode, ConvertEncoding::UnicodeComposite, CaseTransform::None);
+    let tcvn3 = convert_with_encoding("Tiếng Việt", ConvertEncoding::Unicode, ConvertEncoding::Tcvn3, CaseTransform::None);
+    let viqr = "Tie^'ng Vie^.t";
+    let with_bom = |text: &str| format!("\u{feff}{text}").into_bytes();
+
+    let cases = [
+        (nfd.clone().into_bytes(), "nfd"),
+        (with_bom(&nfd), "nfd"),
+        (with_bom(&tcvn3), "tcvn3"),
+        (with_bom(viqr), "viqr"),
+        (with_bom(sample), "unicode"),
+    ];
+    for (bytes, expected) in &cases {
+        let out = run_with_stdin(&["detect"], bytes);
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        assert_eq!(stdout_str(&out).trim(), *expected);
+    }
+
+    let from_nfd = run_with_stdin(&["convert", "--from", "auto", "--to", "unicode"], nfd.as_bytes());
+    assert!(from_nfd.status.success(), "{}", stderr_str(&from_nfd));
+    assert_eq!(stdout_str(&from_nfd), sample);
+
+    let from_bom_tcvn3 = run_with_stdin(&["convert", "--from", "auto", "--to", "unicode"], &with_bom(&tcvn3));
+    assert!(from_bom_tcvn3.status.success(), "{}", stderr_str(&from_bom_tcvn3));
+    assert_eq!(stdout_str(&from_bom_tcvn3).trim_start_matches('\u{feff}'), "Tiếng Việt");
+}
+
+#[test]
+fn macros_export_then_import_keeps_backslashes_and_trailing_spaces() {
+    let dir = TempDir::new("mskey_cli_macro_escape");
+    let source_cfg = Config {
+        macros: vec![
+            mskey_core::MacroEntry {
+                shortcut: "notes".into(),
+                expansion: r"C:\new\notes".into(),
+                enabled: true,
+            },
+            mskey_core::MacroEntry {
+                shortcut: "tt".into(),
+                expansion: "Trân trọng, ".into(),
+                enabled: true,
+            },
+            mskey_core::MacroEntry {
+                shortcut: "addr".into(),
+                expansion: "Số 1\nHà Nội".into(),
+                enabled: true,
+            },
+        ],
+        ..Config::default()
+    };
+    fs::write(
+        dir.file("source.json"),
+        source_cfg.to_json_pretty().expect("serialize source config"),
+    )
+    .expect("write source config");
+    fs::write(
+        dir.file("target.json"),
+        Config::default().to_json_pretty().expect("serialize target config"),
+    )
+    .expect("write target config");
+
+    let export_out = run_args(&[
+        "macros",
+        "export",
+        "--config",
+        &dir.path_str("source.json"),
+        "--out",
+        &dir.path_str("macros.txt"),
+    ]);
+    assert!(export_out.status.success(), "{}", stderr_str(&export_out));
+    let exported = fs::read_to_string(dir.file("macros.txt")).expect("read exported macros");
+    assert!(exported.lines().any(|line| line == r"notes:C:\\new\\notes"), "{exported}");
+    assert!(exported.lines().any(|line| line == r"addr:Số 1\nHà Nội"), "{exported}");
+
+    let import_out = run_args(&[
+        "macros",
+        "import",
+        "--config",
+        &dir.path_str("target.json"),
+        "--file",
+        &dir.path_str("macros.txt"),
+        "--replace",
+    ]);
+    assert!(import_out.status.success(), "{}", stderr_str(&import_out));
+    let target_cfg = Config::from_json_str(&fs::read_to_string(dir.file("target.json")).expect("read target"))
+        .expect("parse target config");
+    assert_eq!(target_cfg.macros, source_cfg.macros);
+
+    fs::write(
+        dir.file("older.txt"),
+        ["# MS Key Macros", r"unc:\\server\share", r"two:a\nb", ""].join("\n"),
+    )
+    .expect("write older macro file");
+    let older_out = run_args(&[
+        "macros",
+        "import",
+        "--config",
+        &dir.path_str("target.json"),
+        "--file",
+        &dir.path_str("older.txt"),
+        "--replace",
+    ]);
+    assert!(older_out.status.success(), "{}", stderr_str(&older_out));
+    let older_cfg = Config::from_json_str(&fs::read_to_string(dir.file("target.json")).expect("read target"))
+        .expect("parse target config");
+    assert_eq!(older_cfg.macros[0].expansion, r"\\server\share");
+    assert_eq!(older_cfg.macros[1].expansion, "a\nb");
 }

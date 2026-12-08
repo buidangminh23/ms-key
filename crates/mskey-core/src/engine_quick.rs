@@ -167,56 +167,90 @@ fn current_date_parts(clock_offset_secs: i64) -> DateParts {
     }
 }
 
+const DATE_RUN_TOKENS: [&str; 9] = ["YYYY", "YY", "MM", "DD", "HH", "mm", "ss", "dddd", "ddd"];
+const DATE_SINGLE_TOKENS: [&str; 5] = ["M", "D", "H", "m", "s"];
+const DATE_TOKEN_LETTERS: &str = "YMDHmsd";
+
+fn is_date_word_char(ch: char) -> bool {
+    ch.is_alphabetic() || ('\u{0300}'..='\u{036F}').contains(&ch)
+}
+
+enum DatePiece<'a> {
+    Token(&'static str),
+    Literal(&'a str),
+}
+
+fn split_date_run(run: &str) -> Option<Vec<DatePiece<'_>>> {
+    if let Some(single) = DATE_SINGLE_TOKENS.into_iter().find(|token| *token == run) {
+        return Some(vec![DatePiece::Token(single)]);
+    }
+    let mut pieces = Vec::new();
+    let mut rest = run;
+    let mut after_token = false;
+    while let Some(ch) = rest.chars().next() {
+        if let Some(token) = DATE_RUN_TOKENS
+            .into_iter()
+            .find(|token| rest.starts_with(token))
+        {
+            pieces.push(DatePiece::Token(token));
+            rest = &rest[token.len()..];
+            after_token = true;
+            continue;
+        }
+        if !after_token || DATE_TOKEN_LETTERS.contains(ch) {
+            return None;
+        }
+        let (literal, tail) = rest.split_at(ch.len_utf8());
+        pieces.push(DatePiece::Literal(literal));
+        rest = tail;
+        after_token = false;
+    }
+    Some(pieces)
+}
+
+fn push_date_token(out: &mut String, token: &str, dt: &DateParts) {
+    match token {
+        "YYYY" => out.push_str(&format!("{:04}", dt.year)),
+        "YY" => out.push_str(&format!("{:02}", dt.year.rem_euclid(100))),
+        "MM" => out.push_str(&format!("{:02}", dt.month)),
+        "M" => out.push_str(&dt.month.to_string()),
+        "DD" => out.push_str(&format!("{:02}", dt.day)),
+        "D" => out.push_str(&dt.day.to_string()),
+        "HH" => out.push_str(&format!("{:02}", dt.hour)),
+        "H" => out.push_str(&dt.hour.to_string()),
+        "mm" => out.push_str(&format!("{:02}", dt.minute)),
+        "m" => out.push_str(&dt.minute.to_string()),
+        "ss" => out.push_str(&format!("{:02}", dt.second)),
+        "s" => out.push_str(&dt.second.to_string()),
+        _ => out.push_str(WEEKDAYS_VI[dt.weekday_idx]),
+    }
+}
+
 fn format_custom_date(fmt: &str, dt: &DateParts) -> String {
     let mut out = String::with_capacity(fmt.len() + 8);
-    let mut i = 0;
-    while i < fmt.len() {
-        let rest = &fmt[i..];
-        if rest.starts_with("YYYY") {
-            out.push_str(&format!("{:04}", dt.year));
-            i += 4;
-        } else if rest.starts_with("YY") {
-            out.push_str(&format!("{:02}", dt.year.rem_euclid(100)));
-            i += 2;
-        } else if rest.starts_with("MM") {
-            out.push_str(&format!("{:02}", dt.month));
-            i += 2;
-        } else if rest.starts_with('M') {
-            out.push_str(&dt.month.to_string());
-            i += 1;
-        } else if rest.starts_with("DD") {
-            out.push_str(&format!("{:02}", dt.day));
-            i += 2;
-        } else if rest.starts_with('D') {
-            out.push_str(&dt.day.to_string());
-            i += 1;
-        } else if rest.starts_with("HH") {
-            out.push_str(&format!("{:02}", dt.hour));
-            i += 2;
-        } else if rest.starts_with('H') {
-            out.push_str(&dt.hour.to_string());
-            i += 1;
-        } else if rest.starts_with("mm") {
-            out.push_str(&format!("{:02}", dt.minute));
-            i += 2;
-        } else if rest.starts_with('m') {
-            out.push_str(&dt.minute.to_string());
-            i += 1;
-        } else if rest.starts_with("ss") {
-            out.push_str(&format!("{:02}", dt.second));
-            i += 2;
-        } else if rest.starts_with('s') {
-            out.push_str(&dt.second.to_string());
-            i += 1;
-        } else if rest.starts_with("dddd") || rest.starts_with("ddd") {
-            out.push_str(WEEKDAYS_VI[dt.weekday_idx]);
-            i += if rest.starts_with("dddd") { 4 } else { 3 };
-        } else if let Some(ch) = rest.chars().next() {
+    let mut rest = fmt;
+    while let Some(ch) = rest.chars().next() {
+        if !is_date_word_char(ch) {
             out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
+            rest = &rest[ch.len_utf8()..];
+            continue;
         }
+        let end = rest
+            .find(|c: char| !is_date_word_char(c))
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        match split_date_run(run) {
+            Some(pieces) => {
+                for piece in pieces {
+                    match piece {
+                        DatePiece::Token(token) => push_date_token(&mut out, token, dt),
+                        DatePiece::Literal(literal) => out.push_str(literal),
+                    }
+                }
+            }
+            None => out.push_str(run),
+        }
+        rest = tail;
     }
     out
 }

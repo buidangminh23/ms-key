@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mskey_core::update::{
     GITHUB_LATEST_RELEASE_API, ReleaseAsset, ReleaseInfo, checksum_asset, expected_sha256_for,
@@ -94,6 +95,12 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
     if check_only && (download || apply) {
         return Err("--check cannot be combined with --download or --apply".to_string());
     }
+    if apply && to_dir.is_some() {
+        return Err(
+            "--to-dir cannot be combined with --apply (the update is unpacked in a private temporary directory)"
+                .to_string(),
+        );
+    }
 
     let resolved_target = target.unwrap_or(if apply {
         UpdateTarget::Cli
@@ -141,15 +148,21 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
         return Err(format!("missing SHA-256 entry for '{}' in checksums", asset.name));
     }
 
-    let dest_dir = to_dir.unwrap_or_else(|| {
-        if apply {
-            env::temp_dir().join(format!("mskey-cli-update-{}", std::process::id()))
-        } else {
-            env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    let work_dir = if apply {
+        Some(PrivateWorkDir::create()?)
+    } else {
+        None
+    };
+    let dest_dir = match &work_dir {
+        Some(dir) => dir.path.clone(),
+        None => {
+            let dir = to_dir
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("failed to create directory '{}': {e}", dir.display()))?;
+            dir
         }
-    });
-    fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("failed to create directory '{}': {e}", dest_dir.display()))?;
+    };
 
     let file_name = asset
         .name
@@ -168,7 +181,7 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
 
     if apply {
         let exe_path = install_cli_archive(&pkg_path, &dest_dir)?;
-        let _ = fs::remove_dir_all(&dest_dir);
+        drop(work_dir);
         if json_mode {
             let payload = serde_json::json!({
                 "status": "applied",
@@ -330,9 +343,59 @@ fn load_checksums_text(
     String::from_utf8(bytes).map_err(|_| "checksum file is not valid UTF-8".to_string())
 }
 
+struct PrivateWorkDir {
+    path: PathBuf,
+}
+
+impl PrivateWorkDir {
+    fn create() -> Result<Self, String> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self::create_at(env::temp_dir().join(format!(
+            "mskey-cli-update-{}-{stamp:x}",
+            std::process::id()
+        )))
+    }
+
+    fn create_at(path: PathBuf) -> Result<Self, String> {
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&path);
+        created.map_err(|e| {
+            format!(
+                "failed to create private update directory '{}': {e}",
+                path.display()
+            )
+        })?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for PrivateWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn archive_root_binary(unpack_dir: &Path, bin_name: &str) -> Result<PathBuf, String> {
+    let path = unpack_dir.join(bin_name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(path),
+        _ => Err(format!(
+            "'{bin_name}' not found at the top level of the extracted archive"
+        )),
+    }
+}
+
 fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, String> {
     let unpack_dir = work_dir.join("unpacked");
-    fs::create_dir_all(&unpack_dir)
+    fs::create_dir(&unpack_dir)
         .map_err(|e| format!("failed to create unpack directory: {e}"))?;
 
     let lower = pkg_path.to_string_lossy().to_ascii_lowercase();
@@ -344,6 +407,7 @@ fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, Stri
         );
         let out = Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", &ps])
+            .env_remove("PSModulePath")
             .output()
             .map_err(|e| format!("failed to run PowerShell Expand-Archive: {e}"))?;
         if !out.status.success() {
@@ -365,8 +429,7 @@ fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, Stri
     }
 
     let bin_name = if cfg!(windows) { "mskey.exe" } else { "mskey" };
-    let new_bin = find_named_file(&unpack_dir, bin_name)
-        .ok_or_else(|| format!("'{bin_name}' not found inside extracted archive"))?;
+    let new_bin = archive_root_binary(&unpack_dir, bin_name)?;
     let cur_exe = env::current_exe()
         .map_err(|e| format!("failed to locate current executable: {e}"))?;
 
@@ -395,21 +458,6 @@ fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, Stri
         }
     }
     Ok(cur_exe)
-}
-
-fn find_named_file(dir: &Path, filename: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(hit) = find_named_file(&path, filename) {
-                return Some(hit);
-            }
-        } else if path.file_name().and_then(|s| s.to_str()) == Some(filename) {
-            return Some(path);
-        }
-    }
-    None
 }
 
 fn format_check_output(
@@ -458,4 +506,58 @@ fn format_check_output(
         out.push_str(&format!("CLI package:     {} ({})\n", c.name, format_bytes_human(c.size)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_path(name: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!("mskey_update_unit_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn private_work_dir_is_fresh_and_never_adopts_an_existing_directory() {
+        let existing = scratch_path("existing");
+        fs::create_dir_all(&existing).expect("create existing dir");
+        let keep = existing.join("keep.txt");
+        fs::write(&keep, "user data").expect("write user file");
+
+        assert!(PrivateWorkDir::create_at(existing.clone()).is_err());
+        assert_eq!(fs::read_to_string(&keep).expect("user file survives"), "user data");
+        fs::remove_dir_all(&existing).expect("remove existing dir");
+
+        let created = PrivateWorkDir::create().expect("create private dir");
+        let path = created.path.clone();
+        let name = path.file_name().and_then(|s| s.to_str()).expect("dir name");
+        let prefix = format!("mskey-cli-update-{}-", std::process::id());
+        assert!(name.starts_with(&prefix) && name.len() > prefix.len(), "{name}");
+        assert!(path.is_dir());
+        assert!(fs::read_dir(&path).expect("list private dir").next().is_none());
+        assert!(PrivateWorkDir::create_at(path.clone()).is_err());
+        assert!(path.is_dir());
+        fs::write(path.join("package.bin"), "bytes").expect("write into private dir");
+        drop(created);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn update_binary_is_taken_only_from_the_archive_root() {
+        let unpacked = scratch_path("unpacked");
+        let nested = unpacked.join("payload").join("bin");
+        fs::create_dir_all(&nested).expect("create nested dir");
+        fs::write(nested.join("mskey"), "nested").expect("write nested file");
+        assert!(archive_root_binary(&unpacked, "mskey").is_err());
+
+        fs::create_dir(unpacked.join("mskey.exe")).expect("create decoy dir");
+        assert!(archive_root_binary(&unpacked, "mskey.exe").is_err());
+
+        fs::write(unpacked.join("mskey"), "root").expect("write root file");
+        let found = archive_root_binary(&unpacked, "mskey").expect("root binary");
+        assert_eq!(found, unpacked.join("mskey"));
+        assert_eq!(fs::read_to_string(found).expect("read root binary"), "root");
+        fs::remove_dir_all(&unpacked).expect("remove scratch dir");
+    }
 }

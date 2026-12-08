@@ -69,16 +69,19 @@ pub fn detect_charset(input: &str) -> Charset {
 
 pub fn detect_convert_encoding(input: &str) -> ConvertEncoding {
     let mut has_non_ascii_latin1 = false;
+    let mut has_wide = false;
     for ch in input.chars() {
         if is_combining_vi_mark(ch) {
             return ConvertEncoding::UnicodeComposite;
         }
         if (ch as u32) > 0x00FF {
-            return ConvertEncoding::Unicode;
-        }
-        if !ch.is_ascii() {
+            has_wide = true;
+        } else if !ch.is_ascii() {
             has_non_ascii_latin1 = true;
         }
+    }
+    if has_wide {
+        return ConvertEncoding::Unicode;
     }
     if has_non_ascii_latin1 {
         return detect_latin1_encoding(input);

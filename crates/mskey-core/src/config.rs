@@ -506,12 +506,12 @@ impl Config {
     }
 
     pub fn format_macro_text(&self) -> String {
-        let mut out = String::from("# MS Key Macros\n");
+        let mut out = format!("{MACRO_TEXT_ESCAPED_HEADER}\n");
         for m in &self.macros {
             if !m.shortcut.is_empty() {
                 out.push_str(&m.shortcut);
                 out.push(':');
-                out.push_str(&m.expansion.replace('\n', "\\n"));
+                out.push_str(&escape_macro_expansion(&m.expansion));
                 out.push('\n');
             }
         }
@@ -519,6 +519,10 @@ impl Config {
     }
 
     pub fn parse_macro_text(content: &str) -> Vec<MacroEntry> {
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+        let escaped = content
+            .lines()
+            .any(|line| line.trim() == MACRO_TEXT_ESCAPED_HEADER);
         let mut entries = Vec::new();
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -527,7 +531,11 @@ impl Config {
             }
             if let Some((left, right)) = line.split_once(':') {
                 let shortcut = left.trim().to_string();
-                let expansion = right.replace("\\n", "\n");
+                let expansion = if escaped {
+                    unescape_macro_expansion(right)
+                } else {
+                    right.replace("\\n", "\n")
+                };
                 if !shortcut.is_empty() {
                     entries.push(MacroEntry {
                         shortcut,
@@ -539,6 +547,47 @@ impl Config {
         }
         entries
     }
+}
+
+const MACRO_TEXT_ESCAPED_HEADER: &str = "# MS Key Macros v2";
+
+fn escape_macro_expansion(expansion: &str) -> String {
+    let mut out = String::with_capacity(expansion.len() + 2);
+    for ch in expansion.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    if out.ends_with(char::is_whitespace) {
+        out.push_str("\\e");
+    }
+    out
+}
+
+fn unescape_macro_expansion(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('e') => {}
+            _ => {
+                out.push('\\');
+                continue;
+            }
+        }
+        chars.next();
+    }
+    out
 }
 
 fn apply_evkey_setting(config: &mut Config, key: &str, val: &str) {

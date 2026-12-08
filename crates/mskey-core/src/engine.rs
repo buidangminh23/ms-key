@@ -51,7 +51,7 @@ pub struct Engine {
     clipboard_text: Option<String>,
     pending_cursor_left: usize,
     last_esc_word: Option<String>,
-    stashed_undo_display: Option<Vec<char>>,
+    stashed_undo_display: Option<(Vec<char>, Vec<usize>)>,
     history: VecDeque<CommittedWord>,
 }
 
@@ -129,6 +129,7 @@ impl Engine {
         if self.temporary_english != enabled {
             self.temporary_english = enabled;
             self.clear_active_word();
+            self.can_pop_history = false;
             self.bypass_until_whitespace = false;
             self.last_delim = None;
         }
@@ -153,6 +154,7 @@ impl Engine {
     pub fn set_vietnamese_enabled(&mut self, enabled: bool) {
         self.config.vietnamese_enabled = enabled;
         self.clear_active_word();
+        self.can_pop_history = false;
         self.bypass_until_whitespace = false;
         self.last_delim = None;
     }
@@ -206,17 +208,19 @@ impl Engine {
     pub fn toggle_last_committed_word(&mut self) -> EngineAction {
         if !self.display.is_empty() {
             let old_display = self.display.clone();
-            if let Some(stashed) = self.stashed_undo_display.take() {
-                self.display = stashed;
+            if let Some((display, starts)) = self.stashed_undo_display.take() {
+                self.display = display;
+                self.char_raw_starts = starts;
                 self.had_transform = self.display != self.raw;
-                return self.diff_action(&old_display);
+                return self.replace_action(&old_display);
             }
             if self.display != self.raw {
-                self.stashed_undo_display = Some(old_display.clone());
+                let old_starts = std::mem::take(&mut self.char_raw_starts);
+                self.stashed_undo_display = Some((old_display.clone(), old_starts));
                 self.display = self.raw.clone();
                 self.char_raw_starts = (0..self.raw.len()).collect();
                 self.had_transform = false;
-                return self.diff_action(&old_display);
+                return self.replace_action(&old_display);
             }
             return EngineAction::PassThrough;
         }
@@ -664,6 +668,7 @@ impl Engine {
     }
 
     fn process_key_when_disabled(&mut self, ch: char) -> EngineAction {
+        self.can_pop_history = false;
         if self.config.macro_enabled && self.config.macro_when_english {
             self.raw.push(ch);
             self.display.push(ch);
@@ -707,6 +712,17 @@ impl Engine {
                 && ch.is_ascii() && (typed_ch.is_none() || typed_ch == Some(ch)) {
                     return EngineAction::PassThrough;
                 }
+        self.replace_action(old_display)
+    }
+
+    fn replace_action(&self, old_display: &[char]) -> EngineAction {
+        let common = old_display
+            .iter()
+            .zip(self.display.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let backspaces = encoded_len(self.config.charset, &old_display[common..]);
+        let tail: String = self.display[common..].iter().collect();
         let encoded = encode_string(self.config.charset, &tail);
         if backspaces == 0 && encoded.is_empty() {
             return EngineAction::PassThrough;
