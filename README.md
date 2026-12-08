@@ -130,6 +130,7 @@ In Vietnamese mode, a tone can come before the vowel in a word starting with `qu
 
 - **UIA Password detection (Windows)**: queries Windows UI Automation (`IUIAutomation` `IsPassword`) asynchronously so password boxes stay bypassed automatically.
 - Fixes for browser address bar suggestions and terminals.
+- **Typing trace (off by default)**: to report lost or doubled letters, turn on **Chẩn đoán lỗi gõ → Ghi vết gõ** in the tray or menu bar menu (Linux: `mskey-linux --trace on`), then choose **Lưu vết gõ vừa rồi…** (Linux: `mskey-linux --trace save`) right after it happens. The recent key events stay in memory until you save; the file is written to the `traces` folder next to `config.json` and is never sent anywhere. Recognised password fields are recorded as `key=hidden`.
 
 **Settings, Profiles & Sync**
 
