@@ -404,6 +404,9 @@ fn to_tcvn3_char(ch: char) -> String {
             return tcvn.to_string();
         }
     }
+    if ch.is_ascii() {
+        return ch.to_string();
+    }
     let upper_s = ch.to_lowercase().to_string();
     for &(uni, tcvn) in TCVN3_LOWER {
         if uni == upper_s && !matches!(uni, "đ" | "ă" | "â" | "ê" | "ô" | "ơ" | "ư") {

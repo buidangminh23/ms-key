@@ -63,7 +63,7 @@ pub fn run_convert(args: &[String]) -> Result<ExitCode, String> {
     );
     let input = read_encoding_input(in_path.as_deref(), allow_latin1)?;
     let source = match from {
-        FromEncoding::Auto => detect_convert_encoding(&input),
+        FromEncoding::Auto => detect_convert_encoding(strip_bom(&input)),
         FromEncoding::Fixed(enc) => enc,
     };
     let output = convert_with_encoding(&input, source, to, case_mode);
@@ -93,7 +93,7 @@ pub fn run_detect(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let input = read_encoding_input(in_path.as_deref(), true)?;
-    let label = encoding_label(detect_convert_encoding(&input));
+    let label = encoding_label(detect_convert_encoding(strip_bom(&input)));
     let output = if json_mode {
         serde_json::to_string(&serde_json::json!({ "encoding": label }))
             .map_err(|err| format!("failed to format JSON: {err}"))?
