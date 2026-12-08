@@ -319,6 +319,12 @@ fn send_ordered_with(inputs: &mut [INPUT], mut submit: impl FnMut(&[INPUT]) -> u
         progress.submitting += 1;
         OUTPUT.set(progress);
         let count = submit(remaining);
+        mskey_core::trace_event!(
+            "send",
+            "n={} ok={count} seq={:05X}",
+            remaining.len(),
+            (base as usize + 1) & SEQUENCE_MASK
+        );
         let mut progress = OUTPUT.get();
         progress.submitting -= 1;
         if progress.issued == base + remaining.len() as u64 {
@@ -481,6 +487,36 @@ pub fn convert_clipboard_now(target: Charset) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_records_every_submit_with_its_accepted_count() {
+        let _guard = crate::trace_win::test_guard();
+        mskey_core::trace::set_enabled(true);
+        let payload = ReplacePayload {
+            backspaces: 7,
+            text: "xyz".to_string(),
+            trailing_vk: None,
+            browser_suggest_1: false,
+            browser_suggest_2: false,
+            use_clipboard: false,
+            standard_key_send: false,
+            compatible_hook: false,
+            paste_via_shift_insert: false,
+            send_delay_ms: 0,
+        };
+        let mut calls = 0;
+        let result = dispatch_payload_with(payload, 0, |events| {
+            calls += 1;
+            if calls == 1 { 13 } else { events.len() }
+        });
+        let text = mskey_core::trace::render("v", "windows", "now").unwrap();
+        mskey_core::trace::set_enabled(false);
+        assert_eq!(result, Delivery::Complete);
+        assert!(text.lines().any(|line| line.contains(" send  n=20 ok=13 seq=")), "{text}");
+        assert!(text.lines().any(|line| line.contains(" send  n=7 ok=7 seq=")), "{text}");
+        let progress = OUTPUT.get();
+        OUTPUT.set(OutputProgress { observed: progress.accepted, ..progress });
+    }
 
     #[test]
     fn failed_delivery_tracks_only_the_accepted_prefix() {

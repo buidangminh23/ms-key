@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub const CAPACITY: usize = 1024;
+pub const CAPACITY: usize = 4096;
 pub const DETAIL_BYTES: usize = 120;
 pub const MARKER_FILE: &str = "trace-enabled";
 pub const TRACE_DIR: &str = "traces";

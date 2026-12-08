@@ -4,16 +4,18 @@ use std::time::Instant;
 
 use mskey_core::{EngineAction, HoldEnglishKey, SwitchPreset};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetKeyboardState, ToUnicodeEx, VK_BACK, VK_CAPITAL,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F6, VK_F24, VK_HOME, VK_INSERT,
-    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PACKET, VK_PRIOR,
+    VK_RCONTROL,
     VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    LLKHF_EXTENDED, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
@@ -120,6 +122,13 @@ fn refresh_foreground() {
         return;
     }
     let (hwnd, proc_name, class_name, is_us) = query_foreground_info();
+    mskey_core::trace_event!(
+        "focus",
+        "proc={} class={} us={}",
+        mskey_core::trace::esc(mskey_core::trace::tail(&proc_name, 32)),
+        mskey_core::trace::esc(mskey_core::trace::tail(&class_name, 40)),
+        u8::from(is_us)
+    );
     crate::uia::reset_cached();
     if let Ok(mut caps) = CAPS_TAP.lock() {
         caps.reset();
@@ -160,6 +169,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         )
     {
         crate::uia::notify_focus_check();
+        mskey_core::trace_event!("reset", "mouse");
         let caret_info = with_state(|st| {
             st.engine.reset_all();
             if st.engine.config().show_caret_osd {
@@ -190,28 +200,39 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     };
     #[cfg(not(test))]
     let simulated_hardware = false;
+    let tracing = mskey_core::trace::enabled();
     if !simulated_hardware
         && ((kb.flags & LLKHF_INJECTED) != 0 || kb.dwExtraInfo == MSKEY_EXTRA_INFO)
     {
         acknowledge_output(kb.dwExtraInfo);
+        if tracing {
+            trace_injected_key(kb, wparam as u32);
+        }
         if kb.vkCode as u16 == VK_CAPITAL && !crate::hook_send::is_own_output(kb.dwExtraInfo) {
             let pressed = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             crate::state::try_with_state(|st| st.note_external_capslock(pressed));
         }
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
-    if crate::state::state_is_held_here() {
-        return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
-    }
     let msg = wparam as u32;
     let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
     let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+    if crate::state::state_is_held_here() {
+        if tracing && (is_down || is_up) {
+            trace_key(kb, is_down, crate::uia::is_password_focused(), "pass(busy)");
+        }
+        return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
+    }
     if !is_down && !is_up {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
 
     let vk = kb.vkCode as u16;
-    let delivery = match handle_key_event(vk, kb.scanCode, is_down, is_up) {
+    let decision = handle_key_event(vk, kb.scanCode, is_down, is_up);
+    if tracing {
+        trace_decision(kb, is_down, trace_focus_is_hidden(), &decision);
+    }
+    let delivery = match decision {
         KeyDecision::Pass => return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) },
         KeyDecision::Consume => return 1,
         KeyDecision::Forward(literal) => {
@@ -227,12 +248,93 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
     };
     if delivery != Delivery::Complete {
+        mskey_core::trace_event!("reset", "delivery={delivery:?}");
         with_state(|st| st.engine.reset_all());
     }
     if delivery == Delivery::Rejected {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
     1
+}
+
+fn trace_key(kb: &KBDLLHOOKSTRUCT, is_down: bool, hidden: bool, outcome: &str) {
+    let direction = if is_down { "dn" } else { "up" };
+    let injected = u8::from(kb.flags & LLKHF_INJECTED != 0);
+    let age = unsafe { GetTickCount() }.wrapping_sub(kb.time);
+    if hidden {
+        mskey_core::trace_event!(
+            "key",
+            "{} {direction} inj={injected} age={age} -> {outcome}",
+            mskey_core::trace::HIDDEN_KEY
+        );
+    } else {
+        mskey_core::trace_event!(
+            "key",
+            "vk={:02X} sc={:02X} {direction} ext={} inj={injected} age={age} -> {outcome}",
+            kb.vkCode,
+            kb.scanCode,
+            u8::from(kb.flags & LLKHF_EXTENDED != 0)
+        );
+    }
+}
+
+fn trace_focus_is_hidden() -> bool {
+    crate::platform_extra::is_focused_password_field(crate::platform_extra::focused_control())
+}
+
+fn trace_injected_key(kb: &KBDLLHOOKSTRUCT, msg: u32) {
+    let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if crate::hook_send::is_own_output(kb.dwExtraInfo) {
+        if is_down {
+            mskey_core::trace_event!(
+                "echo",
+                "vk={:02X} sc={:04X} seq={:05X}",
+                kb.vkCode,
+                kb.scanCode,
+                kb.dwExtraInfo & 0xF_FFFF
+            );
+        }
+        return;
+    }
+    if is_down || matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+        let hidden = kb.vkCode == u32::from(VK_PACKET) || trace_focus_is_hidden();
+        trace_key(kb, is_down, hidden, "pass(injected)");
+    }
+}
+
+fn trace_decision(kb: &KBDLLHOOKSTRUCT, is_down: bool, hidden: bool, decision: &KeyDecision) {
+    let outcome = match decision {
+        KeyDecision::Pass => "pass",
+        KeyDecision::Consume => "eat",
+        KeyDecision::Forward(_) => "forward",
+        KeyDecision::Inject(_) => "replace",
+    };
+    trace_key(kb, is_down, hidden, outcome);
+    if hidden {
+        return;
+    }
+    match decision {
+        KeyDecision::Forward(Some(ch)) => {
+            let mut utf8 = [0u8; 4];
+            mskey_core::trace_event!("out", "forward text={}", mskey_core::trace::esc(ch.encode_utf8(&mut utf8)));
+        }
+        KeyDecision::Forward(None) => {
+            mskey_core::trace_event!("out", "forward vk={:02X}", kb.vkCode);
+        }
+        KeyDecision::Inject(p) => {
+            mskey_core::trace_event!(
+                "out",
+                "bs={} text={} trail={:02X} clip={} std={} delay={}",
+                p.backspaces,
+                mskey_core::trace::esc(mskey_core::trace::tail(&p.text, 24)),
+                p.trailing_vk.unwrap_or(0),
+                u8::from(p.use_clipboard),
+                u8::from(p.standard_key_send),
+                p.send_delay_ms
+            );
+        }
+        KeyDecision::Pass | KeyDecision::Consume => {}
+    }
 }
 
 #[cfg(test)]
@@ -649,6 +751,27 @@ fn maybe_preload_macro_clipboard(st: &mut AppState) {
 }
 
 fn dispatch_typing_key(st: &mut AppState, vk: u16, scan: u32, focus: HWND) -> KeyDecision {
+    if !mskey_core::trace::enabled() {
+        return dispatch_typing_key_untraced(st, vk, scan, focus);
+    }
+    let before = st.engine.current_word();
+    let decision = dispatch_typing_key_untraced(st, vk, scan, focus);
+    let after = st.engine.current_word();
+    if before != after || !matches!(decision, KeyDecision::Pass) {
+        mskey_core::trace_event!(
+            "eng",
+            "word={}->{} vi={} en={} pending={}",
+            mskey_core::trace::esc(mskey_core::trace::tail(&before, 16)),
+            mskey_core::trace::esc(mskey_core::trace::tail(&after, 16)),
+            u8::from(st.effective_vietnamese()),
+            u8::from(st.engine.is_temporary_english()),
+            u8::from(output_pending())
+        );
+    }
+    decision
+}
+
+fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HWND) -> KeyDecision {
     let cfg = st.engine.config().clone();
     let us_layout = if cfg.disable_on_non_us_layout {
         let live = crate::platform_extra::is_foreground_layout_us();
@@ -949,6 +1072,65 @@ mod tests {
         CreateWindowExW, DestroyWindow, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
         WM_CHAR, WS_POPUP,
     };
+
+    fn traced_key(scan: u32) -> KBDLLHOOKSTRUCT {
+        KBDLLHOOKSTRUCT {
+            vkCode: 0x4F,
+            scanCode: scan,
+            flags: 0,
+            time: unsafe { GetTickCount() },
+            dwExtraInfo: 0,
+        }
+    }
+
+    fn traced_payload(text: &str) -> ReplacePayload {
+        ReplacePayload {
+            backspaces: 1,
+            text: text.to_string(),
+            trailing_vk: None,
+            browser_suggest_1: false,
+            browser_suggest_2: false,
+            use_clipboard: false,
+            standard_key_send: false,
+            compatible_hook: false,
+            paste_via_shift_insert: false,
+            send_delay_ms: 0,
+        }
+    }
+
+    #[test]
+    fn trace_records_decisions_and_hides_password_keys() {
+        let _guard = crate::trace_win::test_guard();
+        mskey_core::trace::set_enabled(true);
+        trace_decision(
+            &traced_key(0xA1B2),
+            true,
+            false,
+            &KeyDecision::Inject(traced_payload("ô-visible")),
+        );
+        trace_decision(&traced_key(0xA1B3), false, false, &KeyDecision::Forward(Some('n')));
+        trace_decision(
+            &traced_key(0xC3D4),
+            true,
+            true,
+            &KeyDecision::Inject(traced_payload("ô-secret")),
+        );
+        let text = mskey_core::trace::render("v", "windows", "now").unwrap();
+        mskey_core::trace::set_enabled(false);
+
+        let line = |needle: &str| text.lines().find(|line| line.contains(needle)).map(str::to_string);
+        let replaced = line("sc=A1B2").expect("visible key line");
+        assert!(replaced.contains(" key   vk=4F sc=A1B2 dn ext=0 inj=0 age="), "{replaced}");
+        assert!(replaced.ends_with("-> replace"), "{replaced}");
+        let out = line("ô-visible").expect("visible output line");
+        assert!(out.contains(" out   bs=1 text=\"ô-visible\" trail=00 clip=0 std=0 delay=0"), "{out}");
+        let forwarded = line("sc=A1B3").expect("forwarded key line");
+        assert!(forwarded.contains(" up ") && forwarded.ends_with("-> forward"), "{forwarded}");
+        assert!(text.contains(" out   forward text=\"n\""));
+        assert!(text.lines().any(|line| line.contains(" key   key=hidden dn inj=0 age=") && line.ends_with("-> replace")));
+        assert!(!text.contains("sc=C3D4"));
+        assert!(!text.contains("ô-secret"));
+    }
 
     struct HiddenEdit(HWND);
 

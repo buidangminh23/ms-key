@@ -13,6 +13,7 @@ mod platform;
 mod platform_extra;
 mod state;
 mod theme;
+mod trace_win;
 mod tray;
 mod ui;
 mod ui_actions;
@@ -77,6 +78,7 @@ fn main() {
 
     let show_gui = cfg.show_on_startup || want_show;
     init_state(cfg);
+    crate::trace_win::load_at_startup();
     crate::uia::start();
     let _hooks = install_hooks();
     create_and_run_main(show_gui, None);

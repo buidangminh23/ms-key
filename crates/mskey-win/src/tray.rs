@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     LoadImageW, IMAGE_ICON, LR_SHARED,
-    HICON, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
 };
 
@@ -50,6 +50,8 @@ pub const ID_TRAY_CONVERT_SELECTION: usize = 4037;
 pub const ID_TRAY_ADD_LAST_ESC: usize = 4038;
 pub const ID_TRAY_CHECK_UPDATE: usize = 4039;
 pub const ID_TRAY_TRY_TYPING: usize = 4040;
+pub const ID_TRAY_TRACE_TOGGLE: usize = 4041;
+pub const ID_TRAY_TRACE_SAVE: usize = 4042;
 pub const ID_TRAY_EXIT: usize = 4099;
 pub const ID_TRAY_PROFILE_BASE: usize = 4100;
 pub const ID_TRAY_PROFILE_MAX: usize = 4199;
@@ -216,6 +218,18 @@ pub fn show_tray_menu(hwnd: HWND, vietnamese: bool, charset: Charset, method: In
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         append_item(menu, ID_TRAY_QUICK_TELEX, "Gõ nhanh (Quick Telex)", qt);
         append_item(menu, ID_TRAY_SHOW_OSD, "Hiện OSD khi chuyển V/E", osd);
+        let tracing = mskey_core::trace::enabled();
+        let trace_menu = CreatePopupMenu();
+        append_item(trace_menu, ID_TRAY_TRACE_TOGGLE, "Ghi vết gõ", tracing);
+        let save_label = to_wide("Lưu vết gõ vừa rồi…");
+        AppendMenuW(
+            trace_menu,
+            MF_STRING | if tracing { 0 } else { MF_GRAYED },
+            ID_TRAY_TRACE_SAVE,
+            save_label.as_ptr(),
+        );
+        let trace_label = to_wide("Chẩn đoán lỗi gõ");
+        AppendMenuW(menu, MF_POPUP, trace_menu as usize, trace_label.as_ptr());
         append_item(menu, ID_TRAY_CHECK_UPDATE, "Kiểm tra cập nhật...", false);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         append_item(menu, ID_TRAY_EXIT, "Thoát MS Key", false);
