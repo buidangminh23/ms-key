@@ -37,6 +37,7 @@ MsKeyAction mskey_toggle_last_committed_word(MsKeyHandle *handle);
 void mskey_hydrate_word(MsKeyHandle *handle, const char *word);
 void mskey_set_clipboard_text(MsKeyHandle *handle, const char *text);
 uint32_t mskey_take_pending_cursor_left(MsKeyHandle *handle);
+char *mskey_current_word(MsKeyHandle *handle);
 char *mskey_last_word_for_dict(MsKeyHandle *handle);
 bool mskey_apply_profile(MsKeyHandle *handle, const char *name);
 

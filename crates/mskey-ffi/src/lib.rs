@@ -335,6 +335,18 @@ pub unsafe extern "C" fn mskey_hydrate_word(handle: *mut MsKeyHandle, word: *con
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_current_word(handle: *mut MsKeyHandle) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+        to_c_string(&guard.current_word())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mskey_last_word_for_dict(handle: *mut MsKeyHandle) -> *mut c_char {
     catch_unwind(|| {
         let Some(h) = (unsafe { handle.as_ref() }) else {

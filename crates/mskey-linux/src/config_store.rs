@@ -340,25 +340,6 @@ pub fn detect_system_dark_mode() -> bool {
         .unwrap_or(false)
 }
 
-fn extract_xprop_quoted(line: &str) -> Option<String> {
-    let idx = line.find('=')?;
-    let rhs = line[idx + 1..].trim();
-    if rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2 {
-        let inner = &rhs[1..rhs.len() - 1];
-        let unescaped = inner.replace("\\\"", "\"").replace("\\\\", "\\");
-        let trimmed = unescaped.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    let last_quoted = line.rsplit('"').nth(1)?.trim();
-    if last_quoted.is_empty() {
-        None
-    } else {
-        Some(last_quoted.to_string())
-    }
-}
-
 pub fn parse_x11_wm_class(raw: &str) -> Option<String> {
     for line in raw.lines() {
         if line.contains("WM_CLASS") {
@@ -371,38 +352,7 @@ pub fn parse_x11_wm_class(raw: &str) -> Option<String> {
     None
 }
 
-pub fn parse_x11_wm_name(raw: &str) -> Option<String> {
-    let mut fallback = None;
-    for line in raw.lines() {
-        if line.contains("_NET_WM_NAME")
-            && let Some(val) = extract_xprop_quoted(line)
-        {
-            return Some(val);
-        }
-        if line.contains("WM_NAME")
-            && fallback.is_none()
-        {
-            fallback = extract_xprop_quoted(line);
-        }
-    }
-    fallback
-}
-
-pub fn query_x11_window_props(win_id: &str) -> (Option<String>, String) {
-    let out = match Command::new("xprop")
-        .args(["-id", win_id, "WM_CLASS", "_NET_WM_NAME", "WM_NAME"])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return (None, String::new()),
-    };
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let app = parse_x11_wm_class(&raw);
-    let title = parse_x11_wm_name(&raw).unwrap_or_default();
-    (app, title)
-}
-
-pub fn detect_active_x11_window() -> Option<(String, String)> {
+pub fn detect_active_x11_app() -> Option<String> {
     let win_out = Command::new("xprop").args(["-root", "_NET_ACTIVE_WINDOW"]).output().ok()?;
     if !win_out.status.success() {
         return None;
@@ -415,32 +365,11 @@ pub fn detect_active_x11_window() -> Option<(String, String)> {
     if win_id == "0x0" {
         return None;
     }
-    let (app, title) = query_x11_window_props(win_id);
-    app.map(|a| (a, title))
-}
-
-pub fn detect_active_x11_app() -> Option<String> {
-    detect_active_x11_window().map(|(app, _)| app)
-}
-
-pub fn list_x11_windows() -> Vec<(String, String)> {
-    let mut out_list = Vec::new();
-    let list_out = match Command::new("xprop").args(["-root", "_NET_CLIENT_LIST"]).output() {
-        Ok(o) if o.status.success() => o,
-        _ => return out_list,
-    };
-    let raw = String::from_utf8_lossy(&list_out.stdout);
-    for token in raw.split_whitespace() {
-        let win_id = token.trim_end_matches(',');
-        if !win_id.starts_with("0x") || win_id == "0x0" {
-            continue;
-        }
-        let (app_opt, title) = query_x11_window_props(win_id);
-        if let Some(app) = app_opt {
-            out_list.push((app, title));
-        }
+    let class_out = Command::new("xprop").args(["-id", win_id, "WM_CLASS"]).output().ok()?;
+    if !class_out.status.success() {
+        return None;
     }
-    out_list
+    parse_x11_wm_class(&String::from_utf8_lossy(&class_out.stdout))
 }
 
 pub fn render_ibus_component_xml(exec_path: &str, setup_path: &str) -> String {

@@ -24,6 +24,10 @@ namespace mskey {
 
 namespace {
 
+constexpr auto kSurroundingSettle = std::chrono::milliseconds(600);
+constexpr auto kResetEcho = std::chrono::milliseconds(250);
+constexpr size_t kRecentWordLimit = 16;
+
 int64_t fileMtimeNanos(const std::string &path) {
     struct stat st {};
     if (path.empty() || stat(path.c_str(), &st) != 0) {
@@ -291,7 +295,6 @@ ParsedSettings parseSettingsFromJson(const std::string &json) {
     s.macroEnabled = jsonBoolField(json, "macro_enabled", true);
     s.macroWhenEnglish = jsonBoolField(json, "macro_when_english", false);
     s.macroTriggerTabOnly = jsonBoolField(json, "macro_trigger_tab_only", false);
-    s.smartAppSwitch = jsonBoolField(json, "smart_app_switch", true);
     s.quickCapslockSwitch = jsonBoolField(json, "quick_capslock_switch", false);
     s.reeditSurroundingWord = jsonBoolField(json, "reedit_surrounding_word", true);
     s.syncConfigPath = jsonStrField(json, "sync_config_path", "");
@@ -530,8 +533,8 @@ bool matchesKeyCombo(const KeyCombo &combo, fcitx::KeySym sym, fcitx::KeyStates 
     }
     struct PunctPair {
         uint32_t vk;
-        fcitx::KeySym unshifted;
-        fcitx::KeySym shifted;
+        uint32_t unshifted;
+        uint32_t shifted;
     };
     static const PunctPair kPuncts[] = {
         {0xBA, ';', ':'},
@@ -635,10 +638,61 @@ MsKeyEngine::MsKeyEngine(fcitx::Instance *instance)
                 return;
             }
             if (!state->preedit.empty() || !state->settings.reeditSurroundingWord) {
+                state->surroundingPending = false;
                 return;
             }
-            hydrateFromSurrounding(ic, state);
+            surroundingTextUpdated(ic, state);
         });
+}
+
+std::string MsKeyEngine::currentWord(MsKeyState *state) {
+    char *raw = mskey_current_word(state->handle);
+    if (!raw) {
+        return "";
+    }
+    std::string word(raw);
+    mskey_free_string(raw);
+    return word;
+}
+
+void MsKeyEngine::forgetOldWords(MsKeyState *state) {
+    const auto now = std::chrono::steady_clock::now();
+    while (!state->recentWords.empty() && now - state->recentWords.front().second >= kSurroundingSettle) {
+        state->recentWords.pop_front();
+    }
+}
+
+void MsKeyEngine::caretLeftTypedWord(MsKeyState *state) {
+    state->recentWords.clear();
+    state->hasTypingKey = false;
+    state->hasBackspaceEcho = false;
+    state->surroundingPending = false;
+}
+
+bool MsKeyEngine::surroundingWordDiffers(fcitx::InputContext *ic, MsKeyState *state, std::string &tail) {
+    if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)
+        || !ic->surroundingText().isValid()) {
+        return false;
+    }
+    const auto &sur = ic->surroundingText();
+    tail = extractTrailingWordUtf8(utf8PrefixByCodepoints(sur.text(), sur.cursor()));
+    return tail != currentWord(state);
+}
+
+void MsKeyEngine::surroundingTextUpdated(fcitx::InputContext *ic, MsKeyState *state) {
+    std::string tail;
+    if (!surroundingWordDiffers(ic, state, tail)) {
+        state->surroundingPending = false;
+        return;
+    }
+    forgetOldWords(state);
+    for (const auto &entry : state->recentWords) {
+        if (entry.first.compare(0, tail.size(), tail) == 0) {
+            state->surroundingPending = true;
+            return;
+        }
+    }
+    hydrateFromSurrounding(ic, state);
 }
 
 void MsKeyEngine::reloadConfigIfNeeded(MsKeyState *state) {
@@ -682,24 +736,6 @@ void MsKeyEngine::reloadConfigIfNeeded(MsKeyState *state) {
     }
 }
 
-void MsKeyEngine::applyAppPolicy(fcitx::InputContext *ic, MsKeyState *state) {
-    if (!ic || !state || !state->handle) {
-        return;
-    }
-    const std::string &prog = ic->program();
-    uint8_t behavior = prog.empty()
-        ? 0
-        : mskey_behavior_for_window(state->handle, prog.c_str(), "");
-    state->appBlacklisted = (behavior == 3);
-    bool target = state->preferredVietnamese;
-    if (behavior == 1 || behavior == 3) {
-        target = false;
-    } else if (behavior == 2) {
-        target = true;
-    }
-    mskey_set_enabled(state->handle, target);
-}
-
 void MsKeyEngine::hydrateFromSurrounding(fcitx::InputContext *ic, MsKeyState *state) {
     if (!ic || !state || !state->handle || !state->settings.reeditSurroundingWord) {
         return;
@@ -710,6 +746,7 @@ void MsKeyEngine::hydrateFromSurrounding(fcitx::InputContext *ic, MsKeyState *st
     }
     const auto &sur = ic->surroundingText();
     std::string before = utf8PrefixByCodepoints(sur.text(), sur.cursor());
+    state->surroundingPending = false;
     mskey_hydrate_word(state->handle, before.c_str());
     state->hydratedWord = extractTrailingWordUtf8(before);
     state->hydratedLen = utf8CodepointLength(state->hydratedWord);
@@ -816,11 +853,12 @@ void MsKeyEngine::activate(const fcitx::InputMethodEntry &, fcitx::InputContextE
     state->hydratedLen = 0;
     state->suppressSurroundingCount = 0;
     state->holdEnglishActive = false;
+    caretLeftTypedWord(state);
     resetHotkeyTracker(state);
     mskey_set_temporary_english(state->handle, false);
     mskey_reset_all(state->handle);
     reloadConfigIfNeeded(state);
-    applyAppPolicy(ic, state);
+    mskey_set_enabled(state->handle, state->preferredVietnamese);
     updateClientPreedit(ic, state);
     hydrateFromSurrounding(ic, state);
 }
@@ -843,10 +881,15 @@ void MsKeyEngine::reset(const fcitx::InputMethodEntry &, fcitx::InputContextEven
     if (!state || !state->handle) {
         return;
     }
+    if (state->preedit.empty() && state->hasBackspaceEcho
+        && std::chrono::steady_clock::now() < state->backspaceEchoUntil) {
+        return;
+    }
     flushPreedit(ic, state);
     state->hydratedWord.clear();
     state->hydratedLen = 0;
     state->holdEnglishActive = false;
+    caretLeftTypedWord(state);
     resetHotkeyTracker(state);
     mskey_set_temporary_english(state->handle, false);
     mskey_reset_all(state->handle);
@@ -854,13 +897,61 @@ void MsKeyEngine::reset(const fcitx::InputMethodEntry &, fcitx::InputContextEven
 
 std::string MsKeyEngine::subMode(const fcitx::InputMethodEntry &, fcitx::InputContext &inputContext) {
     auto *state = inputContext.propertyFor(&factory_);
-    if (!state || !state->handle || state->appBlacklisted || state->holdEnglishActive) {
+    if (!state || !state->handle || state->holdEnglishActive) {
         return "E";
     }
     return mskey_is_enabled(state->handle) ? "V" : "E";
 }
 
 void MsKeyEngine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &keyEvent) {
+    auto *ic = keyEvent.inputContext();
+    auto *state = ic ? ic->propertyFor(&factory_) : nullptr;
+    const fcitx::Key pressed = keyEvent.key();
+    const bool groupShift = pressed.sym() == FcitxKey_ISO_Next_Group || pressed.sym() == FcitxKey_ISO_Prev_Group;
+    if (!state || !state->handle || keyEvent.isRelease() || pressed.isModifier() || groupShift
+        || pressed.sym() == FcitxKey_Caps_Lock) {
+        handleKeyEvent(keyEvent);
+        return;
+    }
+    const bool shortcut = pressed.states().testAny(fcitx::KeyStates{
+        fcitx::KeyState::Ctrl,
+        fcitx::KeyState::Alt,
+        fcitx::KeyState::Super,
+    });
+    const bool backspace = pressed.sym() == FcitxKey_BackSpace;
+    const bool typing = !shortcut && (backspace || keySymToCodepoint(pressed.sym()) != 0);
+    const auto now = std::chrono::steady_clock::now();
+    forgetOldWords(state);
+    const bool typedJustNow = state->hasTypingKey && now - state->lastTypingKeyAt < kSurroundingSettle;
+    if (state->surroundingPending && state->recentWords.empty() && !typedJustNow) {
+        state->surroundingPending = false;
+        std::string tail;
+        if (state->preedit.empty() && state->suppressSurroundingCount == 0
+            && state->settings.reeditSurroundingWord && surroundingWordDiffers(ic, state, tail)) {
+            hydrateFromSurrounding(ic, state);
+        }
+    }
+    if (typing) {
+        if (state->preedit.empty()) {
+            if (state->recentWords.size() >= kRecentWordLimit) {
+                state->recentWords.pop_front();
+            }
+            state->recentWords.emplace_back(currentWord(state), now);
+        }
+        state->lastTypingKeyAt = now;
+        state->hasTypingKey = true;
+    }
+    state->hasBackspaceEcho = false;
+    handleKeyEvent(keyEvent);
+    if (!typing) {
+        caretLeftTypedWord(state);
+    } else if (backspace && !keyEvent.accepted()) {
+        state->backspaceEchoUntil = std::chrono::steady_clock::now() + kResetEcho;
+        state->hasBackspaceEcho = true;
+    }
+}
+
+void MsKeyEngine::handleKeyEvent(fcitx::KeyEvent &keyEvent) {
     auto *ic = keyEvent.inputContext();
     if (!ic) {
         return;
@@ -913,9 +1004,6 @@ void MsKeyEngine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &key
     }
 
     if (!isRelease && matchesKeyCombo(state->settings.undoLastWordHotkey, sym, states)) {
-        if (state->appBlacklisted) {
-            return;
-        }
         if (handleUndoHotkey(ic, state)) {
             keyEvent.filterAndAccept();
         }
@@ -1012,10 +1100,6 @@ void MsKeyEngine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &key
         return;
     }
 
-    if (state->appBlacklisted) {
-        return;
-    }
-
     if (states.testAny(fcitx::KeyStates{fcitx::KeyState::Ctrl, fcitx::KeyState::Alt, fcitx::KeyState::Super})) {
         flushPreedit(ic, state);
         state->hydratedLen = 0;
@@ -1089,7 +1173,7 @@ void MsKeyEngine::keyEvent(const fcitx::InputMethodEntry &, fcitx::KeyEvent &key
             state->hydratedLen--;
             state->suppressSurroundingCount++;
             eraseLastCodepoints(state->hydratedWord, 1);
-        } else {
+        } else if (usePreedit) {
             mskey_reset_word(state->handle);
         }
         return;
