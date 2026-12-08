@@ -2,7 +2,7 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.2.17] - 2026-12-09
+## [0.2.17] - 2026-12-08
 
 ### Added
 
