@@ -10,7 +10,7 @@ enum MSKeyBrand {
         return NSApp.applicationIconImage
     }
 
-    static var version: String {
+    nonisolated static var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
     }
 }

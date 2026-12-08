@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use mskey_ffi::{
@@ -11,6 +11,7 @@ use mskey_ffi::{
     mskey_process_escape, mskey_process_key, mskey_reset_all, mskey_reset_word,
     mskey_set_clipboard_text, mskey_set_clock_offset, mskey_set_config_json, mskey_set_enabled,
     mskey_set_temporary_english, mskey_take_pending_cursor_left, mskey_toggle_last_committed_word,
+    mskey_trace_enabled, mskey_trace_record, mskey_trace_render, mskey_trace_set_enabled,
 };
 
 #[test]
@@ -146,4 +147,83 @@ fn ffi_lifecycle_typing_and_converter() {
             CString::new("v0.2.0").unwrap().as_ptr()
         ));
     }
+}
+
+#[test]
+fn ffi_trace_records_renders_and_tolerates_bad_pointers() {
+    let render = |version: *const c_char, platform: *const c_char, saved_at: *const c_char| unsafe {
+        let text = mskey_trace_render(version, platform, saved_at);
+        if text.is_null() {
+            return None;
+        }
+        let owned = CStr::from_ptr(text).to_str().unwrap().to_owned();
+        mskey_free_string(text);
+        Some(owned)
+    };
+    let record = |kind: &str, detail: &str| {
+        let kind = CString::new(kind).unwrap();
+        let detail = CString::new(detail).unwrap();
+        unsafe { mskey_trace_record(kind.as_ptr(), detail.as_ptr()) };
+    };
+    let version = CString::new("1.2.3").unwrap();
+    let platform = CString::new("macos").unwrap();
+    let saved_at = CString::new("2026-12-09 10:11:12 +07:00").unwrap();
+
+    mskey_trace_set_enabled(false);
+    assert!(!mskey_trace_enabled());
+    record("key", "marker=ignored");
+    assert!(render(version.as_ptr(), platform.as_ptr(), saved_at.as_ptr()).is_none());
+
+    mskey_trace_set_enabled(true);
+    assert!(mskey_trace_enabled());
+    let kinds = ["on", "key", "eng", "out", "send", "echo", "reset", "focus", "sur"];
+    for kind in kinds {
+        record(kind, &format!("marker={kind}"));
+    }
+    record("weird", "marker=weird");
+    record("key", "text=\"không\"");
+    let invalid: [u8; 3] = [0xFF, 0xFE, 0];
+    let lossy: [u8; 6] = [b'b', b'a', b'd', b'=', 0xFF, 0];
+    let null_kind = CString::new("marker=null-kind").unwrap();
+    let invalid_kind = CString::new("marker=invalid-kind").unwrap();
+    let sur = CString::new("sur").unwrap();
+    let echo = CString::new("echo").unwrap();
+    unsafe {
+        mskey_trace_record(ptr::null(), null_kind.as_ptr());
+        mskey_trace_record(invalid.as_ptr().cast::<c_char>(), invalid_kind.as_ptr());
+        mskey_trace_record(sur.as_ptr(), lossy.as_ptr().cast::<c_char>());
+        mskey_trace_record(echo.as_ptr(), ptr::null());
+        mskey_trace_record(ptr::null(), ptr::null());
+    }
+
+    let text = render(version.as_ptr(), platform.as_ptr(), saved_at.as_ptr()).unwrap();
+    assert!(text.starts_with(
+        "MS Key typing trace\napp: MS Key 1.2.3 (macos)\nsaved: 2026-12-09 10:11:12 +07:00\n"
+    ));
+    let lines: Vec<&str> = text.lines().skip_while(|line| !line.is_empty()).skip(1).collect();
+    assert_eq!(lines.len(), kinds.len() + 7);
+    assert!(!text.contains("marker=ignored"));
+    for (line, kind) in lines.iter().zip(kinds) {
+        assert!(line.ends_with(&format!(" {kind:<5} marker={kind}")), "{line}");
+    }
+    let rest = &lines[kinds.len()..];
+    assert!(rest[0].ends_with(" info  marker=weird"), "{}", rest[0]);
+    assert!(rest[1].ends_with(" key   text=\"không\""), "{}", rest[1]);
+    assert!(rest[2].ends_with(" info  marker=null-kind"), "{}", rest[2]);
+    assert!(rest[3].ends_with(" info  marker=invalid-kind"), "{}", rest[3]);
+    assert!(rest[4].ends_with(" sur   bad=\u{FFFD}"), "{}", rest[4]);
+    assert!(rest[5].ends_with(" echo  "), "{}", rest[5]);
+    assert!(rest[6].ends_with(" info  "), "{}", rest[6]);
+
+    let fallback = render(ptr::null(), invalid.as_ptr().cast::<c_char>(), ptr::null()).unwrap();
+    assert!(fallback.starts_with("MS Key typing trace\napp: MS Key unknown (unknown)\nsaved: unknown\n"));
+
+    mskey_trace_set_enabled(false);
+    assert!(!mskey_trace_enabled());
+    assert!(render(version.as_ptr(), platform.as_ptr(), saved_at.as_ptr()).is_none());
+    mskey_trace_set_enabled(true);
+    let fresh = render(version.as_ptr(), platform.as_ptr(), saved_at.as_ptr()).unwrap();
+    assert!(fresh.contains("events: 0 "));
+    assert!(!fresh.contains("marker=weird"));
+    mskey_trace_set_enabled(false);
 }

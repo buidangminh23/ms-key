@@ -61,6 +61,11 @@ char *mskey_parse_macro_text(const char *raw_text);
 bool mskey_is_active_delimiter(MsKeyHandle *handle, uint32_t codepoint);
 void mskey_set_clock_offset(MsKeyHandle *handle, int64_t offset_secs);
 
+void mskey_trace_set_enabled(bool enabled);
+bool mskey_trace_enabled(void);
+void mskey_trace_record(const char *kind, const char *detail);
+char *mskey_trace_render(const char *version, const char *platform, const char *saved_at);
+
 void mskey_free_string(char *ptr);
 void mskey_free_action(MsKeyAction action);
 

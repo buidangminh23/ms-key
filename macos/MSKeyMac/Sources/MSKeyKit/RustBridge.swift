@@ -197,6 +197,14 @@ public final class RustEngine: @unchecked Sendable {
         return Int(mskey_take_pending_cursor_left(h))
     }
 
+    public func currentWord() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle, let ptr = mskey_current_word(h) else { return "" }
+        defer { mskey_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
     public func lastWordForDict() -> String? {
         lock.lock()
         defer { lock.unlock() }
