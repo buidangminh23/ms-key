@@ -68,6 +68,8 @@ curl -fsSL https://github.com/buidangminh23/ms-key/releases/latest/download/inst
 
 The installer downloads the zip, checks it against `SHA256SUMS`, verifies the app signature, installs `MSKey.app` into `/Applications` (or `~/Applications`) and opens it. Use this method: MS Key is ad-hoc signed and not notarized, so macOS blocks copies that a browser downloaded.
 
+The script installs the latest release by default. To install a specific release, add `-s -- --version <x.y.z>` after `bash`, or put `MSKEY_VERSION=<x.y.z>` right before `bash` (after the pipe).
+
 You can also install via Homebrew using the manifests in `packaging/`:
 
 ```bash
@@ -124,9 +126,8 @@ In Vietnamese mode, a tone can come before the vowel in a word starting with `qu
 - Short triggers that expand into longer text (`vn` → `Việt Nam`), configurable to require `Tab` only (`macro_trigger_tab_only`) or trigger on delimiters/punctuation, optionally even while Vietnamese input is off.
 - Dynamic tokens: `{cursor}` (`$|`) cursor placement after expansion, `{clipboard}` clipboard insertion, and formatted dates `{date:FORMAT}` alongside `{date}`, `{time}`, `{datetime}`, `{year}`, `{month}`, `{day}`, and `{weekday}`.
 
-**Per-app behaviour & Privacy**
+**Compatibility & Privacy**
 
-- **Window Title Rules**: match per-app rules against `title_pattern` wildcards (`*`) to force Always English, Always Vietnamese, or Ignore.
 - **UIA Password detection (Windows)**: queries Windows UI Automation (`IUIAutomation` `IsPassword`) asynchronously so password boxes stay bypassed automatically.
 - Fixes for browser address bar suggestions and terminals.
 

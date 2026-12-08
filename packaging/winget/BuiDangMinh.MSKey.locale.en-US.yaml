@@ -11,7 +11,7 @@ License: MIT
 LicenseUrl: https://github.com/buidangminh23/ms-key/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Bui Dang Minh
 ShortDescription: Lightweight open-source Vietnamese input method for Windows, Linux, and macOS
-Description: MS Key is a lightweight, open-source Vietnamese input method powered by a shared Rust engine supporting Telex, VNI, VIQR, Simple Telex, custom keymaps, dynamic macros, charset conversion, per-app rules, and configuration profiles.
+Description: MS Key is a lightweight, open-source Vietnamese input method powered by a shared Rust engine supporting Telex, VNI, VIQR, Simple Telex, custom keymaps, dynamic macros, charset conversion, and configuration profiles.
 Moniker: mskey
 Tags:
   - vietnamese

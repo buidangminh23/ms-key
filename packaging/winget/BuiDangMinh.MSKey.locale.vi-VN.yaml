@@ -9,7 +9,7 @@ PackageUrl: https://github.com/buidangminh23/ms-key
 License: MIT
 LicenseUrl: https://github.com/buidangminh23/ms-key/blob/main/LICENSE
 ShortDescription: Bộ gõ tiếng Việt mã nguồn mở gọn nhẹ cho Windows, Linux và macOS
-Description: MS Key là bộ gõ tiếng Việt mã nguồn mở gọn nhẹ dùng chung lõi Rust trên Windows, Linux và macOS, hỗ trợ Telex, VNI, VIQR, Simple Telex, bảng gõ tùy chỉnh, gõ tắt động, chuyển mã, quy tắc theo ứng dụng và hồ sơ cấu hình.
+Description: MS Key là bộ gõ tiếng Việt mã nguồn mở gọn nhẹ dùng chung lõi Rust trên Windows, Linux và macOS, hỗ trợ Telex, VNI, VIQR, Simple Telex, bảng gõ tùy chỉnh, gõ tắt động, chuyển mã và hồ sơ cấu hình.
 Tags:
   - tieng-viet
   - bo-go
