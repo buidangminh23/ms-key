@@ -1,27 +1,27 @@
 {
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "Lightweight open-source Vietnamese input method for Windows, Linux, and macOS",
   "homepage": "https://github.com/buidangminh23/ms-key",
   "license": "MIT",
   "architecture": {
     "64bit": {
       "url": [
-        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.16/MSKey-0.2.16-windows-x64-portable.zip",
-        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.16/mskey-cli-0.2.16-windows-x64.zip"
+        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.17/MSKey-0.2.17-windows-x64-portable.zip",
+        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.17/mskey-cli-0.2.17-windows-x64.zip"
       ],
       "hash": [
-        "87b2771c204abb8ca871e71a068be80ca17c0f3fad700babf6179a65dcfffa1a",
-        "5778f120c5991760100bb7055df97dc6cc7227d18207e59999713687e5d2900a"
+        "a87db91f60dda0c4ccd77ab87315b1e6da02a4deebf32255a96b461c7f5804f6",
+        "4c9c557c7eef456694bac17f2e9ce2906b542aa6181ebb444775694dd6be17ad"
       ]
     },
     "arm64": {
       "url": [
-        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.16/MSKey-0.2.16-windows-arm64-portable.zip",
-        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.16/mskey-cli-0.2.16-windows-arm64.zip"
+        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.17/MSKey-0.2.17-windows-arm64-portable.zip",
+        "https://github.com/buidangminh23/ms-key/releases/download/v0.2.17/mskey-cli-0.2.17-windows-arm64.zip"
       ],
       "hash": [
-        "ffd833f72150345d0ff6e8a802cc5ba5c3b2657135a9acaa6c1b91266b42ae2a",
-        "9df50c726ed66013d22213a836d7fc41f628ecfb8c083f55eecef926a71660ce"
+        "141b4e977a914c5d415bbc4ffd927f2cf67d30df62e405cf0837fc40096571e9",
+        "1f7dc4c27771f49d5533bab8af4ccc99014eef204a5e6722d9e67d1753b49a31"
       ]
     }
   },

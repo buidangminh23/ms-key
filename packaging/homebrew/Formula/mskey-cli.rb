@@ -1,25 +1,25 @@
 class MskeyCli < Formula
   desc "Command-line toolkit for MS Key Vietnamese text conversion and macros"
   homepage "https://github.com/buidangminh23/ms-key"
-  version "0.2.16"
+  version "0.2.17"
   license "MIT"
 
   head "https://github.com/buidangminh23/ms-key.git", branch: "main"
 
   on_macos do
     url "https://github.com/buidangminh23/ms-key/releases/download/v#{version}/mskey-cli-#{version}-macos-universal.tar.gz"
-    sha256 "e6616e37230ea8d5ff66fa458f7dcbaebfe1c1fc2bd4a409bcaeda9fe8604784"
+    sha256 "1b8fea8be4b4c167a7bd3f05b279b5e5dfe41e73d56fccd85f6a8f6438176dbd"
   end
 
   on_linux do
     on_intel do
       url "https://github.com/buidangminh23/ms-key/releases/download/v#{version}/mskey-cli-#{version}-linux-amd64.tar.gz"
-      sha256 "ac5f4aed47f0e10c609427488ee5ba71fb07a39bd5c085773097eb7d8295454b"
+      sha256 "bc2d6b4de961ec4a15b61fe066d4d7fafbdb6beae4c921e803cb8e9618bf575e"
     end
 
     on_arm do
       url "https://github.com/buidangminh23/ms-key/releases/download/v#{version}/mskey-cli-#{version}-linux-arm64.tar.gz"
-      sha256 "cdb8c20fa04dfc9cf3ce15d3fbb1e2b2070714a9bd011f01b0e272fefb831148"
+      sha256 "0153ab59304d92e16cd6a0b0c45a3288c5983109e8595944651302640267cbfc"
     end
   end
 
