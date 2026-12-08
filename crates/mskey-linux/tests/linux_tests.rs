@@ -8,7 +8,7 @@ use mskey_core::{
 };
 use mskey_linux::config_store::{
     load_config_at, parse_ibus_bus_file, preferred_autostart_exe, render_autostart_desktop_entry,
-    sync_linux_autostart_at, parse_tz_offset, parse_x11_wm_class, parse_x11_wm_name,
+    sync_linux_autostart_at, parse_tz_offset, parse_x11_wm_class,
     render_ibus_component_xml, resolve_sync_config_path, save_config_at,
 };
 use mskey_linux::ibus_logic::{
@@ -21,10 +21,10 @@ use mskey_linux::keyval::{
     gdk_keyval_matches_vk, gdk_keyval_to_vk, keyval_to_char,
 };
 use mskey_linux::linux_extra::{
-    ActiveWindowInfo, format_update_check_message, is_browser_app, is_terminal_app,
+    format_update_check_message, is_browser_app, is_terminal_app,
     is_us_xkb_layout, linux_downloads_dir, parse_gnome_eval_class, parse_gnome_mru_xkb,
-    parse_hypr_active_class, parse_hypr_active_window, parse_setxkbmap_layout,
-    parse_sway_focused_app, parse_sway_focused_window, select_linux_update_asset,
+    parse_hypr_active_class, parse_setxkbmap_layout,
+    parse_sway_focused_app, select_linux_update_asset,
 };
 
 fn type_preedit_string(sess: &mut IbusSession, s: &str) -> Vec<String> {
@@ -180,6 +180,10 @@ fn focus_in_keeps_ve_and_bus_xml_parsing() {
     assert!(xml.contains("<name>mskey</name>"));
     assert!(xml.contains("<rank>99</rank>"));
     assert!(!xml.contains("AppData"));
+    assert_eq!(
+        xml,
+        include_str!("../../../data/mskey.xml").replace("@VERSION@", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -367,30 +371,29 @@ fn config_sync_path_load_and_save() {
 }
 
 #[test]
-fn window_title_parsing_and_focus_keeps_ve() {
+fn window_class_parsing_and_focus_keeps_ve() {
     assert_eq!(
-        parse_hypr_active_window(r#"{"class":"firefox","title":"Docs - MS Key"}"#),
-        Some(ActiveWindowInfo {
-            app: "firefox".to_string(),
-            title: "Docs - MS Key".to_string(),
-        })
-    );
-    assert_eq!(
-        parse_sway_focused_window(
-            r#"{"nodes":[{"focused":true,"app_id":"code","name":"main.rs - Visual Studio Code"}]}"#
-        ),
-        Some(ActiveWindowInfo {
-            app: "code".to_string(),
-            title: "main.rs - Visual Studio Code".to_string(),
-        })
-    );
-    assert_eq!(
-        parse_x11_wm_class("WM_CLASS(STRING) = \"Navigator\", \"firefox\"\n").as_deref(),
+        parse_hypr_active_class(r#"{"class":"","initialClass":"firefox","title":"Docs - MS Key"}"#).as_deref(),
         Some("firefox")
     );
     assert_eq!(
-        parse_x11_wm_name("_NET_WM_NAME(UTF8_STRING) = \"Pull Request #1\"\nWM_NAME(STRING) = \"Old\"\n").as_deref(),
-        Some("Pull Request #1")
+        parse_sway_focused_app(
+            r#"{"nodes":[{"focused":true,"app_id":"code","name":"main.rs - Visual Studio Code"}]}"#
+        )
+        .as_deref(),
+        Some("code")
+    );
+    assert_eq!(
+        parse_sway_focused_app(
+            r#"{"nodes":[{"focused":true,"window_properties":{"class":"XTerm","title":"vim"}}]}"#
+        )
+        .as_deref(),
+        Some("XTerm")
+    );
+    assert_eq!(parse_sway_focused_app(r#"{"nodes":[{"focused":true,"name":"workspace 1"}]}"#), None);
+    assert_eq!(
+        parse_x11_wm_class("WM_CLASS(STRING) = \"Navigator\", \"firefox\"\n").as_deref(),
+        Some("firefox")
     );
 
     let cfg = Config {
@@ -452,6 +455,164 @@ fn surrounding_text_hydration_and_self_edit_guard() {
     disabled.set_surrounding_text("hello to".to_string(), 8);
     assert_eq!(disabled.engine.current_word(), "");
     assert_eq!(disabled.hydrated_surrounding_len, 0);
+}
+
+fn direct_session() -> IbusSession {
+    let cfg = Config {
+        mechanism: Mechanism::CompatibleHook,
+        reedit_surrounding_word: true,
+        send_delay_ms: 0,
+        ..Config::default()
+    };
+    let mut sess = IbusSession::new(cfg);
+    sess.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+    sess
+}
+
+fn apply_to_screen(screen: &mut Vec<char>, keyval: u32, handled: bool, ops: &[IbusOp]) {
+    for op in ops {
+        match op {
+            IbusOp::DeleteSurrounding(_, count) => {
+                let keep = screen.len().saturating_sub(*count as usize);
+                screen.truncate(keep);
+            }
+            IbusOp::CommitText(text) => screen.extend(text.chars()),
+            IbusOp::ForwardKey(kv, _, _) if *kv == KEY_BACKSPACE => {
+                screen.pop();
+            }
+            _ => {}
+        }
+    }
+    if handled {
+        return;
+    }
+    if keyval == KEY_BACKSPACE {
+        screen.pop();
+    } else if let Some(ch) = keyval_to_char(keyval) {
+        screen.push(ch);
+    }
+}
+
+fn report_screen(sess: &mut IbusSession, screen: &[char]) {
+    sess.set_surrounding_text(screen.iter().collect(), screen.len() as u32);
+}
+
+fn type_with_late_reports(keys: &str, lag: usize) -> String {
+    let mut sess = direct_session();
+    let mut screen: Vec<char> = Vec::new();
+    let mut snapshots: Vec<Vec<char>> = vec![Vec::new()];
+    for (index, ch) in keys.chars().enumerate() {
+        let res = sess.process_key(ch as u32, 0, 0);
+        apply_to_screen(&mut screen, ch as u32, res.handled, &res.ops);
+        snapshots.push(screen.clone());
+        let seen = (index + 1).saturating_sub(lag);
+        report_screen(&mut sess, &snapshots[seen]);
+    }
+    report_screen(&mut sess, &screen);
+    screen.into_iter().collect()
+}
+
+#[test]
+fn late_surrounding_reports_do_not_rewind_fast_typing() {
+    let phrases = [
+        ("khoong cos gif ", "không có gì "),
+        ("dduwowcj rooif nhes ", "được rồi nhé "),
+        ("nguowif vieejt nam ", "người việt nam "),
+        ("tooi ddang gox raast nhanh ", "tôi đang gõ rất nhanh "),
+    ];
+    for (keys, want) in phrases {
+        for lag in 0..=3 {
+            assert_eq!(type_with_late_reports(keys, lag), want, "keys {keys:?} lag {lag}");
+        }
+    }
+}
+
+#[test]
+fn late_report_after_a_space_does_not_reopen_the_finished_word() {
+    let mut sess = direct_session();
+    let mut screen: Vec<char> = Vec::new();
+    for ch in "khoong".chars() {
+        let res = sess.process_key(ch as u32, 0, 0);
+        apply_to_screen(&mut screen, ch as u32, res.handled, &res.ops);
+        report_screen(&mut sess, &screen);
+    }
+    let before_space = screen.clone();
+    let res = sess.process_key(' ' as u32, 0, 0);
+    apply_to_screen(&mut screen, ' ' as u32, res.handled, &res.ops);
+    report_screen(&mut sess, &before_space);
+    assert_eq!(sess.engine.current_word(), "");
+    for ch in "tooi ".chars() {
+        let res = sess.process_key(ch as u32, 0, 0);
+        apply_to_screen(&mut screen, ch as u32, res.handled, &res.ops);
+    }
+    assert_eq!(screen.iter().collect::<String>(), "không tôi ");
+}
+
+#[test]
+fn backspace_keeps_the_word_through_the_reset_the_app_sends() {
+    for report_before_next_key in [true, false] {
+        let mut sess = direct_session();
+        let mut screen: Vec<char> = Vec::new();
+        for ch in "nguowil".chars() {
+            let res = sess.process_key(ch as u32, 0, 0);
+            apply_to_screen(&mut screen, ch as u32, res.handled, &res.ops);
+            report_screen(&mut sess, &screen);
+        }
+        assert_eq!(screen.iter().collect::<String>(), "ngươil");
+        let res = sess.process_key(KEY_BACKSPACE, 14, 0);
+        apply_to_screen(&mut screen, KEY_BACKSPACE, res.handled, &res.ops);
+        assert!(sess.reset().is_empty());
+        if report_before_next_key {
+            report_screen(&mut sess, &screen);
+        }
+        let res = sess.process_key('f' as u32, 0, 0);
+        apply_to_screen(&mut screen, 'f' as u32, res.handled, &res.ops);
+        assert_eq!(
+            screen.iter().collect::<String>(),
+            "người",
+            "report before next key: {report_before_next_key}"
+        );
+    }
+}
+
+#[test]
+fn caret_moves_still_load_the_word_under_the_cursor() {
+    let mut sess = direct_session();
+    let mut screen: Vec<char> = Vec::new();
+    for ch in "xin chao".chars() {
+        let res = sess.process_key(ch as u32, 0, 0);
+        apply_to_screen(&mut screen, ch as u32, res.handled, &res.ops);
+        report_screen(&mut sess, &screen);
+    }
+    assert_eq!(sess.engine.current_word(), "chao");
+
+    sess.set_surrounding_text("xin to".to_string(), 6);
+    assert_eq!(sess.engine.current_word(), "to");
+
+    let mut inside = direct_session();
+    for ch in "toi".chars() {
+        let _ = inside.process_key(ch as u32, 0, 0);
+    }
+    inside.set_surrounding_text("toi".to_string(), 2);
+    assert_eq!(inside.engine.current_word(), "toi");
+    assert!(inside.surrounding_pending);
+    inside.recent_words.clear();
+    inside.last_typing_key_at = None;
+    let res = inside.process_key('s' as u32, 0, 0);
+    assert!(res.handled);
+    assert_eq!(
+        res.ops,
+        vec![IbusOp::DeleteSurrounding(-1, 1), IbusOp::CommitText("ó".to_string())]
+    );
+
+    let mut clicked = direct_session();
+    for ch in "abc".chars() {
+        let _ = clicked.process_key(ch as u32, 0, 0);
+    }
+    assert!(clicked.process_key(KEY_LEFT, 113, 0).ops.is_empty());
+    assert_eq!(clicked.engine.current_word(), "");
+    clicked.set_surrounding_text("abc".to_string(), 2);
+    assert_eq!(clicked.engine.current_word(), "ab");
 }
 
 #[test]

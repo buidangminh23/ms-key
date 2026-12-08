@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use mskey_core::{Config, Engine, EngineAction, Mechanism};
 
@@ -12,6 +14,9 @@ use crate::linux_extra::{is_browser_app, is_terminal_app};
 
 pub const IBUS_CAP_PREEDIT_TEXT: u32 = 1 << 0;
 pub const IBUS_CAP_SURROUNDING_TEXT: u32 = 1 << 5;
+pub const SURROUNDING_SETTLE: Duration = Duration::from_millis(600);
+pub const RESET_ECHO: Duration = Duration::from_millis(250);
+const RECENT_WORD_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IbusOp {
@@ -50,6 +55,10 @@ pub struct IbusSession {
     pub suppress_surrounding_count: u32,
     pub expected_surrounding_tail: Option<String>,
     pub hydrated_surrounding_len: usize,
+    pub recent_words: VecDeque<(String, Instant)>,
+    pub last_typing_key_at: Option<Instant>,
+    pub backspace_echo_until: Option<Instant>,
+    pub surrounding_pending: bool,
 }
 
 impl IbusSession {
@@ -70,6 +79,10 @@ impl IbusSession {
             suppress_surrounding_count: 0,
             expected_surrounding_tail: None,
             hydrated_surrounding_len: 0,
+            recent_words: VecDeque::new(),
+            last_typing_key_at: None,
+            backspace_echo_until: None,
+            surrounding_pending: false,
         }
     }
 
@@ -115,11 +128,67 @@ impl IbusSession {
             return;
         }
         if !self.preedit.is_empty() || !self.engine.config().reedit_surrounding_word {
+            self.surrounding_pending = false;
             return;
         }
-        self.engine.hydrate_word(&before_cursor);
+        let tail = trailing_word(&before_cursor);
+        if tail == self.engine.current_word() {
+            self.surrounding_pending = false;
+            return;
+        }
+        self.forget_old_words();
+        if self.recent_words.iter().any(|(word, _)| word.starts_with(tail)) {
+            self.surrounding_pending = true;
+            return;
+        }
+        self.hydrate_from_surrounding(&before_cursor);
+    }
+
+    fn hydrate_from_surrounding(&mut self, before_cursor: &str) {
+        self.surrounding_pending = false;
+        self.engine.hydrate_word(before_cursor);
         let word_len = self.engine.current_word().chars().count();
         self.hydrated_surrounding_len = if self.uses_preedit_mode() { word_len } else { 0 };
+    }
+
+    fn forget_old_words(&mut self) {
+        while self
+            .recent_words
+            .front()
+            .is_some_and(|(_, at)| at.elapsed() >= SURROUNDING_SETTLE)
+        {
+            self.recent_words.pop_front();
+        }
+    }
+
+    fn apply_pending_surrounding(&mut self) {
+        self.surrounding_pending = false;
+        if !self.preedit.is_empty()
+            || self.suppress_surrounding_count > 0
+            || !self.engine.config().reedit_surrounding_word
+        {
+            return;
+        }
+        let before_cursor: String = self
+            .surrounding_text
+            .chars()
+            .take(self.surrounding_cursor as usize)
+            .collect();
+        if trailing_word(&before_cursor) != self.engine.current_word() {
+            self.hydrate_from_surrounding(&before_cursor);
+        }
+    }
+
+    fn caret_left_typed_word(&mut self) {
+        self.recent_words.clear();
+        self.last_typing_key_at = None;
+        self.backspace_echo_until = None;
+        self.surrounding_pending = false;
+    }
+
+    fn typed_just_now(&self) -> bool {
+        self.last_typing_key_at
+            .is_some_and(|at| at.elapsed() < SURROUNDING_SETTLE)
     }
 
     pub fn update_config(&mut self, cfg: Config) {
@@ -145,6 +214,7 @@ impl IbusSession {
         self.hydrated_surrounding_len = 0;
         self.suppress_surrounding_count = 0;
         self.expected_surrounding_tail = None;
+        self.caret_left_typed_word();
         let trimmed = app_name.trim().to_ascii_lowercase();
         if !trimmed.is_empty() {
             self.active_app = trimmed;
@@ -156,6 +226,11 @@ impl IbusSession {
     }
 
     pub fn reset(&mut self) -> Vec<IbusOp> {
+        if self.preedit.is_empty()
+            && self.backspace_echo_until.is_some_and(|until| Instant::now() < until)
+        {
+            return Vec::new();
+        }
         let mut ops = Vec::new();
         self.flush_preedit(&mut ops);
         self.engine.reset_word();
@@ -163,6 +238,7 @@ impl IbusSession {
         self.hotkeys.reset();
         self.hold_english_active = false;
         self.hydrated_surrounding_len = 0;
+        self.caret_left_typed_word();
         self.record_self_surrounding_edits(&ops);
         ops
     }
@@ -175,6 +251,7 @@ impl IbusSession {
         self.hotkeys.reset();
         self.hold_english_active = false;
         self.hydrated_surrounding_len = 0;
+        self.caret_left_typed_word();
         self.record_self_surrounding_edits(&ops);
         ops
     }
@@ -252,6 +329,36 @@ impl IbusSession {
     }
 
     pub fn process_key(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
+        let is_press = (state & IBUS_RELEASE_MASK) == 0 && !is_modifier_keyval(keyval);
+        if !is_press {
+            return self.process_key_event(keyval, keycode, state);
+        }
+        let shortcut = (state & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_MOD4_MASK)) != 0;
+        let typing = !shortcut && (keyval == KEY_BACKSPACE || keyval_to_char(keyval).is_some());
+        self.forget_old_words();
+        if self.surrounding_pending && self.recent_words.is_empty() && !self.typed_just_now() {
+            self.apply_pending_surrounding();
+        }
+        if typing {
+            if self.preedit.is_empty() {
+                if self.recent_words.len() == RECENT_WORD_LIMIT {
+                    self.recent_words.pop_front();
+                }
+                self.recent_words.push_back((self.engine.current_word(), Instant::now()));
+            }
+            self.last_typing_key_at = Some(Instant::now());
+        }
+        self.backspace_echo_until = None;
+        let res = self.process_key_event(keyval, keycode, state);
+        if !typing {
+            self.caret_left_typed_word();
+        } else if keyval == KEY_BACKSPACE && !res.handled {
+            self.backspace_echo_until = Some(Instant::now() + RESET_ECHO);
+        }
+        res
+    }
+
+    fn process_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
         let is_release = (state & IBUS_RELEASE_MASK) != 0;
         let cfg = self.engine.config().clone();
         if let Some(hold_kv) = hold_english_keyval(cfg.hold_english_key)
@@ -656,6 +763,16 @@ impl IbusSession {
             ops.push(IbusOp::ForwardKey(kv, keycode, state & !IBUS_RELEASE_MASK));
         }
     }
+}
+
+fn trailing_word(before_cursor: &str) -> &str {
+    let start = before_cursor
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| !Engine::is_word_delimiter(*ch))
+        .last()
+        .map_or(before_cursor.len(), |(index, _)| index);
+    &before_cursor[start..]
 }
 
 fn macro_delimiter_char(kv: u32) -> Option<char> {

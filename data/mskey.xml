@@ -3,7 +3,7 @@
 	<name>org.freedesktop.IBus.MSKey</name>
 	<description>MS Key Vietnamese Unicode Input Method</description>
 	<exec>/usr/local/bin/mskey-linux --ibus</exec>
-	<version>0.1.0</version>
+	<version>@VERSION@</version>
 	<author>MS Key</author>
 	<license>MIT</license>
 	<textdomain>mskey</textdomain>

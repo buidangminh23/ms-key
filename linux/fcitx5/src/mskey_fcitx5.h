@@ -3,8 +3,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <fcitx-utils/handlertable.h>
 #include <fcitx/addonfactory.h>
@@ -50,7 +52,6 @@ struct ParsedSettings {
     bool macroEnabled = true;
     bool macroWhenEnglish = false;
     bool macroTriggerTabOnly = false;
-    bool smartAppSwitch = true;
     bool quickCapslockSwitch = false;
     bool reeditSurroundingWord = true;
     bool hasClipboardMacro = false;
@@ -77,7 +78,6 @@ public:
     uint32_t suppressSurroundingCount = 0;
     int64_t configMtimeNs = -1;
     bool active = false;
-    bool appBlacklisted = false;
     bool preferredVietnamese = true;
     bool holdEnglishActive = false;
     bool ctrlShiftPrimed = false;
@@ -86,6 +86,12 @@ public:
     std::chrono::steady_clock::time_point shiftPressAt;
     std::chrono::steady_clock::time_point lastShiftTapAt;
     bool hasLastShiftTap = false;
+    std::deque<std::pair<std::string, std::chrono::steady_clock::time_point>> recentWords;
+    std::chrono::steady_clock::time_point lastTypingKeyAt;
+    std::chrono::steady_clock::time_point backspaceEchoUntil;
+    bool hasTypingKey = false;
+    bool hasBackspaceEcho = false;
+    bool surroundingPending = false;
 };
 
 class MsKeyEngine : public fcitx::InputMethodEngineV2 {
@@ -99,9 +105,14 @@ public:
     std::string subMode(const fcitx::InputMethodEntry &entry, fcitx::InputContext &inputContext) override;
 
 private:
+    void handleKeyEvent(fcitx::KeyEvent &keyEvent);
     void reloadConfigIfNeeded(MsKeyState *state);
-    void applyAppPolicy(fcitx::InputContext *ic, MsKeyState *state);
     void hydrateFromSurrounding(fcitx::InputContext *ic, MsKeyState *state);
+    void surroundingTextUpdated(fcitx::InputContext *ic, MsKeyState *state);
+    bool surroundingWordDiffers(fcitx::InputContext *ic, MsKeyState *state, std::string &tail);
+    std::string currentWord(MsKeyState *state);
+    void forgetOldWords(MsKeyState *state);
+    void caretLeftTypedWord(MsKeyState *state);
     void updateClientPreedit(fcitx::InputContext *ic, MsKeyState *state);
     void flushPreedit(fcitx::InputContext *ic, MsKeyState *state);
     void commitDirectReplace(

@@ -3,7 +3,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mskey_core::update::{
     GITHUB_LATEST_RELEASE_API, ReleaseAsset, ReleaseInfo, checksum_asset, expected_sha256_for,
@@ -12,13 +13,7 @@ use mskey_core::update::{
 };
 use serde_json::Value;
 
-use crate::config_store::{detect_active_x11_window, list_x11_windows};
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ActiveWindowInfo {
-    pub app: String,
-    pub title: String,
-}
+use crate::config_store::detect_active_x11_app;
 
 pub fn is_browser_app(app: &str) -> bool {
     let lower = app.to_ascii_lowercase();
@@ -57,78 +52,44 @@ pub fn is_terminal_app(app: &str) -> bool {
     .any(|k| lower.contains(k))
 }
 
-pub fn parse_hypr_active_window(raw: &str) -> Option<ActiveWindowInfo> {
+pub fn parse_hypr_active_class(raw: &str) -> Option<String> {
     let val: Value = serde_json::from_str(raw).ok()?;
-    let mut app = String::new();
     for key in ["class", "initialClass"] {
         if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                app = trimmed.to_string();
-                break;
+                return Some(trimmed.to_string());
             }
         }
     }
-    if app.is_empty() {
-        return None;
-    }
-    let title = val
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    Some(ActiveWindowInfo { app, title })
+    None
 }
 
-pub fn parse_hypr_active_class(raw: &str) -> Option<String> {
-    parse_hypr_active_window(raw).map(|w| w.app)
-}
-
-fn sway_node_info(node: &Value) -> Option<ActiveWindowInfo> {
-    let mut app = String::new();
+fn sway_node_app(node: &Value) -> Option<String> {
     if let Some(id) = node.get("app_id").and_then(|v| v.as_str()) {
         let trimmed = id.trim();
         if !trimmed.is_empty() {
-            app = trimmed.to_string();
+            return Some(trimmed.to_string());
         }
     }
-    if app.is_empty()
-        && let Some(cls) = node
-            .get("window_properties")
-            .and_then(|w| w.get("class"))
-            .and_then(|v| v.as_str())
-    {
-        let trimmed = cls.trim();
-        if !trimmed.is_empty() {
-            app = trimmed.to_string();
-        }
-    }
-    if app.is_empty() {
-        return None;
-    }
-    let title = node
-        .get("name")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            node.get("window_properties")
-                .and_then(|w| w.get("title"))
-                .and_then(|v| v.as_str())
-        })
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    Some(ActiveWindowInfo { app, title })
+    let cls = node
+        .get("window_properties")
+        .and_then(|w| w.get("class"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if cls.is_empty() { None } else { Some(cls.to_string()) }
 }
 
-fn find_sway_focused_info(node: &Value) -> Option<ActiveWindowInfo> {
+fn find_sway_focused_app(node: &Value) -> Option<String> {
     if node.get("focused").and_then(|v| v.as_bool()) == Some(true)
-        && let Some(info) = sway_node_info(node)
+        && let Some(app) = sway_node_app(node)
     {
-        return Some(info);
+        return Some(app);
     }
     for key in ["nodes", "floating_nodes"] {
         if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
             for child in arr {
-                if let Some(found) = find_sway_focused_info(child) {
+                if let Some(found) = find_sway_focused_app(child) {
                     return Some(found);
                 }
             }
@@ -137,26 +98,9 @@ fn find_sway_focused_info(node: &Value) -> Option<ActiveWindowInfo> {
     None
 }
 
-fn collect_sway_windows(node: &Value, out: &mut Vec<ActiveWindowInfo>) {
-    if let Some(info) = sway_node_info(node) {
-        out.push(info);
-    }
-    for key in ["nodes", "floating_nodes"] {
-        if let Some(arr) = node.get(key).and_then(|v| v.as_array()) {
-            for child in arr {
-                collect_sway_windows(child, out);
-            }
-        }
-    }
-}
-
-pub fn parse_sway_focused_window(raw: &str) -> Option<ActiveWindowInfo> {
-    let val: Value = serde_json::from_str(raw).ok()?;
-    find_sway_focused_info(&val)
-}
-
 pub fn parse_sway_focused_app(raw: &str) -> Option<String> {
-    parse_sway_focused_window(raw).map(|w| w.app)
+    let val: Value = serde_json::from_str(raw).ok()?;
+    find_sway_focused_app(&val)
 }
 
 pub fn parse_gnome_eval_class(raw: &str) -> Option<String> {
@@ -168,38 +112,6 @@ pub fn parse_gnome_eval_class(raw: &str) -> Option<String> {
     } else {
         Some(unquoted.to_string())
     }
-}
-
-pub fn parse_hypr_clients_json(raw: &str) -> Vec<ActiveWindowInfo> {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
-    };
-    let mut list = Vec::new();
-    for item in arr {
-        let mut app = String::new();
-        for key in ["class", "initialClass"] {
-            if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
-                let t = s.trim();
-                if !t.is_empty() {
-                    app = t.to_string();
-                    break;
-                }
-            }
-        }
-        if app.is_empty() {
-            continue;
-        }
-        let title = item
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        list.push(ActiveWindowInfo { app, title });
-    }
-    list
 }
 
 pub fn parse_setxkbmap_layout(raw: &str) -> Option<String> {
@@ -264,14 +176,14 @@ fn query_gnome_eval(js: &str) -> Option<String> {
     parse_gnome_eval_class(&s)
 }
 
-pub fn detect_active_window() -> Option<ActiveWindowInfo> {
+pub fn detect_active_app() -> Option<String> {
     if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
         && let Ok(out) = Command::new("hyprctl").args(["activewindow", "-j"]).output()
         && out.status.success()
     {
         let s = String::from_utf8_lossy(&out.stdout);
-        if let Some(info) = parse_hypr_active_window(&s) {
-            return Some(info);
+        if let Some(app) = parse_hypr_active_class(&s) {
+            return Some(app);
         }
     }
     if env::var_os("SWAYSOCK").is_some()
@@ -279,8 +191,8 @@ pub fn detect_active_window() -> Option<ActiveWindowInfo> {
         && out.status.success()
     {
         let s = String::from_utf8_lossy(&out.stdout);
-        if let Some(info) = parse_sway_focused_window(&s) {
-            return Some(info);
+        if let Some(app) = parse_sway_focused_app(&s) {
+            return Some(app);
         }
     }
     if env::var("XDG_CURRENT_DESKTOP")
@@ -288,44 +200,9 @@ pub fn detect_active_window() -> Option<ActiveWindowInfo> {
         .unwrap_or(false)
         && let Some(cls) = query_gnome_eval("global.display.focus_window?.get_wm_class()")
     {
-        let title = query_gnome_eval("global.display.focus_window?.get_title()").unwrap_or_default();
-        return Some(ActiveWindowInfo { app: cls, title });
+        return Some(cls);
     }
-    detect_active_x11_window().map(|(app, title)| ActiveWindowInfo { app, title })
-}
-
-pub fn list_running_windows() -> Vec<ActiveWindowInfo> {
-    let mut results = Vec::new();
-    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        && let Ok(out) = Command::new("hyprctl").args(["clients", "-j"]).output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        results = parse_hypr_clients_json(&s);
-    } else if env::var_os("SWAYSOCK").is_some()
-        && let Ok(out) = Command::new("swaymsg").args(["-t", "get_tree"]).output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        if let Ok(val) = serde_json::from_str::<Value>(&s) {
-            collect_sway_windows(&val, &mut results);
-        }
-    }
-    if results.is_empty() {
-        for (app, title) in list_x11_windows() {
-            results.push(ActiveWindowInfo { app, title });
-        }
-    }
-    let mut deduped: Vec<ActiveWindowInfo> = Vec::new();
-    for item in results {
-        let same = deduped
-            .iter()
-            .any(|existing| existing.app.eq_ignore_ascii_case(&item.app) && existing.title == item.title);
-        if !same {
-            deduped.push(item);
-        }
-    }
-    deduped
+    detect_active_x11_app()
 }
 
 fn read_clipboard_cli_cmd(bin: &str, args: &[&str]) -> Option<String> {
@@ -413,7 +290,7 @@ pub struct LinuxInstallOutcome {
 
 fn linux_curl_bytes(url: &str, max_secs: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--proto", "=https", "--max-time", max_secs]);
+    cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", max_secs]);
     if let Some(hdr) = accept {
         cmd.args(["-H", hdr]);
     }
@@ -436,6 +313,8 @@ fn linux_curl_to_file(url: &str, dest: &Path) -> Result<(), String> {
         .args([
             "-fsSL",
             "--proto",
+            "=https",
+            "--proto-redir",
             "=https",
             "--max-time",
             "180",
@@ -490,9 +369,6 @@ pub fn format_update_check_message(current_version: &str, res: Result<ReleaseInf
 
 pub fn is_deb_installed() -> bool {
     Path::new("/var/lib/dpkg/info/mskey.list").exists()
-        || env::current_exe()
-            .ok()
-            .is_some_and(|p| p.starts_with("/usr/bin/"))
 }
 
 pub fn select_linux_update_asset(info: &ReleaseInfo) -> Option<(ReleaseAsset, ReleaseAsset)> {
@@ -586,6 +462,69 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
 
 pub const LINUX_UPDATE_HELPER: &str = "/usr/lib/mskey/mskey-update";
 const INSTALL_TIME_LIMIT: Duration = Duration::from_secs(15 * 60);
+const STOP_GRACE: Duration = Duration::from_secs(2);
+const TEMP_NAME_ATTEMPTS: u32 = 16;
+
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(clean) if !clean.is_empty() => PathBuf::from(clean),
+        _ => path,
+    }
+}
+
+fn current_setup_exe() -> Option<PathBuf> {
+    env::current_exe().ok().map(strip_deleted_suffix)
+}
+
+fn unique_temp_path(prefix: &str, suffix: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    env::temp_dir().join(format!("{prefix}-{}-{seq}-{nanos:08x}{suffix}", std::process::id()))
+}
+
+fn create_private_work_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    let mut last_err = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for _ in 0..TEMP_NAME_ATTEMPTS {
+        let candidate = unique_temp_path(prefix, "");
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
+
+fn create_private_log_file(prefix: &str) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut last_err = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for _ in 0..TEMP_NAME_ATTEMPTS {
+        let candidate = unique_temp_path(prefix, ".log");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
 
 pub fn has_linux_update_helper() -> bool {
     Path::new(LINUX_UPDATE_HELPER).is_file()
@@ -599,7 +538,10 @@ fn wait_with_limit(child: &mut Child, limit: Duration) -> std::io::Result<Option
         }
         if started.elapsed() >= limit {
             let _ = child.kill();
-            let _ = child.wait();
+            let stop_started = Instant::now();
+            while stop_started.elapsed() < STOP_GRACE && matches!(child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(150));
@@ -637,10 +579,8 @@ fn last_error_line(text: &str) -> String {
 }
 
 fn run_bounded(mut command: Command, limit: Duration) -> Result<(Option<ExitStatus>, String), String> {
-    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let log_path = env::temp_dir().join(format!("mskey-update-{}-{run}.log", std::process::id()));
-    let log = fs::File::create(&log_path).map_err(|e| format!("Không tạo được nhật ký cập nhật: {e}"))?;
+    let (log_path, log) =
+        create_private_log_file("mskey-update").map_err(|e| format!("Không tạo được nhật ký cập nhật: {e}"))?;
     let log_err = log.try_clone().map_err(|e| format!("Không tạo được nhật ký cập nhật: {e}"))?;
     let mut child = command
         .stdin(Stdio::null())
@@ -660,11 +600,12 @@ pub fn install_linux_update_with_helper(version: &str) -> Result<LinuxInstallOut
 
 fn install_with_helper_command(version: &str, mut command: Command, limit: Duration) -> Result<LinuxInstallOutcome, String> {
     command.args(["--disable-internal-agent", LINUX_UPDATE_HELPER, version]);
+    let setup_path = current_setup_exe();
     let (status, output) = run_bounded(command, limit)?;
     if status.is_some_and(|s| s.success()) {
         restart_ibus_in_background();
         return Ok(LinuxInstallOutcome {
-            restart_setup: env::current_exe().ok(),
+            restart_setup: setup_path,
             message: format!("Đã cập nhật MS Key lên v{version}."),
         });
     }
@@ -694,7 +635,7 @@ fn finish_deb_install(
 
 pub fn apply_linux_staged_update(staged: &LinuxStagedUpdate) -> Result<LinuxInstallOutcome, String> {
     let short_hash: String = staged.sha256.chars().take(12).collect();
-    let setup_path = env::current_exe().ok();
+    let setup_path = current_setup_exe();
     if staged.is_deb {
         if Command::new("pkexec").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
             let mut command = Command::new("pkexec");
@@ -711,9 +652,7 @@ pub fn apply_linux_staged_update(staged: &LinuxStagedUpdate) -> Result<LinuxInst
         });
     }
 
-    let extract_dir = env::temp_dir().join(format!("mskey-extract-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&extract_dir);
-    fs::create_dir_all(&extract_dir)
+    let extract_dir = create_private_work_dir("mskey-extract")
         .map_err(|e| format!("Không tạo được thư mục giải nén tạm: {e}"))?;
     let tar_res = Command::new("tar")
         .args([
@@ -800,6 +739,44 @@ mod installer_tests {
     fn a_refused_authorization_is_explained() {
         let err = install_with_helper_command("9.9.9", fake("exit 126"), Duration::from_secs(5)).unwrap_err();
         assert!(err.contains("hủy"));
+    }
+
+    #[test]
+    fn a_replaced_binary_path_drops_the_deleted_marker() {
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/usr/bin/mskey-linux (deleted)")),
+            PathBuf::from("/usr/bin/mskey-linux")
+        );
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/usr/bin/mskey-linux")),
+            PathBuf::from("/usr/bin/mskey-linux")
+        );
+        assert_eq!(strip_deleted_suffix(PathBuf::from(" (deleted)")), PathBuf::from(" (deleted)"));
+    }
+
+    #[test]
+    fn work_directories_are_new_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = create_private_work_dir("mskey-extract-test").unwrap();
+        let second = create_private_work_dir("mskey-extract-test").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(fs::DirBuilder::new().create(&first).is_err());
+        let _ = fs::remove_dir(&first);
+        let _ = fs::remove_dir(&second);
+    }
+
+    #[test]
+    fn update_logs_never_reuse_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, file) = create_private_log_file("mskey-update-test").unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(fs::OpenOptions::new().write(true).create_new(true).open(&path).is_err());
+        let (other, _) = create_private_log_file("mskey-update-test").unwrap();
+        assert_ne!(path, other);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&other);
     }
 }
 

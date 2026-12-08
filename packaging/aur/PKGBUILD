@@ -55,7 +55,7 @@ package() {
   install -Dm755 target/release/mskey "$pkgdir/usr/bin/mskey"
 
   install -d "$pkgdir/usr/share/ibus/component" "$pkgdir/usr/share/applications"
-  sed 's|/usr/local/bin/mskey-linux|/usr/bin/mskey-linux|g' data/mskey.xml > "$pkgdir/usr/share/ibus/component/mskey.xml"
+  sed -e 's|/usr/local/bin/mskey-linux|/usr/bin/mskey-linux|g' -e "s|@VERSION@|$pkgver|" data/mskey.xml > "$pkgdir/usr/share/ibus/component/mskey.xml"
   sed 's|/usr/local/bin/mskey-linux|/usr/bin/mskey-linux|g' data/mskey.desktop > "$pkgdir/usr/share/applications/mskey.desktop"
   chmod 644 "$pkgdir/usr/share/ibus/component/mskey.xml" "$pkgdir/usr/share/applications/mskey.desktop"
 

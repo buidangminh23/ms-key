@@ -34,7 +34,7 @@ use crate::ibus_variant::{
 };
 use crate::keyval::KEY_ESCAPE;
 use crate::linux_extra::{
-    ActiveWindowInfo, apply_clipboard_paste_linux, detect_active_window, ensure_gtk_init,
+    apply_clipboard_paste_linux, detect_active_app, ensure_gtk_init,
     hide_linux_caret_hud, is_terminal_app, is_us_keyboard_layout, read_clipboard_text,
     show_linux_caret_hud, show_linux_switch_osd, trigger_copy_keystroke, write_clipboard_text,
 };
@@ -375,25 +375,16 @@ fn dispatch_non_key_method(
             } else {
                 String::new()
             };
-            let info = match detect_active_window() {
-                Some(mut w) => {
-                    if w.app.trim().is_empty() {
-                        w.app = client;
-                    }
-                    w
-                }
-                None => ActiveWindowInfo {
-                    app: client,
-                    title: String::new(),
-                },
-            };
+            let app = detect_active_app()
+                .filter(|a| !a.trim().is_empty())
+                .unwrap_or(client);
             let us = is_us_keyboard_layout();
             let ops = DAEMON.with(|d| {
                 let mut b = d.borrow_mut();
                 let st = b.as_mut().expect("daemon state");
                 st.active_path = path.to_string();
                 st.session.set_us_layout(us);
-                st.session.focus_in(&info.app)
+                st.session.focus_in(&app)
             });
             for op in ops {
                 apply_dbus_op(conn, path, op);
