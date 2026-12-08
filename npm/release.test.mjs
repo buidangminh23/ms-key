@@ -9,11 +9,14 @@ const SUMS = [
   `${'d'.repeat(64)}  MSKey-Setup-0.1.0-windows-x64.exe`,
   `${'e'.repeat(64)}  install-macos.sh`,
   `${'f'.repeat(64)}  mskey_0.1.0_amd64.deb`,
+  `${'0'.repeat(64)}  MSKey-0.1.0-linux-arm64.tar.gz`,
+  `${'1'.repeat(64)}  mskey_0.1.0_arm64.deb`,
+  `${'2'.repeat(64)}  mskey-cli-0.1.0-linux-arm64.tar.gz`,
 ].join('\r\n');
 
 test('parses SHA256SUMS with CRLF line endings', () => {
   const sums = parseChecksums(`${SUMS}\r\n`);
-  assert.equal(sums.size, 6);
+  assert.equal(sums.size, 9);
   assert.equal(sums.get('install-macos.sh'), 'e'.repeat(64));
 });
 
@@ -28,10 +31,13 @@ test('maps each platform to exactly one release asset', () => {
   assert.equal(pickAsset(sums, targetKey('darwin', 'x64', false)).name, 'MSKey-0.1.0-macos-universal.zip');
   assert.equal(pickAsset(sums, targetKey('linux', 'x64', true)).name, 'mskey_0.1.0_amd64.deb');
   assert.equal(pickAsset(sums, targetKey('linux', 'x64', false)).name, 'MSKey-0.1.0-linux-amd64.tar.gz');
+  assert.equal(pickAsset(sums, targetKey('linux', 'arm64', true)).name, 'mskey_0.1.0_arm64.deb');
+  assert.equal(pickAsset(sums, targetKey('linux', 'arm64', false)).name, 'MSKey-0.1.0-linux-arm64.tar.gz');
 });
 
 test('has no build for unsupported platforms', () => {
-  assert.equal(targetKey('linux', 'arm64', true), null);
+  assert.equal(targetKey('linux', 'riscv64', true), null);
+  assert.equal(targetKey('linux', 'ia32', false), null);
   assert.equal(targetKey('win32', 'arm64', false), null);
   assert.equal(targetKey('freebsd', 'x64', false), null);
 });

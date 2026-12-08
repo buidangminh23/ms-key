@@ -60,7 +60,7 @@ async function installOther(key, baseUrl) {
     console.log(`Verified ${asset.name} (SHA-256 ${asset.sha256.slice(0, 12)}...)`);
     if (key === 'win32-x64') {
       run(file, []);
-    } else if (key === 'linux-x64-deb') {
+    } else if (key.endsWith('-deb')) {
       run('sudo', ['apt-get', 'install', '-y', file]);
       console.log("Run 'ibus restart', then add 'MS Key (Tiếng Việt)' in Settings > Keyboard > Input Sources.");
     } else {

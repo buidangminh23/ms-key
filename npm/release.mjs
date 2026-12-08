@@ -9,6 +9,8 @@ const ASSET_PATTERNS = {
   'darwin-x64': /^MSKey-[\w.+-]+-macos-universal\.zip$/,
   'linux-x64-deb': /^mskey_[\w.+~-]+_amd64\.deb$/,
   'linux-x64-tar': /^MSKey-[\w.+-]+-linux-amd64\.tar\.gz$/,
+  'linux-arm64-deb': /^mskey_[\w.+~-]+_arm64\.deb$/,
+  'linux-arm64-tar': /^MSKey-[\w.+-]+-linux-arm64\.tar\.gz$/,
 };
 
 export function parseChecksums(text) {
@@ -26,7 +28,7 @@ export function parseChecksums(text) {
 export function targetKey(platform, arch, hasDpkg) {
   if (platform === 'win32' && arch === 'x64') return 'win32-x64';
   if (platform === 'darwin' && (arch === 'arm64' || arch === 'x64')) return `darwin-${arch}`;
-  if (platform === 'linux' && arch === 'x64') return hasDpkg ? 'linux-x64-deb' : 'linux-x64-tar';
+  if (platform === 'linux' && (arch === 'x64' || arch === 'arm64')) return `linux-${arch}-${hasDpkg ? 'deb' : 'tar'}`;
   return null;
 }
 

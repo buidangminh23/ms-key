@@ -4,17 +4,22 @@ set -euo pipefail
 REPO="buidangminh23/ms-key"
 BUNDLE_ID="org.mskey.mac"
 APP_NAME="MSKey.app"
-BASE_URL="${MSKEY_BASE_URL:-https://github.com/${REPO}/releases/latest/download}"
+PIN_VERSION="${MSKEY_VERSION:-}"
 DEST_DIR=""
 LAUNCH=1
 
 usage() {
-    echo "Usage: install-macos.sh [--dir <folder>] [--no-launch]"
+    echo "Usage: install-macos.sh [--dir <folder>] [--version <x.y.z>] [--no-launch]"
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --dir) DEST_DIR="${2:-}"; shift 2 ;;
+        --dir)
+            [ $# -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
+            DEST_DIR="$2"; shift 2 ;;
+        --version)
+            [ $# -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
+            PIN_VERSION="$2"; shift 2 ;;
         --no-launch) LAUNCH=0; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
@@ -26,11 +31,25 @@ fail() {
     exit 1
 }
 
+if [ -n "${MSKEY_BASE_URL:-}" ]; then
+    BASE_URL="${MSKEY_BASE_URL}"
+elif [ -n "${PIN_VERSION}" ]; then
+    PIN_VERSION="${PIN_VERSION#v}"
+    [[ "${PIN_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "invalid version '${PIN_VERSION}' (expected x.y.z)"
+    BASE_URL="https://github.com/${REPO}/releases/download/v${PIN_VERSION}"
+else
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+fi
+
 download_file() {
+    HTTPS_ONLY=""
+    case "$1" in
+        https://*) HTTPS_ONLY="=https" ;;
+    esac
     if [ -t 2 ] && [ "${TERM:-dumb}" != dumb ] && [ "${MSKEY_REDUCE_MOTION:-0}" != 1 ]; then
-        curl --connect-timeout 15 --max-time 300 -fL --progress-bar "$1" -o "$2"
+        curl ${HTTPS_ONLY:+--proto "${HTTPS_ONLY}" --proto-redir "${HTTPS_ONLY}"} --connect-timeout 15 --max-time 300 -fL --progress-bar "$1" -o "$2"
     else
-        curl --connect-timeout 15 --max-time 300 -fsSL "$1" -o "$2"
+        curl ${HTTPS_ONLY:+--proto "${HTTPS_ONLY}" --proto-redir "${HTTPS_ONLY}"} --connect-timeout 15 --max-time 300 -fsSL "$1" -o "$2"
     fi
 }
 
