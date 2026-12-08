@@ -24,6 +24,7 @@ All notable changes to MS Key are documented here. The format follows [Keep a Ch
 - On Windows, the updater checks the SHA-256 of the downloaded package again right before it runs it, and checks the extracted `MSKey.exe` again before copying it into place.
 - On Linux, updating in place works when the running binary was already replaced on disk. The updater extracts into a private folder and only follows HTTPS redirects.
 - On Linux, MS Key no longer reads window titles.
+- On Linux, the login entry `~/.config/autostart/mskey.desktop` is created on launch when “start with the session” is on. Before, it was only written after pressing Save in the settings window, so a fresh install did not start with the session. `mskey-linux --autostart` also starts `ibus-daemon` when IBus is not running, and the entry points at the installed binary.
 - `npx @minhspark/ms-key` installs the arm64 package on Linux arm64.
 - `mskey update --apply` uses a new private temporary folder, rejects `--to-dir`, and only installs the binary found at the top of the archive.
 - TCVN3 conversion keeps unaccented capital letters. Decomposed (NFD) Unicode input is detected, and a UTF-8 byte-order mark is removed before conversion.
