@@ -489,21 +489,24 @@ pub fn show_user_dict_dialog(parent: HWND) {
 
 fn reload_dict_list(list: HWND, search_edit: HWND) {
     let needle = read_window_text(search_edit).trim().to_lowercase();
+    let rows: Vec<(usize, String)> = with_state(|st| {
+        st.engine
+            .config()
+            .user_dict_words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| needle.is_empty() || word.to_lowercase().contains(&needle))
+            .map(|(idx, word)| (idx, word.clone()))
+            .collect()
+    });
     unsafe {
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
-        let mut indices = Vec::new();
-        with_state(|st| {
-            for (idx, word) in st.engine.config().user_dict_words.iter().enumerate() {
-                if !needle.is_empty() && !word.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                indices.push(idx);
-                let w = to_wide(word);
-                SendMessageW(list, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
-            }
-        });
-        DICT_FILTER_IDX.with(|f| *f.borrow_mut() = indices);
+        for (_, word) in &rows {
+            let w = to_wide(word);
+            SendMessageW(list, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+        }
     }
+    DICT_FILTER_IDX.with(|f| *f.borrow_mut() = rows.into_iter().map(|(idx, _)| idx).collect());
 }
 
 pub fn add_word_to_user_dict(word: &str) -> bool {

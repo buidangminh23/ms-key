@@ -93,6 +93,8 @@ $targetDir = Join-Path $caseDir 'app folder'
 $targetExe = Join-Path $targetDir 'MSKey.exe'
 $isInstaller = Test-Path -LiteralPath (Join-Path $stage 'setup.exe')
 $package = if ($isInstaller) { Join-Path $stage 'setup.exe' } else { Join-Path $stage 'package.zip' }
+$pinFile = Join-Path $stage 'package.sha256'
+$packageSha256 = if (Test-Path -LiteralPath $pinFile) { [IO.File]::ReadAllText($pinFile) } else { '' }
 function Get-ItemProperty($LiteralPath, $ErrorAction) {
     if ($LiteralPath -ne $uninstallKey) { throw "Unexpected registry read: $LiteralPath" }
     @{ DisplayVersion = [IO.File]::ReadAllText((Join-Path $targetDir 'version.txt')) }
@@ -138,6 +140,10 @@ function Test-UpdateCase([string]$name) {
         Compress-Archive -LiteralPath $replacement -DestinationPath (Join-Path $stage 'package.zip')
         if ($name -eq 'rejected startup') { [IO.File]::WriteAllText((Join-Path $app 'reject'), '') }
         if ($name -in 'hung window','wrong class') { [IO.File]::WriteAllText((Join-Path $app $name), '') }
+    }
+    if ($name -like '*pinned*') {
+        $pinned = if ($installer) { Join-Path $stage 'setup.exe' } else { Join-Path $stage 'package.zip' }
+        [IO.File]::WriteAllText((Join-Path $stage 'package.sha256'), (Get-FileHash -LiteralPath $pinned -Algorithm SHA256).Hash.ToLowerInvariant())
     }
     $parent = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
     $runner = $null
@@ -225,7 +231,8 @@ try {
     $helper = $helper.Replace('New-Object -ComObject WScript.Shell', 'New-FixturePopup')
     $runScript = $fixturePreamble + [Environment]::NewLine + $helper.Replace('WaitForExit(120000)', 'WaitForExit(1500)')
     [IO.File]::WriteAllText($scriptPath, $runScript, [Text.Encoding]::UTF8)
-    foreach ($name in 'success archive','success installer','hung installer','rejected startup','hung window','wrong class') {
+    Assert-True ($helper.Contains('$packageSha256')) 'The helper no longer checks the package hash.'
+    foreach ($name in 'success archive','success installer','success pinned archive','success pinned installer','hung installer','rejected startup','hung window','wrong class') {
         Test-UpdateCase $name
     }
 } finally {

@@ -61,27 +61,32 @@ pub fn show_macro_dialog(parent: HWND) {
 
 fn reload_macro_list(list: HWND, search_edit: HWND) {
     let needle = read_window_text(search_edit).trim().to_lowercase();
-    unsafe {
-        SendMessageW(list, LB_RESETCONTENT, 0, 0);
-        let mut indices = Vec::new();
-        with_state(|st| {
-            for (idx, m) in st.engine.config().macros.iter().enumerate() {
-                if !needle.is_empty()
-                    && !m.shortcut.to_lowercase().contains(&needle)
-                    && !m.expansion.to_lowercase().contains(&needle)
-                {
-                    continue;
-                }
-                indices.push(idx);
+    let rows: Vec<(usize, String)> = with_state(|st| {
+        st.engine
+            .config()
+            .macros
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                needle.is_empty()
+                    || m.shortcut.to_lowercase().contains(&needle)
+                    || m.expansion.to_lowercase().contains(&needle)
+            })
+            .map(|(idx, m)| {
                 let tag = if m.enabled { "" } else { "[Tắt] " };
                 let preview = m.expansion.replace('\r', "").replace('\n', "\\n");
-                let line = format!("{tag}{}  ->  {preview}", m.shortcut);
-                let w = to_wide(&line);
-                SendMessageW(list, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
-            }
-        });
-        MACRO_FILTER_IDX.with(|f| *f.borrow_mut() = indices);
+                (idx, format!("{tag}{}  ->  {preview}", m.shortcut))
+            })
+            .collect()
+    });
+    unsafe {
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for (_, line) in &rows {
+            let w = to_wide(line);
+            SendMessageW(list, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+        }
     }
+    MACRO_FILTER_IDX.with(|f| *f.borrow_mut() = rows.into_iter().map(|(idx, _)| idx).collect());
 }
 
 fn macro_real_index(list: HWND) -> Option<usize> {
@@ -98,14 +103,19 @@ fn handle_macro_command(hwnd: HWND, id: usize, code: usize, st: MacroDlg) {
             reload_macro_list(st.list, st.search_edit);
         }
         ID_MAC_LIST if code == LBN_SELCHANGE_CODE => {
-            if let Some(real_idx) = macro_real_index(st.list) {
+            let entry = macro_real_index(st.list).and_then(|real_idx| {
                 with_state(|app| {
-                    if let Some(entry) = app.engine.config().macros.get(real_idx) {
-                        write_window_text(st.key_edit, &entry.shortcut);
-                        let shown = entry.expansion.replace('\r', "").replace('\n', "\\n");
-                        write_window_text(st.val_edit, &shown);
-                    }
-                });
+                    app.engine
+                        .config()
+                        .macros
+                        .get(real_idx)
+                        .map(|m| (m.shortcut.clone(), m.expansion.clone()))
+                })
+            });
+            if let Some((shortcut, expansion)) = entry {
+                write_window_text(st.key_edit, &shortcut);
+                let shown = expansion.replace('\r', "").replace('\n', "\\n");
+                write_window_text(st.val_edit, &shown);
             }
         }
         ID_MAC_ADD => {

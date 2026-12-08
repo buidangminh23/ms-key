@@ -21,7 +21,9 @@ use crate::dialog_convert::{capture_hotkey_dialog, show_converter_dialog};
 use crate::dialog_custom::show_custom_keymap_dialog;
 use crate::dialog_helpers::{read_window_text, scale_px, window_dpi};
 use crate::dialogs::{prompt_profile_name_dialog, show_macro_dialog};
-use crate::platform::{is_elevated, relaunch_as_admin, save_config, sync_startup_setting, to_wide};
+use crate::platform::{
+    is_elevated, relaunch_as_admin, save_config, sync_startup_setting_in_background, to_wide,
+};
 use crate::state::{
     WM_APP_CONVERT_SELECTION, WM_APP_OPEN_CONVERT, WM_APP_OPEN_MAIN, WM_APP_SYNC_UI,
     WM_APP_TOGGLE_VE, WM_APP_TRAY, WM_APP_UPDATE_CARET_OSD, WM_APP_UPDATE_RESULT, with_state,
@@ -264,6 +266,11 @@ unsafe extern "system" fn main_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == crate::tray::taskbar_created_message() {
+        crate::ui_paint::with_main_data_mut(|d| d.tray.mark_missing());
+        refresh_ui_and_tray(hwnd);
+        return 0;
+    }
     match msg {
         WM_CREATE => {
             on_main_create(hwnd);
@@ -318,6 +325,16 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_SYNC_UI => {
             refresh_ui_and_tray(hwnd);
+            0
+        }
+        crate::state::WM_APP_SAVE_CONFIG => {
+            let cfg = with_state(|st| st.engine.config().clone());
+            save_config(&cfg);
+            0
+        }
+        crate::state::WM_APP_CONVERT_CLIPBOARD => {
+            let charset = with_state(|st| st.engine.config().charset);
+            crate::hook_send::convert_clipboard_now(charset);
             0
         }
         WM_APP_TOGGLE_VE => {
@@ -522,7 +539,7 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
         }
         IDC_BTN_DEFAULT => {
             let def = Config::default();
-            sync_startup_setting(def.auto_start, def.run_as_admin);
+            sync_startup_setting_in_background(def.auto_start, def.run_as_admin);
             save_config(&def);
             let eff = with_state(|st| {
                 st.engine.update_config(def);
@@ -544,7 +561,7 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
                 st.engine.update_config(c.clone());
                 (c, eff)
             });
-            sync_startup_setting(cfg.auto_start, cfg.run_as_admin);
+            sync_startup_setting_in_background(cfg.auto_start, cfg.run_as_admin);
             crate::ui_osd::update_caret_osd(eff);
             refresh_ui_and_tray(hwnd);
         }

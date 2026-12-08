@@ -7,7 +7,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, SelectObject, SetBkColor, SetBkMode, SetTextColor,
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON};
-use windows_sys::Win32::UI::Shell::Shell_NotifyIconW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DrawIconEx, GetClientRect, GetDlgCtrlID, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
 };
@@ -91,10 +90,14 @@ pub fn refresh_ui_and_tray(hwnd: HWND) {
     with_main_data_mut(|d| d.ctrls.sync_from_state());
     let tray_req = with_main_data(|d| d.tray.prepare_update(effective_vi));
     if let Some((msg, nid, _)) = tray_req {
-        let updated = unsafe { Shell_NotifyIconW(msg, &nid) } != 0;
-        if updated {
-            with_main_data_mut(|d| d.tray.mark_installed());
-        }
+        let delivered = crate::tray::deliver_tray_update(msg, &nid);
+        with_main_data_mut(|d| {
+            if delivered {
+                d.tray.mark_installed();
+            } else {
+                d.tray.mark_missing();
+            }
+        });
     }
     unsafe {
         RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);

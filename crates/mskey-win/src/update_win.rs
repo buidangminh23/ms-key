@@ -435,9 +435,13 @@ fn build_windows_updater_script(
     target_exe: &Path,
     staging_dir: &Path,
     is_installer: bool,
+    package_sha256: &str,
 ) -> Result<String, String> {
+    if package_sha256.len() != 64 || !package_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Mã SHA-256 của gói cập nhật không hợp lệ.".to_string());
+    }
     Ok(format!(
-        "$parentId = {pid}\n$package = '{}'\n$targetExe = '{}'\n$stage = '{}'\n$isInstaller = ${}\n{}",
+        "$parentId = {pid}\n$package = '{}'\n$targetExe = '{}'\n$stage = '{}'\n$isInstaller = ${}\n$packageSha256 = '{package_sha256}'\n{}",
         escape_ps_single(&package_path.to_string_lossy()),
         escape_ps_single(&target_exe.to_string_lossy()),
         escape_ps_single(&staging_dir.to_string_lossy()),
@@ -507,6 +511,7 @@ fn launch_windows_updater(staged: &StagedUpdate) -> Result<(), String> {
         &current_exe,
         &staged.staging_dir,
         staged.is_installer,
+        &staged.sha256,
     )?;
     run_update_helper(&script, &staged.staging_dir)
 }
@@ -515,6 +520,7 @@ fn run_update_helper(script: &str, staging_dir: &Path) -> Result<(), String> {
     let encoded = encode_ps_utf16le_base64(script);
     let mut child = Command::new("powershell.exe")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+        .env_remove("PSModulePath")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -867,12 +873,15 @@ mod tests {
         let pkg = Path::new(r"C:\Temp\MSKey-Setup-0.1.5.exe");
         let exe = Path::new(r"C:\Users\Minh Spark\AppData\Local\Programs\MS Key\MSKey.exe");
         let stg = Path::new(r"C:\Temp\mskey-update");
-        let inst = build_windows_updater_script(1234, pkg, exe, stg, true).unwrap();
+        let sha = "ab".repeat(32);
+        let inst = build_windows_updater_script(1234, pkg, exe, stg, true, &sha).unwrap();
+        assert!(inst.contains(&format!("$packageSha256 = '{sha}'")));
+        assert!(build_windows_updater_script(1234, pkg, exe, stg, true, "'; calc; '").is_err());
         assert!(inst.contains("/S /D="));
         assert!(inst.contains("MSKey.exe"));
 
         let zip = Path::new(r"C:\Temp\MSKey-0.1.5-portable.zip");
-        let port = build_windows_updater_script(1234, zip, exe, stg, false).unwrap();
+        let port = build_windows_updater_script(1234, zip, exe, stg, false, &sha).unwrap();
         assert!(port.contains("Expand-Archive"));
         assert!(port.contains("Copy-Item"));
     }

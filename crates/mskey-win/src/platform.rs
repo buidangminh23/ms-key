@@ -1,6 +1,7 @@
 use std::env;
 use std::ffi::c_void;
 use std::fs;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -217,7 +218,7 @@ pub fn save_config(cfg: &Config) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(&path, &json);
+    write_file_atomically(&path, json.as_bytes());
 
     let sync_str = cfg.sync_config_path.trim();
     if !sync_str.is_empty() {
@@ -226,8 +227,28 @@ pub fn save_config(cfg: &Config) {
             if let Some(parent) = sync_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::write(&sync_path, &json);
+            write_file_atomically(&sync_path, json.as_bytes());
         }
+    }
+}
+
+fn write_file_atomically(path: &std::path::Path, bytes: &[u8]) {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".tmp");
+    let staged = PathBuf::from(staged);
+    let Ok(mut file) = fs::File::create(&staged) else {
+        let _ = fs::write(path, bytes);
+        return;
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(&staged);
+        return;
+    }
+    if fs::rename(&staged, path).is_err() {
+        let _ = fs::write(path, bytes);
+        let _ = fs::remove_file(&staged);
     }
 }
 
@@ -274,7 +295,24 @@ pub fn relaunch_as_admin(show: bool) -> bool {
     (ret as isize) > 32
 }
 
+pub fn sync_startup_setting_in_background(auto_start: bool, run_as_admin: bool) {
+    static WANTED: std::sync::Mutex<Option<(bool, bool)>> = std::sync::Mutex::new(None);
+    static WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((auto_start, run_as_admin));
+    let _ = std::thread::Builder::new()
+        .name("mskey-autostart".into())
+        .spawn(|| {
+            let _worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            let latest = WANTED.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((auto_start, run_as_admin)) = latest {
+                sync_startup_setting(auto_start, run_as_admin);
+            }
+        });
+}
+
 pub fn sync_startup_setting(auto_start: bool, run_as_admin: bool) {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let run_key = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let value_name = to_wide("MSKey");
     let exe_str = env::current_exe()
@@ -292,8 +330,11 @@ pub fn sync_startup_setting(auto_start: bool, run_as_admin: bool) {
         )
     };
 
-    if auto_start && !run_as_admin {
-        delete_autostart_task();
+    let use_task = auto_start
+        && run_as_admin
+        && !exe_str.is_empty()
+        && (is_elevated() || autostart_task_exists());
+    if auto_start && !use_task {
         if status == 0 && !exe_str.is_empty() {
             let wide_val = to_wide(&exe_str);
             unsafe {
@@ -318,10 +359,10 @@ pub fn sync_startup_setting(auto_start: bool, run_as_admin: bool) {
         }
     }
 
-    if auto_start && run_as_admin && is_elevated() && !exe_str.is_empty() {
-        register_autostart_task();
-    } else if !auto_start || !run_as_admin {
+    if !use_task {
         delete_autostart_task();
+    } else if is_elevated() {
+        register_autostart_task();
     }
 }
 
@@ -332,6 +373,14 @@ fn schtasks() -> Command {
     let mut cmd = Command::new("schtasks");
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+fn autostart_task_exists() -> bool {
+    schtasks()
+        .args(["/Query", "/TN", AUTOSTART_TASK])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn delete_autostart_task() {

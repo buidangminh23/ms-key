@@ -6,6 +6,8 @@ mod dialog_custom;
 mod dialog_helpers;
 mod dialogs;
 mod hook;
+#[cfg(test)]
+mod hook_e2e;
 mod hook_send;
 mod platform;
 mod platform_extra;
