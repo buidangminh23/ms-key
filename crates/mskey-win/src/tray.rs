@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     LoadImageW, IMAGE_ICON, LR_SHARED,
     HICON, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
 };
 
 use crate::platform::to_wide;
@@ -112,11 +112,13 @@ impl TrayController {
         self.installed = true;
     }
 
+    pub fn mark_missing(&mut self) {
+        self.installed = false;
+    }
+
     pub fn update(&mut self, vietnamese: bool) {
         let (msg, nid, _) = self.prepare_update(vietnamese);
-        if unsafe { Shell_NotifyIconW(msg, &nid) } != 0 {
-            self.installed = true;
-        }
+        self.installed = deliver_tray_update(msg, &nid);
     }
 
     pub fn remove(&mut self) {
@@ -360,6 +362,23 @@ pub fn create_badge_icon(letter: &str, r: u8, g: u8, b: u8) -> HICON {
         DeleteDC(dc);
     }
     hicon
+}
+
+pub fn deliver_tray_update(msg: u32, nid: &NOTIFYICONDATAW) -> bool {
+    if unsafe { Shell_NotifyIconW(msg, nid) } != 0 {
+        return true;
+    }
+    let other = match msg {
+        NIM_MODIFY => NIM_ADD,
+        NIM_ADD => NIM_MODIFY,
+        _ => return false,
+    };
+    unsafe { Shell_NotifyIconW(other, nid) != 0 }
+}
+
+pub fn taskbar_created_message() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")) })
 }
 
 #[cfg(test)]

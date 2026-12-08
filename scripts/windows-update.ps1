@@ -35,6 +35,20 @@ try {
         }
 '@
     $parent = Get-Process -Id $parentId -ErrorAction SilentlyContinue
+    $fileSha256 = {
+        param($path)
+        $stream = [IO.File]::OpenRead($path)
+        try {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') } finally { $sha.Dispose() }
+        } finally { $stream.Dispose() }
+    }
+    $verifyPackage = {
+        if ($packageSha256 -and (& $fileSha256 $package) -ne $packageSha256) {
+            throw 'The update package changed after it was verified.'
+        }
+    }
+    & $verifyPackage
     Copy-Item -LiteralPath $targetExe -Destination $backup
     if ($isInstaller) {
         if (Test-Path -LiteralPath $uninstaller) {
@@ -46,16 +60,19 @@ try {
         Expand-Archive -LiteralPath $package -DestinationPath $unpacked
         $newExe = Join-Path $unpacked 'MSKey.exe'
         if (!(Test-Path -LiteralPath $newExe -PathType Leaf)) { throw 'MSKey.exe missing from the archive.' }
+        $newExeSha256 = & $fileSha256 $newExe
     }
     [IO.File]::WriteAllText((Join-Path $stage 'ready'), 'ready')
     if ($parent -and !$parent.WaitForExit(30000)) { throw 'The previous MS Key process did not exit.' }
     $parentExited = $true
     $changed = $true
     if ($isInstaller) {
+        & $verifyPackage
         $runningChild = Start-Process -FilePath $package -ArgumentList ('/S /D=' + $targetDir) -PassThru
         if (!$runningChild.WaitForExit(120000)) { throw 'The installer timed out.' }
         if ($runningChild.ExitCode -ne 0) { throw "Installer exit code $($runningChild.ExitCode)." }
     } else {
+        if ((& $fileSha256 $newExe) -ne $newExeSha256) { throw 'The update package changed after it was verified.' }
         Copy-Item -LiteralPath $newExe -Destination $targetExe -Force
         foreach ($name in 'LICENSE.txt','THIRD-PARTY-NOTICES.txt') {
             $file = Join-Path $unpacked $name

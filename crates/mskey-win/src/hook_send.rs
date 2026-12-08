@@ -42,6 +42,10 @@ pub fn output_pending() -> bool {
     progress.submitting != 0 || progress.observed < progress.accepted
 }
 
+pub fn is_own_output(marker: usize) -> bool {
+    marker == MSKEY_EXTRA_INFO || marker & !SEQUENCE_MASK == ORDERED_INPUT_MARKER
+}
+
 pub fn acknowledge_output(marker: usize) {
     if marker & !SEQUENCE_MASK == ORDERED_INPUT_MARKER {
         let mut progress = OUTPUT.get();

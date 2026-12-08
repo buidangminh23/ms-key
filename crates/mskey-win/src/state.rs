@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 
 use mskey_core::{Config, Engine};
@@ -13,6 +14,8 @@ pub const WM_APP_SHOW_OSD: u32 = 0x8006;
 pub const WM_APP_CONVERT_SELECTION: u32 = 0x8007;
 pub const WM_APP_UPDATE_CARET_OSD: u32 = 0x8008;
 pub const WM_APP_UPDATE_RESULT: u32 = 0x8009;
+pub const WM_APP_SAVE_CONFIG: u32 = 0x800A;
+pub const WM_APP_CONVERT_CLIPBOARD: u32 = 0x800B;
 
 pub struct AppState {
     pub engine: Engine,
@@ -39,6 +42,8 @@ pub struct AppState {
     pub r_win_down: bool,
     pub caps_lock_on: bool,
     pub caps_key_down: bool,
+    pub hold_key_swallowed: bool,
+    pub external_caps_down: bool,
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
@@ -105,12 +110,48 @@ impl AppState {
             r_win_down: false,
             caps_lock_on: caps_init,
             caps_key_down: false,
+            hold_key_swallowed: false,
+            external_caps_down: false,
         }
     }
 }
 
+thread_local! {
+    static HOLDING_STATE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct StateHold;
+
+impl StateHold {
+    fn enter() -> Self {
+        assert!(
+            !HOLDING_STATE.replace(true),
+            "state lock re-entered on the same thread"
+        );
+        Self
+    }
+}
+
+impl Drop for StateHold {
+    fn drop(&mut self) {
+        HOLDING_STATE.set(false);
+    }
+}
+
+pub fn state_is_held_here() -> bool {
+    HOLDING_STATE.get()
+}
+
+pub fn try_with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    if HOLDING_STATE.get() || STATE.get().is_none() {
+        return None;
+    }
+    Some(with_state(f))
+}
+
 pub fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
     let lock = STATE.get().expect("state initialized");
+    let _hold = StateHold::enter();
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut guard)
 }
@@ -127,6 +168,13 @@ impl AppState {
         self.focused_control = hwnd as usize;
         self.engine.reset_all();
         true
+    }
+
+    pub fn note_external_capslock(&mut self, is_down: bool) {
+        if is_down && !self.external_caps_down {
+            self.caps_lock_on = !self.caps_lock_on;
+        }
+        self.external_caps_down = is_down;
     }
 
     pub fn effective_vietnamese(&self) -> bool {
@@ -190,6 +238,19 @@ mod tests {
         st.update_input_focus(second);
         assert_eq!(st.engine.process_key('s'), EngineAction::PassThrough);
         assert_eq!(st.engine.current_word(), "s");
+    }
+
+    #[test]
+    fn capslock_pressed_by_another_program_is_counted_once_per_press() {
+        let mut st = AppState::new(Config::default());
+        let before = st.caps_lock_on;
+        st.note_external_capslock(true);
+        st.note_external_capslock(true);
+        st.note_external_capslock(false);
+        assert_eq!(st.caps_lock_on, !before);
+        st.note_external_capslock(true);
+        st.note_external_capslock(false);
+        assert_eq!(st.caps_lock_on, before);
     }
 
     #[test]

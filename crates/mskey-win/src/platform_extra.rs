@@ -143,8 +143,12 @@ fn is_safe_clipboard_format(fmt: u32) -> bool {
         && !(0x0200..=0x03FF).contains(&fmt)
 }
 
-fn snapshot_current_clipboard_locked() -> Vec<(u32, Vec<u8>)> {
+const CLIPBOARD_PASTE_SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
+const CLIPBOARD_BACKUP_LIMIT: usize = 256 * 1024 * 1024;
+
+fn snapshot_current_clipboard_locked(limit: usize, all_or_nothing: bool) -> Option<ClipboardSnapshot> {
     let mut saved = Vec::new();
+    let mut budget = limit;
     let mut fmt = 0u32;
     loop {
         fmt = unsafe { EnumClipboardFormats(fmt) };
@@ -159,20 +163,28 @@ fn snapshot_current_clipboard_locked() -> Vec<(u32, Vec<u8>)> {
             continue;
         }
         let sz = unsafe { GlobalSize(h) };
-        if sz == 0 || sz > 4 * 1024 * 1024 {
+        if sz == 0 {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if sz > budget || bytes.try_reserve_exact(sz).is_err() {
+            if all_or_nothing {
+                return None;
+            }
             continue;
         }
         let ptr_mem = unsafe { GlobalLock(h) } as *const u8;
         if ptr_mem.is_null() {
             continue;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr_mem, sz) }.to_vec();
+        bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr_mem, sz) });
         unsafe {
             GlobalUnlock(h);
         }
+        budget -= sz;
         saved.push((fmt, bytes));
     }
-    saved
+    Some(saved)
 }
 
 fn write_unicode_clipboard_locked(text: &str) -> bool {
@@ -223,11 +235,11 @@ pub fn backup_clipboard() -> Option<ClipboardSnapshot> {
     if !open_clipboard_retry() {
         return None;
     }
-    let snap = snapshot_current_clipboard_locked();
+    let snap = snapshot_current_clipboard_locked(CLIPBOARD_BACKUP_LIMIT, false);
     unsafe {
         CloseClipboard();
     }
-    Some(snap)
+    snap
 }
 
 pub fn clear_clipboard() -> bool {
@@ -306,7 +318,14 @@ pub fn write_clipboard_for_paste_with_restore(text: &str) -> bool {
     if let Ok(mut slot) = CLIP_SNAPSHOT.lock()
         && slot.is_none()
     {
-        *slot = Some(snapshot_current_clipboard_locked());
+        let Some(snapshot) = snapshot_current_clipboard_locked(CLIPBOARD_PASTE_SNAPSHOT_LIMIT, true)
+        else {
+            unsafe {
+                CloseClipboard();
+            }
+            return false;
+        };
+        *slot = Some(snapshot);
     }
     let ok = write_unicode_clipboard_locked(text);
     let seq = unsafe { GetClipboardSequenceNumber() };

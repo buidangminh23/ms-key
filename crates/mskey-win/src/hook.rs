@@ -20,13 +20,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::hook_send::{
     Delivery, MSKEY_EXTRA_INFO, ReplacePayload, acknowledge_output,
-    convert_clipboard_now, dispatch_payload, forward_typing_key, output_pending, send_capslock_tap,
+    dispatch_payload, forward_typing_key, output_pending, send_capslock_tap,
 };
-use crate::platform::{
-    play_switch_beep, query_foreground_info, save_config,
-};
+use crate::platform::{play_switch_beep, query_foreground_info};
 use crate::state::{
-    AppState, WM_APP_CONVERT_SELECTION, WM_APP_SYNC_UI, WM_APP_UPDATE_CARET_OSD, with_state,
+    AppState, WM_APP_CONVERT_CLIPBOARD, WM_APP_CONVERT_SELECTION, WM_APP_SAVE_CONFIG,
+    WM_APP_SYNC_UI, WM_APP_UPDATE_CARET_OSD, with_state,
 };
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
@@ -117,6 +116,9 @@ fn post_caret_osd_if_enabled(hwnd: HWND, is_vi: bool, force_show: bool, caret_en
 }
 
 fn refresh_foreground() {
+    if crate::state::state_is_held_here() {
+        return;
+    }
     let (hwnd, proc_name, class_name, is_us) = query_foreground_info();
     crate::uia::reset_cached();
     if let Ok(mut caps) = CAPS_TAP.lock() {
@@ -124,6 +126,7 @@ fn refresh_foreground() {
     }
     let (notify_hw, is_vi, caret_on) = with_state(|st| {
         st.engine.set_temporary_english(false);
+        st.hold_key_swallowed = false;
         st.update_foreground(hwnd as usize, proc_name, class_name, is_us);
         (
             st.main_window(),
@@ -150,6 +153,7 @@ unsafe extern "system" fn win_event_proc(
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0
+        && !crate::state::state_is_held_here()
         && matches!(
             wparam as u32,
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
@@ -176,8 +180,27 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-    if (kb.flags & LLKHF_INJECTED) != 0 || kb.dwExtraInfo == MSKEY_EXTRA_INFO {
+    #[cfg(test)]
+    let simulated_hardware = {
+        let tag = e2e_gate::TAG.load(std::sync::atomic::Ordering::Relaxed);
+        if tag != 0 && kb.dwExtraInfo != tag && (kb.flags & LLKHF_INJECTED) == 0 {
+            return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
+        }
+        tag != 0 && kb.dwExtraInfo == tag
+    };
+    #[cfg(not(test))]
+    let simulated_hardware = false;
+    if !simulated_hardware
+        && ((kb.flags & LLKHF_INJECTED) != 0 || kb.dwExtraInfo == MSKEY_EXTRA_INFO)
+    {
         acknowledge_output(kb.dwExtraInfo);
+        if kb.vkCode as u16 == VK_CAPITAL && !crate::hook_send::is_own_output(kb.dwExtraInfo) {
+            let pressed = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            crate::state::try_with_state(|st| st.note_external_capslock(pressed));
+        }
+        return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
+    }
+    if crate::state::state_is_held_here() {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
     let msg = wparam as u32;
@@ -191,8 +214,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let delivery = match handle_key_event(vk, kb.scanCode, is_down, is_up) {
         KeyDecision::Pass => return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) },
         KeyDecision::Consume => return 1,
-        KeyDecision::Forward(literal) => forward_typing_key(vk, literal),
+        KeyDecision::Forward(literal) => {
+            #[cfg(test)]
+            e2e_gate::FORWARDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            forward_typing_key(vk, literal)
+        }
         KeyDecision::Inject(payload) => {
+            #[cfg(test)]
+            e2e_gate::INJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let steps = with_state(|st| st.engine.take_pending_cursor_left());
             dispatch_payload(payload, steps)
         }
@@ -204,6 +233,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
     1
+}
+
+#[cfg(test)]
+pub(crate) mod e2e_gate {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    pub static TAG: AtomicUsize = AtomicUsize::new(0);
+    pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
+    pub static INJECTED: AtomicU64 = AtomicU64::new(0);
 }
 
 enum KeyDecision {
@@ -238,6 +276,7 @@ struct KeySideEffects {
     osd_next: Option<bool>,
     caret_osd: Option<(bool, bool)>,
     post_convert_selection: Option<usize>,
+    post_convert_clipboard: bool,
     send_os_capslock: bool,
 }
 
@@ -251,6 +290,7 @@ impl KeySideEffects {
             osd_next: None,
             caret_osd: None,
             post_convert_selection: None,
+            post_convert_clipboard: false,
             send_os_capslock: false,
         }
     }
@@ -276,7 +316,15 @@ fn is_modifier_swallowed_for_hold(hold_key: HoldEnglishKey, vk: u16) -> bool {
 
 fn update_modifier_flags(st: &mut AppState, hold_key: HoldEnglishKey, vk: u16, is_down: bool) {
     if is_modifier_swallowed_for_hold(hold_key, vk) {
-        return;
+        if is_down {
+            let other_mods = st.shift_down || st.ctrl_down || st.alt_down || st.win_down;
+            if !other_mods || (st.hold_key_swallowed && st.engine.is_temporary_english()) {
+                return;
+            }
+            st.hold_key_swallowed = false;
+        } else if st.hold_key_swallowed {
+            return;
+        }
     }
     match vk {
         VK_LCONTROL => st.l_ctrl_down = is_down,
@@ -365,6 +413,9 @@ fn handle_hold_english(
         HoldEnglishKey::RightCtrl | HoldEnglishKey::RightAlt | HoldEnglishKey::CapsLock
     );
     if is_down {
+        if swallow && st.hold_key_swallowed && st.engine.is_temporary_english() {
+            return Some(KeyDecision::Consume);
+        }
         let mods_ok = match hold_key {
             HoldEnglishKey::LeftShift | HoldEnglishKey::RightShift => {
                 !st.ctrl_down && !st.alt_down && !st.win_down
@@ -384,6 +435,7 @@ fn handle_hold_english(
                 fx.caret_osd = Some((st.effective_vietnamese(), true));
             }
             if swallow {
+                st.hold_key_swallowed = true;
                 return Some(KeyDecision::Consume);
             }
         }
@@ -395,7 +447,7 @@ fn handle_hold_english(
             fx.sync_ui = true;
             fx.caret_osd = Some((st.effective_vietnamese(), false));
         }
-        if swallow && (was_temp || hold_key != HoldEnglishKey::CapsLock) {
+        if std::mem::take(&mut st.hold_key_swallowed) {
             return Some(KeyDecision::Consume);
         }
     }
@@ -542,7 +594,8 @@ fn check_hotkey_decision(
         st.win_down,
         vk as u32,
     ) {
-        convert_clipboard_now(cfg.charset);
+        fx.notify_hwnd = st.main_window();
+        fx.post_convert_clipboard = true;
         fx.should_beep = cfg.beep_on_switch;
         return Some(KeyDecision::Consume);
     }
@@ -605,6 +658,7 @@ fn dispatch_typing_key(st: &mut AppState, vk: u16, scan: u32, focus: HWND) -> Ke
         true
     };
     if cfg.disable_on_non_us_layout && !us_layout {
+        st.engine.reset_all();
         return KeyDecision::Pass;
     }
     if st.ctrl_down || st.alt_down || st.win_down {
@@ -751,11 +805,23 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
     if fx.should_beep {
         play_switch_beep();
     }
-    if fx.should_save {
-        with_state(|st| save_config(st.engine.config()));
-    }
-    if !fx.notify_hwnd.is_null() {
+    if fx.notify_hwnd.is_null() {
+        if fx.should_save {
+            let cfg = with_state(|st| st.engine.config().clone());
+            crate::platform::save_config(&cfg);
+        }
+        if fx.post_convert_clipboard {
+            let charset = with_state(|st| st.engine.config().charset);
+            crate::hook_send::convert_clipboard_now(charset);
+        }
+    } else {
         unsafe {
+            if fx.should_save {
+                PostMessageW(fx.notify_hwnd, WM_APP_SAVE_CONFIG, 0, 0);
+            }
+            if fx.post_convert_clipboard {
+                PostMessageW(fx.notify_hwnd, WM_APP_CONVERT_CLIPBOARD, 0, 0);
+            }
             if fx.sync_ui {
                 PostMessageW(fx.notify_hwnd, WM_APP_SYNC_UI, 0, 0);
             }
@@ -975,6 +1041,64 @@ mod tests {
         field.deliver(&mut queued, usize::MAX);
         assert!(!output_pending());
         field.text()
+    }
+
+    #[test]
+    fn hold_english_swallows_the_key_up_only_after_swallowing_the_key_down() {
+        let hold = HoldEnglishKey::RightCtrl;
+        let cfg = Config {
+            hold_english_key: hold,
+            ..Config::default()
+        };
+        let mut st = AppState::new(cfg);
+        let mut fx = KeySideEffects::new();
+
+        update_modifier_flags(&mut st, hold, VK_LSHIFT, true);
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, true);
+        assert!(st.ctrl_down);
+        assert!(handle_hold_english(&mut st, hold, VK_RCONTROL, true, false, &mut fx).is_none());
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, false);
+        assert!(!st.ctrl_down);
+        assert!(handle_hold_english(&mut st, hold, VK_RCONTROL, false, true, &mut fx).is_none());
+        update_modifier_flags(&mut st, hold, VK_LSHIFT, false);
+
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, true);
+        assert!(!st.ctrl_down);
+        assert!(matches!(
+            handle_hold_english(&mut st, hold, VK_RCONTROL, true, false, &mut fx),
+            Some(KeyDecision::Consume)
+        ));
+        assert!(st.engine.is_temporary_english());
+        update_modifier_flags(&mut st, hold, VK_LSHIFT, true);
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, true);
+        assert!(!st.ctrl_down);
+        assert!(matches!(
+            handle_hold_english(&mut st, hold, VK_RCONTROL, true, false, &mut fx),
+            Some(KeyDecision::Consume)
+        ));
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, false);
+        assert!(matches!(
+            handle_hold_english(&mut st, hold, VK_RCONTROL, false, true, &mut fx),
+            Some(KeyDecision::Consume)
+        ));
+        assert!(!st.engine.is_temporary_english());
+        assert!(!st.ctrl_down);
+
+        update_modifier_flags(&mut st, hold, VK_LSHIFT, false);
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, true);
+        assert!(matches!(
+            handle_hold_english(&mut st, hold, VK_RCONTROL, true, false, &mut fx),
+            Some(KeyDecision::Consume)
+        ));
+        assert!(st.hold_key_swallowed);
+        st.engine.set_temporary_english(false);
+        update_modifier_flags(&mut st, hold, VK_LSHIFT, true);
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, true);
+        assert!(st.ctrl_down);
+        assert!(handle_hold_english(&mut st, hold, VK_RCONTROL, true, false, &mut fx).is_none());
+        update_modifier_flags(&mut st, hold, VK_RCONTROL, false);
+        assert!(!st.ctrl_down);
+        assert!(handle_hold_english(&mut st, hold, VK_RCONTROL, false, true, &mut fx).is_none());
     }
 
     #[test]
