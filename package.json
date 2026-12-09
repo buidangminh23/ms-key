@@ -1,6 +1,6 @@
 {
   "name": "@minhspark/ms-key",
-  "version": "0.2.17",
+  "version": "0.2.18",
   "description": "Install MS Key, a lightweight Vietnamese input method (Telex, VNI, VIQR) for Windows, Linux and macOS",
   "type": "module",
   "bin": {
