@@ -112,4 +112,35 @@ try {
     }
     exit 1
 }
+if ($runAsAdmin -eq $true) {
+    try {
+        $handoffLog = Join-Path $env:APPDATA 'MSKey\update-handoff.log'
+        $runningChild.Kill()
+        if (!$runningChild.WaitForExit(5000)) { throw 'The verified app did not stop for the elevated restart.' }
+        $taskExists = $false
+        $query = Start-Process -FilePath 'schtasks.exe' -ArgumentList '/Query /TN MSKeyAutoStart' -WindowStyle Hidden -PassThru -Wait
+        if ($query.ExitCode -eq 0) { $taskExists = $true }
+        $before = @(Get-Process -Name 'MSKey' -ErrorAction SilentlyContinue | ForEach-Object Id)
+        if ($taskExists) {
+            Start-Process -FilePath 'schtasks.exe' -ArgumentList '/Run /TN MSKeyAutoStart' -WindowStyle Hidden -Wait
+        } else {
+            Start-Process -FilePath $targetExe -ArgumentList '--show'
+        }
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $started = $null
+        while (!$started -and $deadline.ElapsedMilliseconds -lt 20000) {
+            Start-Sleep -Milliseconds 250
+            $started = Get-Process -Name 'MSKey' -ErrorAction SilentlyContinue |
+                Where-Object { $before -notcontains $_.Id } | Select-Object -First 1
+            if ($started -and $started.WaitForExit(1000)) { $started = $null }
+        }
+        if (!$started) { throw 'The elevated MS Key did not start.' }
+        [IO.File]::AppendAllText($handoffLog, "$(Get-Date -Format o) elevated handoff ok, task=$taskExists pid=$($started.Id)`r`n")
+    } catch {
+        [IO.File]::AppendAllText($handoffLog, "$(Get-Date -Format o) elevated handoff failed: $($_.Exception.Message)`r`n")
+        if (!(Get-Process -Name 'MSKey' -ErrorAction SilentlyContinue)) {
+            Start-Process -FilePath $targetExe -ArgumentList '--show --no-relaunch'
+        }
+    }
+}
 Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

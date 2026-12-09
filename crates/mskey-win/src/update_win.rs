@@ -436,16 +436,18 @@ fn build_windows_updater_script(
     staging_dir: &Path,
     is_installer: bool,
     package_sha256: &str,
+    run_as_admin: bool,
 ) -> Result<String, String> {
     if package_sha256.len() != 64 || !package_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Mã SHA-256 của gói cập nhật không hợp lệ.".to_string());
     }
     Ok(format!(
-        "$parentId = {pid}\n$package = '{}'\n$targetExe = '{}'\n$stage = '{}'\n$isInstaller = ${}\n$packageSha256 = '{package_sha256}'\n{}",
+        "$parentId = {pid}\n$package = '{}'\n$targetExe = '{}'\n$stage = '{}'\n$isInstaller = ${}\n$runAsAdmin = ${}\n$packageSha256 = '{package_sha256}'\n{}",
         escape_ps_single(&package_path.to_string_lossy()),
         escape_ps_single(&target_exe.to_string_lossy()),
         escape_ps_single(&staging_dir.to_string_lossy()),
         if is_installer { "true" } else { "false" },
+        if run_as_admin { "true" } else { "false" },
         include_str!("../../../scripts/windows-update.ps1")
     ))
 }
@@ -512,6 +514,7 @@ fn launch_windows_updater(staged: &StagedUpdate) -> Result<(), String> {
         &staged.staging_dir,
         staged.is_installer,
         &staged.sha256,
+        crate::state::with_state(|st| st.engine.config().run_as_admin),
     )?;
     run_update_helper(&script, &staged.staging_dir)
 }
@@ -874,15 +877,17 @@ mod tests {
         let exe = Path::new(r"C:\Users\Minh Spark\AppData\Local\Programs\MS Key\MSKey.exe");
         let stg = Path::new(r"C:\Temp\mskey-update");
         let sha = "ab".repeat(32);
-        let inst = build_windows_updater_script(1234, pkg, exe, stg, true, &sha).unwrap();
+        let inst = build_windows_updater_script(1234, pkg, exe, stg, true, &sha, true).unwrap();
         assert!(inst.contains(&format!("$packageSha256 = '{sha}'")));
-        assert!(build_windows_updater_script(1234, pkg, exe, stg, true, "'; calc; '").is_err());
+        assert!(build_windows_updater_script(1234, pkg, exe, stg, true, "'; calc; '", false).is_err());
         assert!(inst.contains("/S /D="));
         assert!(inst.contains("MSKey.exe"));
+        assert!(inst.contains("$runAsAdmin = $true"));
 
         let zip = Path::new(r"C:\Temp\MSKey-0.1.5-portable.zip");
-        let port = build_windows_updater_script(1234, zip, exe, stg, false, &sha).unwrap();
+        let port = build_windows_updater_script(1234, zip, exe, stg, false, &sha, false).unwrap();
         assert!(port.contains("Expand-Archive"));
         assert!(port.contains("Copy-Item"));
+        assert!(port.contains("$runAsAdmin = $false"));
     }
 }
