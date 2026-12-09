@@ -2,6 +2,24 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.18] - 2026-12-09
+
+### Fixed
+
+- **Windows: MS Key comes back with administrator rights after an in-app update.** With **Chạy với quyền quản trị** on, the updater used to start the new version without those rights. Vietnamese typing then did not work in apps running as administrator until you signed out and back in. After the new version passes its startup check, the updater now restarts it through the `MSKeyAutoStart` task (or a normal elevated launch if that task is missing). If that restart fails, MS Key keeps running without administrator rights as before, and the reason is written to `%APPDATA%\MSKey\update-handoff.log`.
+  - The fix lives in the updater of the version you update *from*. Updating from 0.2.17 to 0.2.18 still uses the old updater, so after this one update, restart MS Key once (or sign out and back in). Later updates restart it with administrator rights on their own.
+
+### Verification
+
+- Windows: `cargo test -p mskey-win` (27 passed) and every case of `scripts/test-windows-update.ps1` passed. The elevated restart was not run end to end through a real update; restarting the installed 0.2.17 through the `MSKeyAutoStart` task gave an elevated process.
+- macOS and Linux: only the version number changed; compiled and tested by CI.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.18/install-macos.sh | bash
+```
+
 ## [0.2.17] - 2026-12-08
 
 ### Added
