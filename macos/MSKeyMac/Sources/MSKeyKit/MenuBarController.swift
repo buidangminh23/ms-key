@@ -11,7 +11,9 @@ public final class MenuBarController: NSObject {
     public init(store: MSKeyStore) {
         self.store = store
         super.init()
+        Self.seedRightmostPosition()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = Self.statusItemAutosaveName
         self.statusItem = item
         if let button = item.button {
             button.target = self
@@ -20,6 +22,15 @@ public final class MenuBarController: NSObject {
         }
         updateStatusIcon(vietnamese: store.effectiveVE)
         rebuildMenu()
+    }
+
+    static let statusItemAutosaveName = "MSKeyStatusItem"
+    static let rightmostPreferredPosition = 1.0
+
+    static func seedRightmostPosition(defaults: UserDefaults = .standard) {
+        let key = "NSStatusItem Preferred Position \(statusItemAutosaveName)"
+        guard defaults.object(forKey: key) == nil else { return }
+        defaults.set(rightmostPreferredPosition, forKey: key)
     }
 
     public func updateStatusIcon(vietnamese: Bool) {

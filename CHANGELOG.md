@@ -2,6 +2,24 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.19] - 2026-12-11
+
+### Fixed
+
+- **macOS: the V/E icon now starts at the right end of the menu bar.** macOS places a new menu bar icon to the left of the existing ones, so on a MacBook with a notch, or with a menu bar organiser such as OneNotch, the MS Key icon ended up behind the overflow arrow (») and could only be seen after expanding it. MS Key now saves its icon position under its own name and, the first time it runs, asks for the rightmost slot next to Control Center. If you later Command-drag the icon somewhere else, macOS keeps your choice.
+  - The new position applies when MS Key 0.2.19 starts for the first time. If the icon is still hidden after updating, Command-drag it once to the right of the overflow arrow.
+
+### Verification
+
+- macOS 27.3 (MacBook Air M3, OneNotch running): a 0.2.19 build placed the icon next to Control Center, outside the hidden group, where 0.2.18 had put it behind the overflow arrow. `swift test` passed, including a new test that the position is set only when none is saved.
+- Windows and Linux: only the version number changed; compiled and tested by CI.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.19/install-macos.sh | bash
+```
+
 ## [0.2.18] - 2026-12-09
 
 ### Fixed
