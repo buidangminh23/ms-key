@@ -20,6 +20,7 @@ public final class EventTapManager: @unchecked Sendable {
     private var config: MSKeyConfig
     private var effectiveVE: Bool
     private var hotkeys = MacHotkeyTracker()
+    private var heldKeys = MacHeldKeys()
     private var activeApp = ""
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -130,6 +131,7 @@ public final class EventTapManager: @unchecked Sendable {
 
     private func runTapLoop(generation: UInt64, ready: DispatchSemaphore) {
         let mask = (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
@@ -160,6 +162,7 @@ public final class EventTapManager: @unchecked Sendable {
             ready.signal()
             return
         }
+        heldKeys = MacHeldKeys()
         eventTap = tap
         runLoopSource = source
         tapRunLoop = rl
@@ -280,6 +283,7 @@ public final class EventTapManager: @unchecked Sendable {
             : (config.mechanism == .compatibleHook ? 1 : 0)
         let isBrowser = MacAppDetector.isBrowserOrSpotlight(activeApp)
         return SendOptions(
+            heldKeys: heldKeys,
             useClipboard: config.use_clipboard_send || config.mechanism == .compatibleHook,
             pasteShiftInsert: config.paste_via_shift_insert,
             standardMode: config.standard_key_send || MacAppDetector.isTerminalApp(activeApp),
@@ -407,6 +411,7 @@ public final class EventTapManager: @unchecked Sendable {
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             lock.lock()
+            heldKeys = MacHeldKeys()
             rust.resetAll()
             rust.setTemporaryEnglish(false)
             hotkeys.reset()
@@ -434,8 +439,12 @@ public final class EventTapManager: @unchecked Sendable {
         if type == .flagsChanged {
             return handleFlagsChanged(event)
         }
-        if type == .keyDown {
-            return handleKeyDown(event, proxy: proxy)
+        if type == .keyDown || type == .keyUp {
+            let code = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            if type == .keyDown && handleKeyDown(event, proxy: proxy) == nil { return nil }
+            lock.lock()
+            heldKeys.set(code, down: type == .keyDown)
+            lock.unlock()
         }
         return Unmanaged.passUnretained(event)
     }
@@ -922,22 +931,26 @@ public final class EventTapManager: @unchecked Sendable {
         }
         var sentBackspaces = 0
         var sentScalars = 0
+        let unicodeKey = opts.heldKeys.unicodeKey(avoiding: triggerKeyCode)
+        let deleteHeld = opts.heldKeys.contains(CGKeyCode(kVK_Delete))
 
         if act.backspaces > 0 {
             if opts.browserFix1 {
-                CGEventEmitter.postUnicodeText("\u{200B}", paceEachKey: true, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
-                CGEventEmitter.postBackspaces(1, delayMs: opts.delayMs, proxy: proxy)
+                CGEventEmitter.postUnicodeText("\u{200B}", keyCode: unicodeKey, paceEachKey: true, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
+                CGEventEmitter.postBackspaces(1, delayMs: opts.delayMs, held: deleteHeld) { $0.tapPostEvent(proxy) }
             }
             if opts.browserFix2 {
                 CGEventEmitter.postVirtualKey(CGKeyCode(kVK_RightArrow), flags: [], delayMs: opts.delayMs, proxy: proxy)
             }
-            sentBackspaces = CGEventEmitter.postBackspaces(act.backspaces, delayMs: opts.delayMs, proxy: proxy)
+            sentBackspaces = CGEventEmitter.postBackspaces(
+                act.backspaces, delayMs: opts.delayMs, held: deleteHeld && !opts.browserFix1
+            ) { $0.tapPostEvent(proxy) }
         }
         if !body.isEmpty {
             if opts.useClipboard && body.count > 1 {
                 emitViaPasteboard(body, pasteShiftInsert: opts.pasteShiftInsert, delayMs: opts.delayMs, proxy: proxy)
             } else {
-                sentScalars = CGEventEmitter.postUnicodeText(body, paceEachKey: opts.standardMode, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
+                sentScalars = CGEventEmitter.postUnicodeText(body, keyCode: unicodeKey, paceEachKey: opts.standardMode, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
             }
         }
         if let trailingVK {

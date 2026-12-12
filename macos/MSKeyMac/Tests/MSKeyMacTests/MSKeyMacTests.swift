@@ -80,6 +80,50 @@ final class MSKeyMacTests: XCTestCase {
         }
     }
 
+    func testUnicodeAvoidsHeldKeysAndTheTriggerUntilRelease() {
+        var keys = MacHeldKeys()
+        let a = CGKeyCode(kVK_ANSI_A)
+        let b = CGKeyCode(kVK_ANSI_B)
+        let f = CGKeyCode(kVK_ANSI_F)
+        XCTAssertEqual(keys.unicodeKey(avoiding: f), a)
+        XCTAssertNotEqual(keys.unicodeKey(avoiding: a), a)
+        keys.set(a, down: true)
+        keys.set(b, down: true)
+        let outputKey = keys.unicodeKey(avoiding: f)
+        XCTAssertFalse([a, b, f].contains(outputKey))
+        var received: [UInt32] = []
+        let count = CGEventEmitter.postUnicodeText("ày", keyCode: outputKey, paceEachKey: false, delayMs: 0) { event in
+            XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), Int64(outputKey))
+            if event.type == .keyDown, let scalar = EventTapManager.extractScalar(from: event, keyCode: outputKey) {
+                received.append(scalar)
+            }
+        }
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(received, "ày".unicodeScalars.map(\.value))
+        keys.set(b, down: false)
+        XCTAssertNotEqual(keys.unicodeKey(avoiding: f), a)
+        keys.set(a, down: false)
+        XCTAssertEqual(keys.unicodeKey(avoiding: f), a)
+    }
+
+    func testHeldBackspaceIsReleasedOnceBeforeReplacement() {
+        var keys = MacHeldKeys()
+        let delete = CGKeyCode(kVK_Delete)
+        for held in [false, true, false] {
+            keys.set(delete, down: held)
+            var types: [CGEventType] = []
+            let count = CGEventEmitter.postBackspaces(2, delayMs: 0, held: keys.contains(delete)) { event in
+                XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), Int64(delete))
+                XCTAssertEqual(event.getIntegerValueField(.eventSourceUserData), mskeyEventTag)
+                XCTAssertEqual(event.getIntegerValueField(.keyboardEventAutorepeat), 0)
+                types.append(event.type)
+            }
+            XCTAssertEqual(count, 2)
+            let pairs: [CGEventType] = [.keyDown, .keyUp, .keyDown, .keyUp]
+            XCTAssertEqual(types, held ? [.keyUp] + pairs : pairs)
+        }
+    }
+
     func testMultiCharacterInputPassesThroughWithoutStartingAWord() throws {
         let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true))
         for text in ["as", "được", "e\u{301}", "📝x", "nhiều chữ"] {

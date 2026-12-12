@@ -2,6 +2,24 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.20] - 2026-12-12
+
+### Fixed
+
+- On macOS, typing a tone before releasing A could drop the first character of a replacement. For example, `nayf` could leave `ny`. MS Key now uses a free key code for Unicode output, including the extra characters used for browser suggestions.
+- On macOS, applying a tone while still holding Backspace could leave an extra letter, such as `caác` instead of `các`. MS Key now sends a key release before starting its own sequence of deletions when Backspace is already down.
+
+### Verification
+
+- Reproduced both issues in a Mac text view using overlapping keystrokes through Deskflow. The same sequences now produce `này lá các` and `các bán tiếng word`. A separate run produced 30 copies of `word` exactly.
+- All 29 Swift tests passed. The live typing script now supports `--overlap` for a focused check with held letters and Backspace.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.20/install-macos.sh | bash
+```
+
 ## [0.2.19] - 2026-12-11
 
 ### Fixed

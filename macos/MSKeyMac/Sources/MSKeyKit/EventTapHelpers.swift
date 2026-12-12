@@ -25,6 +25,10 @@ public enum MacKeycode {
         kVK_ANSI_RightBracket: 0xDD, kVK_ANSI_Quote: 0xDE,
     ]
 
+    static let letterKeys = vkMap.filter { (0x41...0x5A).contains($0.value) }
+        .sorted { $0.value < $1.value }
+        .map { CGKeyCode($0.key) }
+
     public static func toPortableVK(_ keyCode: UInt16) -> UInt32 {
         vkMap[Int(keyCode)] ?? UInt32(keyCode)
     }
@@ -54,7 +58,25 @@ public enum MacKeycode {
     }
 }
 
+struct MacHeldKeys {
+    private var mask: UInt64 = 0
+
+    mutating func set(_ key: CGKeyCode, down: Bool) {
+        let bit = UInt64(1) << key
+        if down { mask |= bit } else { mask &= ~bit }
+    }
+
+    func contains(_ key: CGKeyCode) -> Bool {
+        mask & (UInt64(1) << key) != 0
+    }
+
+    func unicodeKey(avoiding trigger: CGKeyCode) -> CGKeyCode {
+        MacKeycode.letterKeys.first { $0 != trigger && !contains($0) } ?? CGKeyCode(kVK_ANSI_0)
+    }
+}
+
 struct SendOptions {
+    let heldKeys: MacHeldKeys
     let useClipboard: Bool
     let pasteShiftInsert: Bool
     let standardMode: Bool
@@ -77,22 +99,27 @@ enum CGEventEmitter {
 
     @discardableResult
     static func postVirtualKey(_ vk: CGKeyCode, flags: CGEventFlags, delayMs: Int, proxy: CGEventTapProxy? = nil) -> Bool {
+        postKeyStroke(vk, flags: flags, delayMs: delayMs) { event in
+            if let proxy {
+                event.tapPostEvent(proxy)
+            } else {
+                event.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private static func postKeyStroke(
+        _ vk: CGKeyCode, flags: CGEventFlags, delayMs: Int, post: (CGEvent) -> Void
+    ) -> Bool {
         let src = makeEventSource()
         guard let down = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: true),
-              let up = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false) else {
-            return false
-        }
+              let up = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false) else { return false }
         down.flags = flags
         up.flags = flags
         down.setIntegerValueField(.eventSourceUserData, value: mskeyEventTag)
         up.setIntegerValueField(.eventSourceUserData, value: mskeyEventTag)
-        if let proxy {
-            down.tapPostEvent(proxy)
-            up.tapPostEvent(proxy)
-        } else {
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-        }
+        post(down)
+        post(up)
         if delayMs > 0 {
             usleep(UInt32(delayMs) * 1000)
         }
@@ -100,10 +127,18 @@ enum CGEventEmitter {
     }
 
     @discardableResult
-    static func postBackspaces(_ count: Int, delayMs: Int, proxy: CGEventTapProxy) -> Int {
+    static func postBackspaces(_ count: Int, delayMs: Int, held: Bool, post: (CGEvent) -> Void) -> Int {
+        guard count > 0 else { return 0 }
+        let delete = CGKeyCode(kVK_Delete)
+        if held {
+            guard let up = CGEvent(keyboardEventSource: makeEventSource(), virtualKey: delete, keyDown: false) else { return 0 }
+            up.flags = []
+            up.setIntegerValueField(.eventSourceUserData, value: mskeyEventTag)
+            post(up)
+        }
         var posted = 0
         for _ in 0..<count {
-            if postVirtualKey(CGKeyCode(kVK_Delete), flags: [], delayMs: delayMs, proxy: proxy) {
+            if postKeyStroke(delete, flags: [], delayMs: delayMs, post: post) {
                 posted += 1
             }
         }
@@ -111,13 +146,16 @@ enum CGEventEmitter {
     }
 
     @discardableResult
-    static func postUnicodeText(_ text: String, paceEachKey: Bool, delayMs: Int, post: (CGEvent) -> Void) -> Int {
+    static func postUnicodeText(
+        _ text: String, keyCode: CGKeyCode = CGKeyCode(kVK_ANSI_A),
+        paceEachKey: Bool, delayMs: Int, post: (CGEvent) -> Void
+    ) -> Int {
         let src = makeEventSource()
         var posted = 0
         for scalar in text.unicodeScalars {
             var units = Array(String(scalar).utf16)
-            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return posted }
+            guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else { return posted }
             for event in [down, up] {
                 event.flags = []
                 event.setIntegerValueField(.eventSourceUserData, value: mskeyEventTag)

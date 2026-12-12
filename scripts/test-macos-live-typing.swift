@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 
@@ -63,14 +64,20 @@ func typingCases(english: Bool) throws -> [(String, String)] {
     return cases
 }
 
-let arguments = Array(CommandLine.arguments.dropFirst())
-guard arguments.isEmpty || arguments == ["--english"] else {
-    print("Usage: swift scripts/test-macos-live-typing.swift [--english]")
+let arguments = Set(CommandLine.arguments.dropFirst())
+guard arguments.isSubset(of: ["--english", "--overlap"]) else {
+    print("Usage: swift scripts/test-macos-live-typing.swift [--english] [--overlap]")
     exit(2)
 }
-let cases = try typingCases(english: arguments == ["--english"])
-let keys = cases.map { $0.0 }.joined(separator: " ") + " "
-let expected = String(repeating: cases.map { $0.1 }.joined(separator: " ") + " ", count: 2)
+let english = arguments.contains("--english")
+let overlapOnly = arguments.contains("--overlap")
+let overlapKeys = String(repeating: "nayf las cacs bans a gox a ddi a word word word cacv\u{8}s banv\u{8}s tieengh\u{8}s wordv\u{8} ", count: 4)
+let overlapText = String(repeating: english
+    ? "nayf las cacs bans a gox a ddi a word word word cacs bans tieengs word "
+    : "này lá các bán a gõ a đi a word word word các bán tiếng word ", count: 4)
+let cases = try (overlapOnly ? [] : typingCases(english: english))
+let keys = overlapKeys + cases.map { $0.0 + " " }.joined()
+let expected = String(repeating: overlapText + cases.map { $0.1 + " " }.joined(), count: 2)
 let plain = "abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./ "
 let shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ)!@#$%^&*(~_+{}|:\"<>?"
 let codes: [CGKeyCode] = [
@@ -79,26 +86,29 @@ let codes: [CGKeyCode] = [
 ]
 let plainCodes = zip(plain, codes).map { ($0, ($1, CGEventFlags())) }
 let shiftedCodes = zip(shifted, codes).map { ($0, ($1, CGEventFlags.maskShift)) }
-let keyCodes = Dictionary(uniqueKeysWithValues: plainCodes + shiftedCodes)
+let deleteCode: (Character, (CGKeyCode, CGEventFlags)) = ("\u{8}", (CGKeyCode(kVK_Delete), []))
+let keyCodes = Dictionary(uniqueKeysWithValues: plainCodes + shiftedCodes + [deleteCode])
 
 let rawControl = plain + shifted + " aAbBcCdD 123!@# "
 
-func makeSchedule(_ text: String) -> [Stroke] {
+func makeSchedule(_ text: String, overlapLength: Int) -> [Stroke] {
     var strokes: [Stroke] = []
     var releases: [CGKeyCode: Int] = [:]
     var lastRelease = -2
     var heldFlags = CGEventFlags()
     var tick = 2
-    for hold in [2, 22] {
-        for letter in text {
+    for defaultHold in [2, 22] {
+        for (index, letter) in text.enumerated() {
             let (key, flags) = keyCodes[letter]!
+            let probe = index < overlapLength
+            let hold = probe && defaultHold > 2 && "ab\u{8}".contains(letter) ? 85 : defaultHold
             tick = max(tick, (releases[key] ?? -1) + 1)
             if flags != heldFlags {
                 tick = max(tick, lastRelease + 2)
-                strokes.append(Stroke(time: tick - 1, key: 56, flags: flags, down: flags.contains(.maskShift), ascii: nil))
+                strokes.append(Stroke(time: tick - 1, key: CGKeyCode(kVK_Shift), flags: flags, down: flags.contains(.maskShift), ascii: nil))
                 heldFlags = flags
             }
-            let ascii = UInt16(letter.asciiValue!)
+            let ascii = probe ? nil : UInt16(letter.asciiValue!)
             strokes.append(Stroke(time: tick, key: key, flags: flags, down: true, ascii: ascii))
             strokes.append(Stroke(time: tick + hold, key: key, flags: flags, down: false, ascii: ascii))
             releases[key] = tick + hold
@@ -107,7 +117,7 @@ func makeSchedule(_ text: String) -> [Stroke] {
         }
     }
     if heldFlags.contains(.maskShift) {
-        strokes.append(Stroke(time: lastRelease + 1, key: 56, flags: [], down: false, ascii: nil))
+        strokes.append(Stroke(time: lastRelease + 1, key: CGKeyCode(kVK_Shift), flags: [], down: false, ascii: nil))
     }
     return strokes.sorted { $0.time < $1.time }
 }
@@ -192,8 +202,8 @@ enum TypingTest {
     }
 
     static func inject(control: Bool) {
-        let schedule = makeSchedule(control ? rawControl : keys)
-        let stallIndices = control ? [] : Set([1, 3, 5].map { schedule.count * $0 / 8 })
+        let schedule = makeSchedule(control ? rawControl : keys, overlapLength: control ? 0 : overlapKeys.count)
+        let stallIndices = control || overlapOnly ? [] : Set([1, 3, 5].map { schedule.count * $0 / 8 })
         DispatchQueue.global(qos: .userInteractive).async {
             let source = CGEventSource(stateID: .privateState)
             source?.localEventsSuppressionInterval = 0
@@ -212,7 +222,7 @@ enum TypingTest {
                 event.flags = stroke.flags
                 if var ascii = stroke.ascii {
                     event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &ascii)
-                } else {
+                } else if stroke.key == CGKeyCode(kVK_Shift) {
                     event.type = .flagsChanged
                 }
                 if control {
