@@ -1,6 +1,6 @@
 use std::ptr;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mskey_core::{EngineAction, HoldEnglishKey, SwitchPreset};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::hook_send::{
@@ -160,27 +160,25 @@ unsafe extern "system" fn win_event_proc(
     refresh_foreground();
 }
 
+fn handle_mouse_action(st: &mut AppState, msg: u32) -> Option<(HWND, bool)> {
+    st.ctrl_shift = CtrlShiftTap::Idle;
+    if !matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        return None;
+    }
+    crate::uia::notify_focus_check();
+    mskey_core::trace_event!("reset", "mouse");
+    st.engine.reset_all();
+    st.engine.config().show_caret_osd.then(|| (st.main_window(), st.effective_vietnamese()))
+}
+
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let msg = wparam as u32;
     if code >= 0
-        && !crate::state::state_is_held_here()
-        && matches!(
-            wparam as u32,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
-        )
+        && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_XBUTTONDOWN)
+        && let Some(Some((hw, is_vi))) = crate::state::try_with_state(|st| handle_mouse_action(st, msg))
     {
-        crate::uia::notify_focus_check();
-        mskey_core::trace_event!("reset", "mouse");
-        let caret_info = with_state(|st| {
-            st.engine.reset_all();
-            if st.engine.config().show_caret_osd {
-                Some((st.main_window(), st.effective_vietnamese()))
-            } else {
-                None
-            }
-        });
-        if let Some((hw, is_vi)) = caret_info {
-            post_caret_osd_if_enabled(hw, is_vi, false, true);
-        }
+        post_caret_osd_if_enabled(hw, is_vi, false, true);
     }
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
@@ -617,6 +615,42 @@ fn handle_quick_capslock(
     None
 }
 
+#[derive(Default)]
+pub enum CtrlShiftTap {
+    #[default]
+    Idle,
+    First(u16, Instant),
+    Both(u16, u16, Instant),
+    Last(u16, Instant),
+}
+
+impl CtrlShiftTap {
+    fn update(st: &mut AppState, vk: u16, down: bool, now: Instant) -> bool {
+        let previous = std::mem::take(&mut st.ctrl_shift);
+        if st.engine.config().switch_preset != SwitchPreset::CtrlShift
+            || st.alt_down || st.win_down
+            || !matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
+        {
+            return false;
+        }
+        st.ctrl_shift = match previous {
+            Self::Idle if down && st.ctrl_down != st.shift_down => Self::First(vk, now),
+            Self::First(first, start) if down && st.ctrl_down && st.shift_down => {
+                Self::Both(first, vk, start)
+            }
+            Self::Both(first, second, start) if !down && (vk == first || vk == second) => {
+                Self::Last(if vk == first { second } else { first }, start)
+            }
+            Self::Last(last, start) if !down && vk == last => {
+                return !st.ctrl_down && !st.shift_down
+                    && now.duration_since(start) <= Duration::from_millis(500);
+            }
+            _ => Self::Idle,
+        };
+        false
+    }
+}
+
 fn check_hotkey_decision(
     st: &mut AppState,
     vk: u16,
@@ -637,22 +671,9 @@ fn check_hotkey_decision(
         trigger_ve_toggle(st, !cfg.vietnamese_enabled, fx);
         return Some(KeyDecision::Pass);
     }
-    if cfg.switch_preset == SwitchPreset::CtrlShift {
-        if is_down
-            && is_modifier_vk(vk)
-            && st.ctrl_down
-            && st.shift_down
-            && !st.alt_down
-            && !st.win_down
-        {
-            st.pending_ctrl_shift = true;
-        } else if is_down && !is_modifier_vk(vk) {
-            st.pending_ctrl_shift = false;
-        } else if is_up && st.pending_ctrl_shift && is_modifier_vk(vk) {
-            st.pending_ctrl_shift = false;
-            trigger_ve_toggle(st, !cfg.vietnamese_enabled, fx);
-            return Some(KeyDecision::Pass);
-        }
+    if CtrlShiftTap::update(st, vk, is_down, Instant::now()) {
+        trigger_ve_toggle(st, !cfg.vietnamese_enabled, fx);
+        return Some(KeyDecision::Pass);
     }
     if !is_down {
         return Some(KeyDecision::Pass);
@@ -855,6 +876,7 @@ fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HW
 fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecision {
     let fg_now = unsafe { GetForegroundWindow() } as usize;
     if crate::ui_popup::is_popup_hwnd(fg_now) {
+        with_state(|st| st.ctrl_shift = CtrlShiftTap::Idle);
         return KeyDecision::Pass;
     }
     let cached_fg = with_state(|st| st.fg_hwnd);
@@ -868,6 +890,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
         let hold_key = st.engine.config().hold_english_key;
         update_modifier_flags(st, hold_key, vk, is_down);
         if crate::ui_extras::is_typing_preview(fg_now) {
+            st.ctrl_shift = CtrlShiftTap::Idle;
             if vk == VK_CAPITAL {
                 if is_down && !st.caps_key_down {
                     st.caps_lock_on = !st.caps_lock_on;
@@ -883,12 +906,15 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
             crate::uia::notify_focus_check();
         }
         if st.suspend_typing_for_hotkey {
+            st.ctrl_shift = CtrlShiftTap::Idle;
             return KeyDecision::Pass;
         }
         if let Some(d) = handle_hold_english(st, hold_key, vk, is_down, is_up, &mut fx) {
+            st.ctrl_shift = CtrlShiftTap::Idle;
             return d;
         }
         if let Some(d) = handle_quick_capslock(st, vk, is_down, is_up, &mut fx) {
+            st.ctrl_shift = CtrlShiftTap::Idle;
             return d;
         }
         if vk == VK_CAPITAL {
@@ -907,7 +933,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
                 fx.caret_osd = Some((st.effective_vietnamese(), st.engine.is_temporary_english()));
             }
         }
-        let focus = if is_down {
+        let focus = if is_down || matches!(st.ctrl_shift, CtrlShiftTap::Last(..)) {
             let focus = crate::platform_extra::focused_control();
             if st.update_input_focus(focus) {
                 crate::uia::notify_focus_check();
@@ -1072,6 +1098,105 @@ mod tests {
         CreateWindowExW, DestroyWindow, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
         WM_CHAR, WS_POPUP,
     };
+
+    fn hotkey_event(st: &mut AppState, vk: u16, down: bool) -> bool {
+        let mut fx = KeySideEffects::new();
+        update_modifier_flags(st, HoldEnglishKey::None, vk, down);
+        check_hotkey_decision(st, vk, down, !down, &mut fx);
+        fx.should_save
+    }
+
+    #[test]
+    fn ctrl_shift_ignores_other_modifiers_and_shortcut_overlap() {
+        for extra in [VK_LMENU, VK_RWIN, VK_RSHIFT, VK_RCONTROL, VK_TAB] {
+            let mut st = AppState::new(Config::default());
+            for (vk, down) in [
+                (VK_LCONTROL, true),
+                (VK_LSHIFT, true),
+                (extra, true),
+                (extra, false),
+                (VK_LSHIFT, false),
+                (VK_LCONTROL, false),
+            ] {
+                assert!(!hotkey_event(&mut st, vk, down), "extra key {extra:#x}");
+                assert!(st.effective_vietnamese());
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_ignores_mouse_actions_and_preserves_scroll_composition() {
+        for msg in [WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_XBUTTONDOWN] {
+            let mut st = AppState::new(Config::default());
+            hotkey_event(&mut st, VK_LCONTROL, true);
+            hotkey_event(&mut st, VK_LSHIFT, true);
+            st.engine.process_key('m');
+            handle_mouse_action(&mut st, msg);
+            if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+                assert_eq!(st.engine.current_word(), "m");
+            }
+            assert!(!hotkey_event(&mut st, VK_LSHIFT, false));
+            assert!(!hotkey_event(&mut st, VK_LCONTROL, false));
+            assert!(st.effective_vietnamese());
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_must_be_a_short_uninterrupted_tap() {
+        for elapsed in [500, 501] {
+            let mut st = AppState::new(Config::default());
+            let start = Instant::now();
+            for (vk, down, ms) in [(VK_RSHIFT, true, 0), (VK_LCONTROL, true, 10),
+                (VK_RSHIFT, false, 30), (VK_LCONTROL, false, elapsed)] {
+                update_modifier_flags(&mut st, HoldEnglishKey::None, vk, down);
+                assert_eq!(
+                    CtrlShiftTap::update(&mut st, vk, down, start + Duration::from_millis(ms)),
+                    ms == 500
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_does_not_switch_when_a_shortcut_straddles_the_pair() {
+        for events in [
+            [(VK_LCONTROL, true), (0x56, true), (0x56, false), (VK_LSHIFT, true), (VK_LSHIFT, false), (VK_LCONTROL, false)],
+            [(VK_LCONTROL, true), (VK_LSHIFT, true), (VK_LSHIFT, false), (0x56, true), (0x56, false), (VK_LCONTROL, false)],
+        ] {
+            let mut st = AppState::new(Config::default());
+            for (key, down) in events {
+                assert!(!hotkey_event(&mut st, key, down));
+            }
+            assert!(st.effective_vietnamese());
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_cannot_follow_focus_to_another_window() {
+        let mut st = AppState::new(Config::default());
+        hotkey_event(&mut st, VK_LCONTROL, true);
+        hotkey_event(&mut st, VK_LSHIFT, true);
+        st.update_foreground(11, "editor.exe".into(), "Edit".into(), true);
+        assert!(!hotkey_event(&mut st, VK_LCONTROL, false));
+        assert!(!hotkey_event(&mut st, VK_LSHIFT, false));
+        assert!(st.effective_vietnamese());
+    }
+
+    #[test]
+    fn ctrl_shift_switches_once_after_both_keys_are_released() {
+        for (first, second) in [(VK_LCONTROL, VK_RSHIFT), (VK_LSHIFT, VK_RCONTROL)] {
+            for (up, last) in [(first, second), (second, first)] {
+                let mut st = AppState::new(Config::default());
+                for expected in [false, true] {
+                    assert!(!hotkey_event(&mut st, first, true));
+                    assert!(!hotkey_event(&mut st, second, true));
+                    assert!(!hotkey_event(&mut st, up, false));
+                    assert!(hotkey_event(&mut st, last, false));
+                    assert_eq!(st.effective_vietnamese(), expected);
+                }
+            }
+        }
+    }
 
     fn traced_key(scan: u32) -> KBDLLHOOKSTRUCT {
         KBDLLHOOKSTRUCT {

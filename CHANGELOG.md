@@ -2,6 +2,19 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.21] - 2026-12-15
+
+### Fixed
+
+- On Windows, Ctrl + Shift could switch between Vietnamese and English while using another shortcut, clicking or scrolling, or switching windows. MS Key now waits for both keys to be released within half a second of the first press. Either key can go first, on either side of the keyboard. An intervening key, mouse button press, scroll or focus change cancels the switch.
+- This fix is specific to the Windows keyboard hook. Existing settings and other shortcuts are unchanged.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.21/install-macos.sh | bash
+```
+
 ## [0.2.20] - 2026-12-12
 
 ### Fixed

@@ -27,7 +27,7 @@ pub struct AppState {
     focused_control: usize,
     pub last_typing_hwnd: usize,
     pub suspend_typing_for_hotkey: bool,
-    pub pending_ctrl_shift: bool,
+    pub ctrl_shift: crate::hook::CtrlShiftTap,
     pub ctrl_down: bool,
     pub shift_down: bool,
     pub alt_down: bool,
@@ -95,7 +95,7 @@ impl AppState {
             focused_control: 0,
             last_typing_hwnd: 0,
             suspend_typing_for_hotkey: false,
-            pending_ctrl_shift: false,
+            ctrl_shift: Default::default(),
             ctrl_down: false,
             shift_down: false,
             alt_down: false,
@@ -166,6 +166,7 @@ impl AppState {
             return false;
         }
         self.focused_control = hwnd as usize;
+        self.ctrl_shift = Default::default();
         self.engine.reset_all();
         true
     }
@@ -182,6 +183,7 @@ impl AppState {
     }
 
     pub fn set_user_vietnamese(&mut self, enabled: bool) {
+        self.ctrl_shift = Default::default();
         self.engine.set_vietnamese_enabled(enabled);
     }
 
@@ -192,6 +194,9 @@ impl AppState {
         class_name: String,
         is_us: bool,
     ) {
+        if hwnd != self.fg_hwnd {
+            self.ctrl_shift = Default::default();
+        }
         if is_shell_or_own_window(&class_name, &process) {
             self.fg_hwnd = hwnd;
             self.engine.reset_all();
