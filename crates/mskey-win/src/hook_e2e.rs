@@ -202,10 +202,12 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
     let (edit, app_tid) = rx.recv().unwrap();
     let edit = edit as HWND;
     pump(Duration::from_millis(150));
-    if !pointer_is_on_this_desktop() || !keyboard_stays_on_this_desktop(edit as usize) {
+    let local_pointer = pointer_is_on_this_desktop();
+    let focused = keyboard_stays_on_this_desktop(edit as usize);
+    if !local_pointer || !focused {
         unsafe { PostThreadMessageW(app_tid, WM_QUIT, 0, 0) };
         app.join().unwrap();
-        panic!("the test edit is not in the foreground or a keyboard-sharing tool owns the pointer");
+        panic!("cannot start typing: local pointer={local_pointer}, edit focused={focused}");
     }
 
     let traced = std::env::var_os("MSKEY_E2E_TRACE").is_some();
@@ -221,6 +223,8 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
         "Vieetj Nam, DDaats nuwowcs.",
         "mootj hai ba boosn nawm sasu bary tasm chisn muwowif",
         "khoong\x08g dduowjc\x08c",
+        "dessskf\x08\x08\x08kflow ",
+        "deffine \x08 texxtk\x08 ejject ",
     ];
     let mut failures = Vec::new();
     let mut runs = 0;
@@ -262,7 +266,9 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
     e2e_gate::TAG.store(0, Ordering::Release);
     drop(_hooks);
     unsafe {
-        SetForegroundWindow(previous_fg);
+        if keyboard_stays_on_this_desktop(edit as usize) {
+            SetForegroundWindow(previous_fg);
+        }
         PostThreadMessageW(app_tid, WM_QUIT, 0, 0);
     }
     app.join().unwrap();

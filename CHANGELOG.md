@@ -2,6 +2,25 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.22] - 2026-12-19
+
+### Fixed
+
+- Pressing Space or punctuation after a correction could bring back a letter used to cancel a Vietnamese tone. MS Key now keeps track of the literal letter while you edit the rest of the word, including when you remove a separator to reopen the word. Deleting the literal letter also clears the cancelled modifier.
+- Reopening a word in VNI or a custom input method now keeps digit keys available for typing accents. The fixes apply to the shared engine on Windows, macOS and Linux.
+- English dictionary words with double letters, user dictionary overrides and explicit raw text restoration keep their previous behavior.
+
+### Verification
+
+- In Telex, type `dessskf`, press Backspace three times, type `kflow` and press Space. The result stays `deskflow`. Removing the space and typing it again keeps the same spelling.
+- Regression tests cover 4,840 generated combinations across all five Telex tone keys, edits in a native Windows text field, and retyping after an escape. The tests use simulated input. They do not cover every third-party editor.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.22/install-macos.sh | bash
+```
+
 ## [0.2.21] - 2026-12-15
 
 ### Fixed

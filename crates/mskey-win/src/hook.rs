@@ -1427,6 +1427,9 @@ mod tests {
             ("tieesn\x08ng", "tiếng"),
             ("con mefo\x08s", "con mé"),
             ("meo \x08\x08\x08\x08cho", "cho"),
+            ("dessskf\x08\x08\x08kflow ", "deskflow "),
+            ("deffine \x08 texxtk\x08 ejject ", "define text eject "),
+            ("derrivek\x08 sessionk\x08 tieesng ", "derive session tiếng "),
         ];
         for (keys, expected) in cases {
             for rate in [0, 1, 3, usize::MAX] {

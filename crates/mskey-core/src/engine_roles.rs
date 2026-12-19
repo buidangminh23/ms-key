@@ -1,5 +1,5 @@
 use crate::config::InputMethod;
-use crate::engine::Engine;
+use crate::engine::{Engine, EscapedKey};
 use crate::engine_quick::promote_u_ohorn_for_suffix;
 use crate::syllable::{is_valid_typing_prefix, parse_syllable};
 use crate::tables::{BaseVowel, Tone, VowelFamily, decode_vowel, is_vietnamese_vowel};
@@ -26,16 +26,14 @@ impl Engine {
             self.display.pop();
             self.display.push(ch);
             self.last_bracket = None;
-            self.reverted_bracket = Some(ch);
+            self.record_escape(EscapedKey::Bracket(ch));
             self.raw.push(ch);
             if self.display.len() == 1 {
-                self.raw = self.display.clone();
-                self.char_raw_starts = vec![0];
-                self.had_transform = false;
+                self.sync_raw_to_display();
             }
             return Some(self.diff_action(old_display));
         }
-        if self.reverted_bracket == Some(ch) {
+        if self.has_escape(EscapedKey::Bracket(ch)) {
             self.display.push(ch);
             self.raw.push(ch);
             self.char_raw_starts.push(self.raw.len() - 1);
@@ -124,14 +122,12 @@ impl Engine {
             .last_chunk::<2>()
             .is_some_and(|[first, second]| first.eq_ignore_ascii_case(second));
         if explicit_escape && self.display.iter().all(char::is_ascii) {
-            self.raw = self.display.clone();
-            self.char_raw_starts = (0..self.display.len()).collect();
-            self.had_transform = false;
+            self.sync_raw_to_display();
         }
     }
 
     fn apply_d_stroke(&mut self, ch: char) -> bool {
-        if self.reverted_d {
+        if self.has_escape(EscapedKey::DStroke) {
             return false;
         }
         match try_apply_d_stroke(
@@ -145,8 +141,8 @@ impl Engine {
                 true
             }
             TransformOutcome::Reverted => {
-                self.reverted_d = true;
                 self.display.push(ch);
+                self.record_escape(EscapedKey::DStroke);
                 self.sync_reverted_plain_ascii();
                 true
             }
@@ -156,7 +152,7 @@ impl Engine {
 
     fn apply_circumflex_role(&mut self, ch: char, family: Option<VowelFamily>) -> bool {
         let check_fam = family.or_else(|| self.last_vowel_family());
-        if check_fam.is_some() && self.reverted_circumflex == check_fam {
+        if check_fam.is_some_and(|family| self.has_escape(EscapedKey::Circumflex(family))) {
             return false;
         }
         match try_apply_circumflex(&mut self.display, family, &self.config) {
@@ -165,8 +161,10 @@ impl Engine {
                 true
             }
             TransformOutcome::Reverted => {
-                self.reverted_circumflex = family.or_else(|| self.last_vowel_family());
                 self.display.push(ch);
+                if let Some(family) = check_fam {
+                    self.record_escape(EscapedKey::Circumflex(family));
+                }
                 self.sync_reverted_plain_ascii();
                 true
             }
@@ -175,7 +173,7 @@ impl Engine {
     }
 
     fn apply_breve_role(&mut self, ch: char) -> bool {
-        if self.reverted_breve {
+        if self.has_escape(EscapedKey::Breve) {
             return false;
         }
         match try_apply_breve(&mut self.display, &self.config) {
@@ -184,8 +182,8 @@ impl Engine {
                 true
             }
             TransformOutcome::Reverted => {
-                self.reverted_breve = true;
                 self.display.push(ch);
+                self.record_escape(EscapedKey::Breve);
                 self.sync_reverted_plain_ascii();
                 true
             }
@@ -198,7 +196,7 @@ impl Engine {
             self.auto_o_horn = false;
             return true;
         }
-        if self.reverted_horn {
+        if self.has_escape(EscapedKey::Horn) {
             return false;
         }
         match try_apply_horn_family(&mut self.display, family, &self.config) {
@@ -207,8 +205,8 @@ impl Engine {
                 true
             }
             TransformOutcome::Reverted => {
-                self.reverted_horn = true;
                 self.display.push(ch);
+                self.record_escape(EscapedKey::Horn);
                 self.sync_reverted_plain_ascii();
                 true
             }
@@ -217,7 +215,7 @@ impl Engine {
     }
 
     fn apply_tone_role(&mut self, ch: char, tone: Tone) -> bool {
-        if self.reverted_tone == Some(tone) {
+        if self.has_escape(EscapedKey::Tone(tone)) {
             return false;
         }
         match try_apply_tone(&mut self.display, tone, &self.config) {
@@ -226,8 +224,8 @@ impl Engine {
                 true
             }
             TransformOutcome::Reverted => {
-                self.reverted_tone = Some(tone);
                 self.display.push(ch);
+                self.record_escape(EscapedKey::Tone(tone));
                 true
             }
             TransformOutcome::Ignored => false,
@@ -243,7 +241,7 @@ impl Engine {
         if self.try_revert_standalone_u_horn(ch) {
             return true;
         }
-        if !self.reverted_horn {
+        if !self.has_escape(EscapedKey::Horn) {
             match try_apply_horn_family(&mut self.display, horn_family, &self.config) {
                 TransformOutcome::Applied => {
                     self.had_transform = true;
@@ -251,8 +249,8 @@ impl Engine {
                     return true;
                 }
                 TransformOutcome::Reverted => {
-                    self.reverted_horn = true;
                     self.display.push(ch);
+                    self.record_escape(EscapedKey::Horn);
                     self.last_w_standalone = false;
                     self.sync_reverted_plain_ascii();
                     return true;
@@ -260,7 +258,7 @@ impl Engine {
                 TransformOutcome::Ignored => {}
             }
         }
-        if !self.reverted_breve {
+        if !self.has_escape(EscapedKey::Breve) {
             match try_apply_breve(&mut self.display, &self.config) {
                 TransformOutcome::Applied => {
                     self.had_transform = true;
@@ -268,8 +266,8 @@ impl Engine {
                     return true;
                 }
                 TransformOutcome::Reverted => {
-                    self.reverted_breve = true;
                     self.display.push(ch);
+                    self.record_escape(EscapedKey::Breve);
                     self.last_w_standalone = false;
                     self.sync_reverted_plain_ascii();
                     return true;
@@ -291,7 +289,7 @@ impl Engine {
             ch.to_ascii_lowercase()
         });
         self.last_w_standalone = false;
-        self.reverted_w_standalone = true;
+        self.record_escape(EscapedKey::StandaloneW);
         self.sync_reverted_plain_ascii();
         true
     }
@@ -303,8 +301,9 @@ impl Engine {
         let allow_custom = self.config.input_method == InputMethod::Custom
             && ch.eq_ignore_ascii_case(&self.config.custom_keymap.quick_u_horn);
         let allow_telex = self.config.input_method == InputMethod::Telex;
-        let allow_standalone =
-            (allow_telex || allow_custom) && self.config.quick_w_to_u_horn && !self.reverted_w_standalone;
+        let allow_standalone = (allow_telex || allow_custom)
+            && self.config.quick_w_to_u_horn
+            && !self.has_escape(EscapedKey::StandaloneW);
         if allow_standalone && self.can_insert_w_as_u_horn() {
             let target = if ch.is_uppercase() { 'Ư' } else { 'ư' };
             self.display.push(target);
@@ -354,7 +353,7 @@ impl Engine {
         }
         if self.config.vietnamese_enabled
             && matches!(ch, 'o' | 'O')
-            && !self.reverted_horn
+            && !self.has_escape(EscapedKey::Horn)
             && self
                 .display
                 .last()

@@ -13,11 +13,42 @@ pub enum EngineAction {
     Replace { backspaces: usize, text: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscapedKey {
+    Tone(Tone),
+    Circumflex(VowelFamily),
+    Breve,
+    Horn,
+    DStroke,
+    StandaloneW,
+    Bracket(char),
+}
+
+impl EscapedKey {
+    fn cancels(self, role: KeyRole) -> bool {
+        match (self, role) {
+            (Self::Tone(_), KeyRole::Tone(_) | KeyRole::RemoveTone)
+            | (Self::Circumflex(_), KeyRole::Circumflex(None))
+            | (Self::DStroke, KeyRole::DStroke)
+            | (Self::Horn, KeyRole::Horn(_) | KeyRole::HornOrBreve(_))
+            | (Self::Breve, KeyRole::Breve | KeyRole::HornOrBreve(_)) => true,
+            (Self::Circumflex(family), KeyRole::Circumflex(Some(other))) => family == other,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Spelling {
+    chars: Vec<char>,
+    char_raw_starts: Vec<usize>,
+    escapes: Vec<(usize, EscapedKey)>,
+}
+
 #[derive(Debug, Clone)]
 struct CommittedWord {
-    transformed: Vec<char>,
+    transformed: Spelling,
     raw: Vec<char>,
-    char_raw_starts: Vec<usize>,
     had_transform: bool,
     delimiter: char,
     showing_raw: bool,
@@ -30,13 +61,7 @@ pub struct Engine {
     pub(crate) raw: Vec<char>,
     pub(crate) char_raw_starts: Vec<usize>,
     pub(crate) had_transform: bool,
-    pub(crate) reverted_circumflex: Option<VowelFamily>,
-    pub(crate) reverted_breve: bool,
-    pub(crate) reverted_horn: bool,
-    pub(crate) reverted_tone: Option<Tone>,
-    pub(crate) reverted_d: bool,
-    pub(crate) reverted_w_standalone: bool,
-    pub(crate) reverted_bracket: Option<char>,
+    escapes: Vec<(usize, EscapedKey)>,
     pub(crate) last_w_standalone: bool,
     pub(crate) last_bracket: Option<char>,
     pub(crate) auto_o_horn: bool,
@@ -51,7 +76,7 @@ pub struct Engine {
     clipboard_text: Option<String>,
     pending_cursor_left: usize,
     last_esc_word: Option<String>,
-    stashed_undo_display: Option<(Vec<char>, Vec<usize>)>,
+    stashed_undo_display: Option<Spelling>,
     history: VecDeque<CommittedWord>,
 }
 
@@ -63,13 +88,7 @@ impl Engine {
             raw: Vec::new(),
             char_raw_starts: Vec::new(),
             had_transform: false,
-            reverted_circumflex: None,
-            reverted_breve: false,
-            reverted_horn: false,
-            reverted_tone: None,
-            reverted_d: false,
-            reverted_w_standalone: false,
-            reverted_bracket: None,
+            escapes: Vec::new(),
             last_w_standalone: false,
             last_bracket: None,
             auto_o_horn: false,
@@ -119,7 +138,7 @@ impl Engine {
         self.history
             .back()
             .map(|h| {
-                let slice = if h.showing_raw { &h.raw } else { &h.transformed };
+                let slice = if h.showing_raw { &h.raw } else { &h.transformed.chars };
                 slice.iter().collect()
             })
             .filter(|s: &String| !s.trim().is_empty())
@@ -200,26 +219,20 @@ impl Engine {
         self.display = word_rev;
         self.char_raw_starts = (0..self.display.len()).collect();
         self.had_transform = false;
-        if self.config.smart_code_bypass && Self::looks_like_code_word(&self.raw) {
-            self.word_bypassed = true;
-        }
+        self.word_bypassed = self.looks_like_code_word();
     }
 
     pub fn toggle_last_committed_word(&mut self) -> EngineAction {
         if !self.display.is_empty() {
             let old_display = self.display.clone();
-            if let Some((display, starts)) = self.stashed_undo_display.take() {
-                self.display = display;
-                self.char_raw_starts = starts;
+            if let Some(spelling) = self.stashed_undo_display.take() {
+                self.restore_spelling(spelling);
                 self.had_transform = self.display != self.raw;
                 return self.replace_action(&old_display);
             }
             if self.display != self.raw {
-                let old_starts = std::mem::take(&mut self.char_raw_starts);
-                self.stashed_undo_display = Some((old_display.clone(), old_starts));
-                self.display = self.raw.clone();
-                self.char_raw_starts = (0..self.raw.len()).collect();
-                self.had_transform = false;
+                self.stashed_undo_display = Some(self.take_spelling());
+                self.show_raw();
                 return self.replace_action(&old_display);
             }
             return EngineAction::PassThrough;
@@ -230,16 +243,16 @@ impl Engine {
         let Some(last) = self.history.back_mut() else {
             return EngineAction::PassThrough;
         };
-        if last.transformed == last.raw {
+        if last.transformed.chars == last.raw {
             return EngineAction::PassThrough;
         }
         let old_chars = if last.showing_raw {
             &last.raw
         } else {
-            &last.transformed
+            &last.transformed.chars
         };
         let new_chars = if last.showing_raw {
-            &last.transformed
+            &last.transformed.chars
         } else {
             &last.raw
         };
@@ -334,9 +347,7 @@ impl Engine {
         if self.config.smart_code_bypass && self.should_trigger_word_bypass(effective_ch) {
             self.word_bypassed = true;
             if self.raw.iter().all(|c| c.is_ascii()) {
-                self.display = self.raw.clone();
-                self.char_raw_starts = (0..self.raw.len()).collect();
-                self.had_transform = false;
+                self.show_raw();
             }
             self.raw.push(effective_ch);
             self.display.push(effective_ch);
@@ -404,21 +415,14 @@ impl Engine {
                 self.can_pop_history = false;
                 self.bypass_until_whitespace = false;
                 if let Some(prev) = self.history.pop_back() {
-                    self.display = if prev.showing_raw {
-                        prev.raw.clone()
-                    } else {
-                        prev.transformed
-                    };
                     self.raw = prev.raw;
-                    self.char_raw_starts = if prev.showing_raw {
-                        (0..self.raw.len()).collect()
+                    if prev.showing_raw {
+                        self.show_raw();
                     } else {
-                        prev.char_raw_starts
-                    };
-                    self.had_transform = !prev.showing_raw && prev.had_transform;
-                    self.reset_revert_flags();
-                    self.word_bypassed = self.config.smart_code_bypass
-                        && Self::looks_like_code_word(&self.raw);
+                        self.restore_spelling(prev.transformed);
+                        self.had_transform = prev.had_transform;
+                    }
+                    self.word_bypassed = self.looks_like_code_word();
                 }
             }
             return EngineAction::PassThrough;
@@ -430,12 +434,12 @@ impl Engine {
         } else if !self.raw.is_empty() {
             self.raw.pop();
         }
-        self.reset_revert_flags();
+        self.trim_escapes();
+        self.reset_pending_keys();
         if self.display.is_empty() {
             self.clear_active_word();
         } else if self.word_bypassed {
-            self.word_bypassed = self.config.smart_code_bypass
-                && Self::looks_like_code_word(&self.raw);
+            self.word_bypassed = self.looks_like_code_word();
             self.had_transform = self.display != self.raw;
         } else {
             self.had_transform = self.display != self.raw;
@@ -462,14 +466,11 @@ impl Engine {
         let text: String = self.raw.iter().collect();
         self.last_esc_word = Some(text.clone());
         self.stashed_undo_display = None;
-        self.display = self.raw.clone();
-        self.char_raw_starts = (0..self.raw.len()).collect();
-        self.had_transform = false;
-        self.reverted_d = true;
-        self.reverted_breve = true;
-        self.reverted_horn = true;
-        self.reverted_w_standalone = true;
-        self.auto_o_horn = false;
+        self.show_raw();
+        self.record_escape(EscapedKey::DStroke);
+        self.record_escape(EscapedKey::Breve);
+        self.record_escape(EscapedKey::Horn);
+        self.record_escape(EscapedKey::StandaloneW);
         EngineAction::Replace { backspaces, text }
     }
 
@@ -553,9 +554,7 @@ impl Engine {
             let backspaces = encoded_len(self.config.charset, &self.display);
             let mut out = raw_str;
             out.push(delimiter);
-            self.display = self.raw.clone();
-            self.char_raw_starts = (0..self.raw.len()).collect();
-            self.had_transform = false;
+            self.show_raw();
             self.push_history(delimiter);
             self.clear_active_word();
             self.can_pop_history = true;
@@ -592,16 +591,14 @@ impl Engine {
                 &display_str,
                 &raw_str,
                 self.should_keep_reverted_spelling(),
-                self.reverted_circumflex,
+                self.escaped_circumflex(),
                 delimiter,
             )
         {
             let backspaces = encoded_len(self.config.charset, &pre_delim_display);
             let mut out = raw_str;
             out.push(delimiter);
-            self.display = self.raw.clone();
-            self.char_raw_starts = (0..self.raw.len()).collect();
-            self.had_transform = false;
+            self.show_raw();
             self.push_history(delimiter);
             self.clear_active_word();
             self.can_pop_history = true;
@@ -747,25 +744,29 @@ impl Engine {
         if ch.is_ascii_uppercase() && self.raw.iter().any(|c| c.is_ascii_lowercase()) {
             return true;
         }
-        if matches!(
-            self.config.input_method,
-            InputMethod::Vni | InputMethod::Custom
-        ) {
+        if self.digits_are_input_keys() {
             return false;
         }
         (ch.is_ascii_digit() && self.raw.iter().any(|c| c.is_ascii_alphabetic()))
             || (ch.is_ascii_alphabetic() && self.raw.iter().any(|c| c.is_ascii_digit()))
     }
 
-    fn looks_like_code_word(raw: &[char]) -> bool {
-        let has_lower = raw.iter().any(|c| c.is_ascii_lowercase());
-        let has_upper_after_lower = raw
+    fn digits_are_input_keys(&self) -> bool {
+        matches!(self.config.input_method, InputMethod::Vni | InputMethod::Custom)
+    }
+
+    fn looks_like_code_word(&self) -> bool {
+        if !self.config.smart_code_bypass {
+            return false;
+        }
+        let has_upper_after_lower = self.raw
             .iter()
             .skip_while(|c| !c.is_ascii_lowercase())
             .any(|c| c.is_ascii_uppercase());
-        let has_alpha = raw.iter().any(|c| c.is_ascii_alphabetic());
-        let has_digit = raw.iter().any(|c| c.is_ascii_digit());
-        (has_lower && has_upper_after_lower) || (has_alpha && has_digit)
+        has_upper_after_lower
+            || (!self.digits_are_input_keys()
+                && self.raw.iter().any(char::is_ascii_alphabetic)
+                && self.raw.iter().any(char::is_ascii_digit))
     }
 
     fn should_trigger_delimiter_bypass(&self, delimiter: char) -> bool {
@@ -789,18 +790,40 @@ impl Engine {
         }
     }
 
+    fn take_spelling(&mut self) -> Spelling {
+        Spelling {
+            chars: std::mem::take(&mut self.display),
+            char_raw_starts: std::mem::take(&mut self.char_raw_starts),
+            escapes: std::mem::take(&mut self.escapes),
+        }
+    }
+
+    fn restore_spelling(&mut self, spelling: Spelling) {
+        self.display = spelling.chars;
+        self.char_raw_starts = spelling.char_raw_starts;
+        self.escapes = spelling.escapes;
+        self.reset_pending_keys();
+    }
+
+    fn show_raw(&mut self) {
+        self.display.clone_from(&self.raw);
+        self.char_raw_starts = (0..self.raw.len()).collect();
+        self.escapes.clear();
+        self.had_transform = false;
+        self.reset_pending_keys();
+    }
+
     fn push_history(&mut self, delimiter: char) {
         if self.history.len() >= 16 {
             self.history.pop_front();
         }
-        let showing_raw = self.display == self.raw;
+        let transformed = self.take_spelling();
         self.history.push_back(CommittedWord {
-            transformed: self.display.clone(),
-            raw: self.raw.clone(),
-            char_raw_starts: self.char_raw_starts.clone(),
+            transformed,
+            raw: std::mem::take(&mut self.raw),
             had_transform: self.had_transform,
             delimiter,
-            showing_raw,
+            showing_raw: false,
         });
     }
 
@@ -811,20 +834,70 @@ impl Engine {
         self.had_transform = false;
         self.word_bypassed = false;
         self.stashed_undo_display = None;
-        self.reset_revert_flags();
+        self.escapes.clear();
+        self.reset_pending_keys();
     }
 
-    fn reset_revert_flags(&mut self) {
-        self.reverted_circumflex = None;
-        self.reverted_breve = false;
-        self.reverted_horn = false;
-        self.reverted_tone = None;
-        self.reverted_d = false;
-        self.reverted_w_standalone = false;
-        self.reverted_bracket = None;
+    fn reset_pending_keys(&mut self) {
         self.last_w_standalone = false;
         self.last_bracket = None;
         self.auto_o_horn = false;
+    }
+
+    pub(crate) fn record_escape(&mut self, key: EscapedKey) {
+        self.escapes.push((self.display.len(), key));
+    }
+
+    pub(crate) fn has_escape(&self, key: EscapedKey) -> bool {
+        self.escapes.iter().any(|&(_, escaped)| escaped == key)
+    }
+
+    fn escaped_circumflex(&self) -> Option<VowelFamily> {
+        self.escapes.iter().rev().find_map(|&(_, key)| match key {
+            EscapedKey::Circumflex(family) => Some(family),
+            _ => None,
+        })
+    }
+
+    fn trim_escapes(&mut self) {
+        let remaining = self.display.len();
+        while let Some((_, key)) = self.escapes.pop_if(|(len, _)| *len > remaining) {
+            self.remove_cancelled_modifiers(key);
+        }
+    }
+
+    fn remove_cancelled_modifiers(&mut self, key: EscapedKey) {
+        if self.raw == self.display {
+            return;
+        }
+        let mut letters = self.display.iter().peekable();
+        if self.escapes.is_empty()
+            && self.raw.iter().all(|ch| {
+                letters.next_if_eq(&ch).is_some() || key.cancels(classify_key(*ch, &self.config))
+            })
+            && letters.peek().is_none()
+        {
+            self.sync_raw_to_display();
+            return;
+        }
+        let mut starts = self.char_raw_starts.iter_mut().peekable();
+        let mut write = 0;
+        for read in 0..self.raw.len() {
+            if let Some(start) = starts.next_if(|start| **start == read) {
+                *start = write;
+            } else if key.cancels(classify_key(self.raw[read], &self.config)) {
+                continue;
+            }
+            self.raw[write] = self.raw[read];
+            write += 1;
+        }
+        self.raw.truncate(write);
+    }
+
+    pub(crate) fn sync_raw_to_display(&mut self) {
+        self.raw.clone_from(&self.display);
+        self.char_raw_starts = (0..self.display.len()).collect();
+        self.had_transform = false;
     }
 
     fn normalize_open_u_ohorn_word(&mut self, raw_str: &str) -> bool {
@@ -858,16 +931,9 @@ impl Engine {
     }
 
     fn should_keep_reverted_spelling(&self) -> bool {
-        if self.reverted_tone.is_some() {
-            return true;
-        }
-        let reverted = self.reverted_circumflex.is_some()
-            || self.reverted_breve
-            || self.reverted_horn
-            || self.reverted_d
-            || self.reverted_w_standalone
-            || self.reverted_bracket.is_some();
-        reverted && !has_vietnamese_diacritics(&self.display)
+        !self.escapes.is_empty()
+            && (!has_vietnamese_diacritics(&self.display)
+                || self.escapes.iter().any(|(_, key)| matches!(key, EscapedKey::Tone(_))))
     }
 
     fn update_sentence_state(&mut self, delimiter: char) {

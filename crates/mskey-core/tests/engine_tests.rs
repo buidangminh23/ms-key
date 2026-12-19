@@ -118,6 +118,172 @@ fn committing_an_escaped_tone_keeps_the_visible_spelling() {
 }
 
 #[test]
+fn correcting_a_suffix_preserves_the_visible_escape_at_commit() {
+    for (typed, expected) in [
+        ("dessskf\x08\x08\x08kflow", "deskflow"),
+        ("dessktop\x08p", "desktop"),
+        ("dissplay", "display"),
+        ("deffine", "define"),
+        ("derrive", "derive"),
+        ("texxt", "text"),
+        ("ejject", "eject"),
+        ("asns", "ans"),
+        ("aass", "âs"),
+        ("ddiss", "đis"),
+        ("tieengss", "tiêngs"),
+        ("ddeee", "đee"),
+    ] {
+        for edit in ["", "k\x08", "kl\x08\x08", " \x08", ",\x08k\x08"] {
+            for boundary in [' ', ',', '.', '!', '\t', '\n'] {
+                let input = format!("{typed}{edit}{boundary}");
+                assert_eq!(
+                    type_with(|_| {}, &input),
+                    format!("{expected}{boundary}"),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn editing_a_suffix_and_reopening_a_word_keep_the_same_spelling() {
+    for onset in ["", "d", "c", "n", "t", "s", "g", "b", "l", "m", "h"] {
+        for vowel in ["a", "e", "o", "u", "i", "y", "aa", "ee", "oo", "ow", "uw"] {
+            for tone in ['s', 'f', 'r', 'x', 'j'] {
+                for suffix in ["", "k", "play", "ki", "ff", "ng", "flow", "t"] {
+                    let keys = format!("{onset}{vowel}{tone}{tone}{suffix}");
+                    let expected = type_with(|_| {}, &format!("{keys} "));
+                    for edit in ["k\x08", " \x08"] {
+                        let input = format!("{keys}{edit} ");
+                        assert_eq!(type_with(|_| {}, &input), expected, "{input:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn deleting_the_escaped_letter_removes_the_cancelled_tone_key() {
+    for (typed, expected) in [
+        ("dess\x08skflow ", "deskflow "),
+        ("dessk \x08\x08\x08skflow ", "deskflow "),
+        ("dess\x08ss ", "des "),
+        ("dass\x08ct ", "dact "),
+        ("desns\x08k ", "denk "),
+        ("desns\x08\x08skflow ", "deskflow "),
+        ("desff\x08skflow ", "deskflow "),
+        ("qusas\x08k ", "quak "),
+        ("maasff\x08k ", "maak "),
+        ("ddeee\x08k ", "ddek "),
+        ("dduww\x08k ", "dduk "),
+        ("toiss\x08s ", "tói "),
+        ("sass\x08k ", "sak "),
+    ] {
+        assert_eq!(type_with(|_| {}, typed), expected, "{typed:?}");
+    }
+}
+
+#[test]
+fn removing_an_escape_preserves_the_keys_for_remaining_shortcuts() {
+    for (typed, visible, raw) in [
+        ("ccass\x08", "cha", "cca"),
+        ("qusas\x08", "qua", "qua"),
+        ("maasff\x08", "mâ", "maa"),
+        ("sess\x08", "se", "se"),
+    ] {
+        let mut engine = Engine::new(Config {
+            quick_telex: true,
+            ..Config::default()
+        });
+        assert_eq!(simulate(&mut engine, typed), visible);
+        assert_eq!(engine.raw_word(), raw, "{typed:?}");
+    }
+}
+
+#[test]
+fn toggling_raw_text_keeps_the_escape_only_in_the_composed_spelling() {
+    for boundary in ["", " "] {
+        for restore in [false, true] {
+            let mut engine = Engine::new(Config::default());
+            let mut screen = simulate(&mut engine, &format!("desskflow{boundary}"));
+            apply_action(&mut screen, engine.toggle_last_committed_word(), None);
+            assert_eq!(screen, format!("desskflow{boundary}"));
+            if restore {
+                apply_action(&mut screen, engine.toggle_last_committed_word(), None);
+            }
+            if !boundary.is_empty() {
+                assert_eq!(engine.process_backspace(), EngineAction::PassThrough);
+                screen.pop();
+            }
+            apply_action(&mut screen, engine.process_key('k'), Some('k'));
+            assert_eq!(engine.process_backspace(), EngineAction::PassThrough);
+            screen.pop();
+            apply_action(&mut screen, engine.process_key(' '), Some(' '));
+            assert_eq!(screen, if restore { "deskflow " } else { "desskflow " });
+        }
+    }
+}
+
+#[test]
+fn reopening_a_word_keeps_its_literal_keys_even_if_raw_and_display_match() {
+    for (typed, expected) in [
+        ("ddd \x08d", "ddd"),
+        ("ww \x08w", "ww"),
+        ("[[ \x08[", "[["),
+        ("]] \x08]", "]]"),
+        ("beee \x08\x08e", "bê"),
+    ] {
+        assert_eq!(type_with(|_| {}, typed), expected, "{typed:?}");
+    }
+}
+
+#[test]
+fn correcting_escaped_keys_works_across_input_methods() {
+    for (method, keys, expected) in [
+        (InputMethod::Telex, "DEFFINE", "DEFINE"),
+        (InputMethod::SimpleTelex, "texxt", "text"),
+        (InputMethod::Vni, "a611", "â1"),
+        (InputMethod::Viqr, "a^''", "â'"),
+        (InputMethod::Custom, "de11k", "de1k"),
+    ] {
+        for edit in ["k\x08", " \x08", " \x08k\x08"] {
+            let input = format!("{keys}{edit} ");
+            let result = type_with(
+                |config| {
+                    config.input_method = method;
+                    config.custom_keymap.acute = '1';
+                },
+                &input,
+            );
+            assert_eq!(result, format!("{expected} "), "{method:?} {input:?}");
+        }
+    }
+    assert_eq!(
+        type_with(|c| c.input_method = InputMethod::Vni, "a611 \x08\x082 "),
+        "ầ "
+    );
+}
+
+#[test]
+fn corrected_escapes_still_respect_dictionaries_and_manual_restore() {
+    for word in [
+        "ass", "less", "class", "miss", "session", "address", "assistant", "dessert", "effect",
+        "offline", "error", "pass", "mass", "access",
+    ] {
+        let input = format!("{word}k\x08 \x08 ");
+        assert_eq!(type_with(|_| {}, &input), format!("{word} "), "{word}");
+    }
+    assert_eq!(
+        type_with(|c| c.user_dict_words.push("aass".into()), "aassk\x08 "),
+        "aass "
+    );
+    assert_eq!(type_with(|_| {}, "desskflowt\x08\x1b "), "desskflow ");
+    assert_eq!(type_with(|_| {}, "desskflowt\x08 tieesng vieejt "), "deskflow tiếng việt ");
+}
+
+#[test]
 fn telex_w_and_bracket_shortcuts() {
     assert_eq!(type_with(|_| {}, "w ww "), "ư w ");
     assert_eq!(type_with(|_| {}, "[ ] [[ ]] "), "ơ ư [ ] ");
