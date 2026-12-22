@@ -607,10 +607,15 @@ public enum MacConfigStore {
     public static func load(from primaryFile: URL) -> MSKeyConfig {
         let localCfg: MSKeyConfig
         let localExists: Bool
-        if let data = try? Data(contentsOf: primaryFile),
-           let cfg = try? JSONDecoder().decode(MSKeyConfig.self, from: data) {
+        let localData = try? Data(contentsOf: primaryFile)
+        if let localData, let cfg = try? JSONDecoder().decode(MSKeyConfig.self, from: localData) {
             localCfg = cfg
             localExists = true
+        } else if let localData, !localData.isEmpty {
+            setAside(localData, of: primaryFile)
+            let recovered = RustEngine.loadConfig(String(decoding: localData, as: UTF8.self))
+            localCfg = recovered ?? MSKeyConfig()
+            localExists = recovered != nil
         } else {
             localCfg = MSKeyConfig()
             localExists = false
@@ -618,7 +623,7 @@ public enum MacConfigStore {
         if let syncURL = resolveSyncURL(from: localCfg.syncConfigPath),
            syncURL.standardizedFileURL != primaryFile.standardizedFileURL,
            let syncData = try? Data(contentsOf: syncURL),
-           var syncCfg = try? JSONDecoder().decode(MSKeyConfig.self, from: syncData) {
+           var syncCfg = RustEngine.loadConfig(String(decoding: syncData, as: UTF8.self)) {
             let localMod = (try? FileManager.default.attributesOfItem(atPath: primaryFile.path)[.modificationDate] as? Date) ?? .distantPast
             let syncMod = (try? FileManager.default.attributesOfItem(atPath: syncURL.path)[.modificationDate] as? Date) ?? .distantPast
             if !localExists || syncMod > localMod {
@@ -635,11 +640,41 @@ public enum MacConfigStore {
     }
 
     public static func save(_ config: MSKeyConfig, to primaryFile: URL) {
+        let previousLocal = (try? Data(contentsOf: primaryFile)).map { String(decoding: $0, as: UTF8.self) }
         writeConfigData(config, to: primaryFile)
-        if let syncURL = resolveSyncURL(from: config.syncConfigPath),
-           syncURL.standardizedFileURL != primaryFile.standardizedFileURL {
-            writeConfigData(config, to: syncURL)
+        guard let syncURL = resolveSyncURL(from: config.syncConfigPath),
+              syncURL.standardizedFileURL != primaryFile.standardizedFileURL else { return }
+        let shared: String?
+        if FileManager.default.fileExists(atPath: syncURL.path) {
+            guard let data = try? Data(contentsOf: syncURL) else { return }
+            shared = String(decoding: data, as: UTF8.self)
+        } else {
+            shared = nil
         }
+        guard let update = RustEngine.syncFileUpdate(config: config, previousLocal: previousLocal, syncFile: shared) else { return }
+        try? FileManager.default.createDirectory(at: syncURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(update.utf8).write(to: syncURL, options: .atomic)
+    }
+
+    static func adoptSyncFile(at url: URL, current: MSKeyConfig) -> MSKeyConfig? {
+        var next = current
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            let raw = String(decoding: data, as: UTF8.self)
+            if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let shared = RustEngine.loadConfig(raw) else { return nil }
+                next = RustEngine.keepUserData(in: shared, from: current)
+            }
+        }
+        next.syncConfigPath = url.path
+        return next
+    }
+
+    private static func setAside(_ data: Data, of file: URL) {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let copy = file.deletingLastPathComponent()
+            .appendingPathComponent("\(file.lastPathComponent).unreadable-\(stamp).bak")
+        try? data.write(to: copy, options: .atomic)
     }
 
     private static func writeConfigData(_ config: MSKeyConfig, to fileURL: URL) {

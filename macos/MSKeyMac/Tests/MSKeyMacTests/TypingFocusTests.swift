@@ -57,6 +57,28 @@ final class TypingFocusTests: XCTestCase {
         XCTAssertEqual(engine.processKey(scalar: 115), .passThrough)
     }
 
+    func testFieldChangeKeepsTheWordOnlyWhenItIsStillBeforeTheCaret() {
+        XCTAssertTrue(EventTapManager.continuesWord("tás", wordBeforeCaret: "tás"))
+        XCTAssertTrue(EventTapManager.continuesWord("task", wordBeforeCaret: "tas"))
+        XCTAssertFalse(EventTapManager.continuesWord("task", wordBeforeCaret: "t"))
+        XCTAssertFalse(EventTapManager.continuesWord("task", wordBeforeCaret: "desk"))
+        XCTAssertFalse(EventTapManager.continuesWord("", wordBeforeCaret: ""))
+        XCTAssertFalse(EventTapManager.continuesWord("task", wordBeforeCaret: nil))
+    }
+
+    func testHeldHotkeyRepeatsUntilReleasedEvenWithoutARepeatFlag() {
+        var held = HotkeyRepeatGuard()
+        XCTAssertFalse(held.isRepeat(49, now: 10))
+        held.hold(49, now: 10)
+        XCTAssertTrue(held.isRepeat(49, now: 10.5))
+        XCTAssertTrue(held.isRepeat(49, now: 11.5))
+        XCTAssertFalse(held.isRepeat(6, now: 11.5))
+        held.release(49)
+        XCTAssertFalse(held.isRepeat(49, now: 11.6))
+        held.hold(49, now: 20)
+        XCTAssertFalse(held.isRepeat(49, now: 21.2))
+    }
+
     func testSwitchingApplicationsNeverChangesVietnameseMode() {
         var config = MSKeyConfig()
         config.vietnamese_enabled = false

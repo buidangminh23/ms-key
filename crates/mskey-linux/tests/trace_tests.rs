@@ -388,7 +388,7 @@ fn surrounding_reports_and_resets_record_their_decisions() {
     let list = events(&rendered());
     assert!(has_event(&list, "sur", "-> ignored-preedit"));
     assert!(has_event(&list, "reset", "src=ibus -> honoured w=\"a\""));
-    assert!(has_event(&list, "out", "mode=preedit hide=1 commit=\"a\""));
+    assert!(has_event(&list, "out", "mode=preedit commit=\"a\""));
 }
 
 #[test]

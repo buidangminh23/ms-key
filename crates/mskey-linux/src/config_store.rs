@@ -35,9 +35,43 @@ pub fn resolve_sync_config_path(raw: &str) -> Option<PathBuf> {
 }
 
 fn read_valid_config(path: &Path) -> Option<Config> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| Config::from_json_str(&raw).ok())
+    let bytes = fs::read(path).ok()?;
+    Config::load_json(&String::from_utf8_lossy(&bytes)).map(|(config, _)| config)
+}
+
+fn read_config_or_set_aside(path: &Path) -> Option<Config> {
+    let bytes = fs::read(path).ok()?;
+    let loaded = Config::load_json(&String::from_utf8_lossy(&bytes));
+    if !bytes.is_empty() && !matches!(loaded, Some((_, false))) {
+        let copy = format!(
+            "{}.unreadable-{}.bak",
+            path.to_string_lossy(),
+            file_mtime_nanos(path) / 1_000_000_000
+        );
+        let _ = fs::write(copy, &bytes);
+    }
+    loaded.map(|(config, _)| config)
+}
+
+pub fn adopt_sync_file(current: &Config, path: &str) -> Result<Config, String> {
+    let mut next = current.clone();
+    if let Some(file) = resolve_sync_config_path(path) {
+        match fs::read(&file) {
+            Ok(bytes) => {
+                let raw = String::from_utf8_lossy(&bytes);
+                if !raw.trim().is_empty() {
+                    let (shared, _) = Config::load_json(&raw)
+                        .ok_or_else(|| "Tệp này không phải cấu hình MS Key.".to_string())?;
+                    next = shared;
+                    next.keep_user_data_from(current);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    next.sync_config_path = path.trim().to_string();
+    Ok(next)
 }
 
 pub fn file_mtime_nanos(path: &Path) -> u128 {
@@ -50,7 +84,7 @@ pub fn file_mtime_nanos(path: &Path) -> u128 {
 }
 
 pub fn load_config_at(primary: &Path) -> Config {
-    let primary_cfg = read_valid_config(primary);
+    let primary_cfg = read_config_or_set_aside(primary);
     let mut cfg = primary_cfg.clone().unwrap_or_default();
     if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
         && sync_path != primary
@@ -59,9 +93,7 @@ pub fn load_config_at(primary: &Path) -> Config {
         let sync_mtime = file_mtime_nanos(&sync_path);
         let primary_mtime = file_mtime_nanos(primary);
         if primary_cfg.is_none() || sync_mtime > primary_mtime {
-            if synced.sync_config_path.trim().is_empty() {
-                synced.sync_config_path = cfg.sync_config_path.clone();
-            }
+            synced.sync_config_path = cfg.sync_config_path.clone();
             if let Ok(json) = synced.to_json_pretty() {
                 let _ = write_atomic(primary, &json);
             }
@@ -91,11 +123,19 @@ fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
 
 pub fn save_config_at(primary: &Path, cfg: &Config) {
     if let Ok(json) = cfg.to_json_pretty() {
+        let previous_local = fs::read_to_string(primary).ok();
         let _ = write_atomic(primary, &json);
         if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
             && sync_path != primary
         {
-            let _ = write_atomic(&sync_path, &json);
+            let shared = match fs::read(&sync_path) {
+                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return,
+            };
+            if let Some(update) = cfg.sync_file_update(previous_local.as_deref(), shared.as_deref()) {
+                let _ = write_atomic(&sync_path, &update);
+            }
         }
     }
 }

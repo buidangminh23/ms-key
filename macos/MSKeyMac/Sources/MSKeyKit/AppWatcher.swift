@@ -243,6 +243,27 @@ public enum HotkeyEventSignal: Equatable, Sendable {
     case convertSelection
 }
 
+struct HotkeyRepeatGuard: Sendable {
+    static let repeatWindow: TimeInterval = 1.1
+    private var key: UInt16?
+    private var lastDown: TimeInterval = 0
+
+    mutating func isRepeat(_ code: UInt16, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard key == code, now - lastDown <= Self.repeatWindow else { return false }
+        lastDown = now
+        return true
+    }
+
+    mutating func hold(_ code: UInt16, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        key = code
+        lastDown = now
+    }
+
+    mutating func release(_ code: UInt16) {
+        if key == code { key = nil }
+    }
+}
+
 public struct MacHotkeyTracker: Sendable {
     private var ctrlShiftPrimed = false
     private var ctrlWasDown = false

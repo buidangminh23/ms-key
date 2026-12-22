@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mskey_core::{HoldEnglishKey, HotkeyCombo, SwitchPreset};
 
@@ -217,7 +217,10 @@ pub struct HotkeyTracker {
     shift_press_at: Option<Instant>,
     last_shift_tap_at: Option<Instant>,
     shift_tainted: bool,
+    held_hotkey: Option<(u32, Instant)>,
 }
+
+const HOTKEY_REPEAT_WINDOW: Duration = Duration::from_millis(1100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySignal {
@@ -226,6 +229,52 @@ pub enum HotkeySignal {
     ConvertClipboard,
     ConvertSelection,
     UndoLastWord,
+    Repeat,
+}
+
+fn match_hotkey(
+    preset: SwitchPreset,
+    custom_switch: HotkeyCombo,
+    convert_hotkey: HotkeyCombo,
+    convert_selection_hotkey: HotkeyCombo,
+    undo_hotkey: HotkeyCombo,
+    keyval: u32,
+    state: u32,
+) -> HotkeySignal {
+    if matches_combo(undo_hotkey, keyval, state) {
+        return HotkeySignal::UndoLastWord;
+    }
+    if matches_combo(convert_hotkey, keyval, state) {
+        return HotkeySignal::ConvertClipboard;
+    }
+    if matches_combo(convert_selection_hotkey, keyval, state) {
+        return HotkeySignal::ConvertSelection;
+    }
+    match preset {
+        SwitchPreset::AltZ => {
+            let alt = (state & IBUS_MOD1_MASK) != 0;
+            let ctrl = (state & IBUS_CONTROL_MASK) != 0;
+            if alt && !ctrl && matches!(keyval, 0x5A | 0x7A) {
+                return HotkeySignal::ToggleVe;
+            }
+        }
+        SwitchPreset::CtrlSpace => {
+            let ctrl = (state & IBUS_CONTROL_MASK) != 0;
+            let alt = (state & IBUS_MOD1_MASK) != 0;
+            let shift = (state & IBUS_SHIFT_MASK) != 0;
+            let super_held = (state & IBUS_MOD4_MASK) != 0;
+            if ctrl && !alt && !shift && !super_held && (keyval == 0x0020 || keyval == KEY_KP_SPACE) {
+                return HotkeySignal::ToggleVe;
+            }
+        }
+        SwitchPreset::Custom => {
+            if matches_combo(custom_switch, keyval, state) {
+                return HotkeySignal::ToggleVe;
+            }
+        }
+        SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => {}
+    }
+    HotkeySignal::None
 }
 
 impl HotkeyTracker {
@@ -288,43 +337,32 @@ impl HotkeyTracker {
         self.shift_press_at = None;
         self.last_shift_tap_at = None;
         self.shift_tainted = !is_release;
+        let key = gdk_keyval_to_vk(keyval);
         if is_release {
+            if self.held_hotkey.is_some_and(|(held, _)| held == key) {
+                self.held_hotkey = None;
+            }
             return HotkeySignal::None;
         }
-        if matches_combo(undo_hotkey, keyval, state) {
-            return HotkeySignal::UndoLastWord;
+        let now = Instant::now();
+        if let Some((held, at)) = &mut self.held_hotkey
+            && *held == key
+            && now.duration_since(*at) <= HOTKEY_REPEAT_WINDOW
+        {
+            *at = now;
+            return HotkeySignal::Repeat;
         }
-        if matches_combo(convert_hotkey, keyval, state) {
-            return HotkeySignal::ConvertClipboard;
-        }
-        if matches_combo(convert_selection_hotkey, keyval, state) {
-            return HotkeySignal::ConvertSelection;
-        }
-        match preset {
-            SwitchPreset::AltZ => {
-                let alt = (state & IBUS_MOD1_MASK) != 0;
-                let ctrl = (state & IBUS_CONTROL_MASK) != 0;
-                if alt && !ctrl && matches!(keyval, 0x5A | 0x7A) {
-                    return HotkeySignal::ToggleVe;
-                }
-            }
-            SwitchPreset::CtrlSpace => {
-                let ctrl = (state & IBUS_CONTROL_MASK) != 0;
-                let alt = (state & IBUS_MOD1_MASK) != 0;
-                let shift = (state & IBUS_SHIFT_MASK) != 0;
-                let super_held = (state & IBUS_MOD4_MASK) != 0;
-                if ctrl && !alt && !shift && !super_held && (keyval == 0x0020 || keyval == KEY_KP_SPACE) {
-                    return HotkeySignal::ToggleVe;
-                }
-            }
-            SwitchPreset::Custom => {
-                if matches_combo(custom_switch, keyval, state) {
-                    return HotkeySignal::ToggleVe;
-                }
-            }
-            SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => {}
-        }
-        HotkeySignal::None
+        let signal = match_hotkey(
+            preset,
+            custom_switch,
+            convert_hotkey,
+            convert_selection_hotkey,
+            undo_hotkey,
+            keyval,
+            state,
+        );
+        self.held_hotkey = (signal != HotkeySignal::None).then_some((key, now));
+        signal
     }
 
     fn handle_modifier(

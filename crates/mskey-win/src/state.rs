@@ -44,6 +44,8 @@ pub struct AppState {
     pub caps_key_down: bool,
     pub hold_key_swallowed: bool,
     pub external_caps_down: bool,
+    pub hotkey_down: Option<(u16, std::time::Instant)>,
+    pub keyboard_relayed: bool,
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
@@ -64,6 +66,13 @@ fn own_process_name() -> &'static str {
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default()
     })
+}
+
+fn relays_keyboard_to_another_computer(window_class: &str) -> bool {
+    matches!(
+        window_class,
+        "DeskflowDesk" | "SynergyDesk" | "BarrierDesk" | "InputLeapDesk"
+    )
 }
 
 fn is_shell_or_own_window(class_name: &str, process: &str) -> bool {
@@ -112,6 +121,8 @@ impl AppState {
             caps_key_down: false,
             hold_key_swallowed: false,
             external_caps_down: false,
+            hotkey_down: None,
+            keyboard_relayed: false,
         }
     }
 }
@@ -197,6 +208,7 @@ impl AppState {
         if hwnd != self.fg_hwnd {
             self.ctrl_shift = Default::default();
         }
+        self.keyboard_relayed = relays_keyboard_to_another_computer(&class_name);
         if is_shell_or_own_window(&class_name, &process) {
             self.fg_hwnd = hwnd;
             self.engine.reset_all();
@@ -256,6 +268,17 @@ mod tests {
         st.note_external_capslock(true);
         st.note_external_capslock(false);
         assert_eq!(st.caps_lock_on, before);
+    }
+
+    #[test]
+    fn keys_sent_to_another_computer_are_not_composed_here() {
+        let mut st = AppState::new(Config::default());
+        st.engine.process_key('a');
+        st.update_foreground(9, "deskflow-core.exe".into(), "DeskflowDesk".into(), true);
+        assert!(st.keyboard_relayed);
+        assert_eq!(st.engine.current_word(), "");
+        st.update_foreground(10, "explorer.exe".into(), "Shell_TrayWnd".into(), true);
+        assert!(!st.keyboard_relayed);
     }
 
     #[test]

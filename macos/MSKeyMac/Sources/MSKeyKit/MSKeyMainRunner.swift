@@ -190,7 +190,7 @@ public final class MSKeyStore: ObservableObject {
     }
 
     public func resetDefaults() {
-        updateConfig { $0 = MSKeyConfig() }
+        updateConfig { $0 = RustEngine.keepUserData(in: MSKeyConfig(), from: $0) }
     }
 
     public func saveNow() {
@@ -260,11 +260,14 @@ public final class MSKeyStore: ObservableObject {
         let chosenURL = (exists && isDir.boolValue)
             ? url.appendingPathComponent("mskey-config.json")
             : url
-        updateConfig { $0.syncConfigPath = chosenURL.path }
-        let synced = MacConfigStore.load()
-        if synced != config {
-            updateConfig { $0 = synced }
+        guard let adopted = MacConfigStore.adoptSyncFile(at: chosenURL, current: config) else {
+            let alert = NSAlert()
+            alert.messageText = "Không dùng được tệp này để đồng bộ"
+            alert.informativeText = "\(chosenURL.lastPathComponent) không phải cấu hình MS Key. Tệp được giữ nguyên."
+            alert.runModal()
+            return
         }
+        updateConfig { $0 = adopted }
     }
 
     public func clearSyncConfigPath() {
@@ -297,7 +300,11 @@ public final class MSKeyStore: ObservableObject {
               let imported = RustEngine.importEVKeyTree(text) else {
             return
         }
-        updateConfig { $0 = imported }
+        updateConfig { current in
+            var next = RustEngine.keepUserData(in: imported, from: current)
+            next.syncConfigPath = current.syncConfigPath
+            current = next
+        }
     }
 
     public func openSheet(_ kind: ActiveSheetKind) {

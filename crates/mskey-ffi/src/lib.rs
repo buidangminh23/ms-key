@@ -195,6 +195,58 @@ pub unsafe extern "C" fn mskey_set_config_json(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_load_config_json(raw_json: *const c_char) -> *mut c_char {
+    catch_unwind(|| {
+        from_c_str(raw_json)
+            .and_then(|raw| Config::load_json(&raw))
+            .and_then(|(cfg, _)| cfg.to_json_pretty().ok())
+            .map(|s| to_c_string(&s))
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_keep_user_data(
+    config_json: *const c_char,
+    previous_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let load = |raw| from_c_str(raw).and_then(|raw| Config::load_json(&raw));
+        let (Some((mut cfg, _)), Some((previous, _))) = (load(config_json), load(previous_json))
+        else {
+            return ptr::null_mut();
+        };
+        cfg.keep_user_data_from(&previous);
+        cfg.to_json_pretty()
+            .map(|s| to_c_string(&s))
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_sync_file_update(
+    config_json: *const c_char,
+    previous_local_json: *const c_char,
+    sync_file_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        from_c_str(config_json)
+            .and_then(|raw| Config::from_json_str(&raw).ok())
+            .and_then(|cfg| {
+                cfg.sync_file_update(
+                    from_c_str(previous_local_json).as_deref(),
+                    from_c_str(sync_file_json).as_deref(),
+                )
+            })
+            .map(|s| to_c_string(&s))
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mskey_import_evkey_tree(tree_text: *const c_char) -> *mut c_char {
     catch_unwind(|| {
         let Some(raw) = from_c_str(tree_text) else {

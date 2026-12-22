@@ -7,7 +7,7 @@ use mskey_core::{
     SwitchPreset,
 };
 use mskey_linux::config_store::{
-    load_config_at, parse_ibus_bus_file, preferred_autostart_exe, render_autostart_desktop_entry,
+    adopt_sync_file, import_config_json, load_config_at, parse_ibus_bus_file, preferred_autostart_exe, render_autostart_desktop_entry,
     sync_linux_autostart_at, parse_tz_offset, parse_x11_wm_class,
     render_ibus_component_xml, resolve_sync_config_path, save_config_at,
 };
@@ -196,9 +196,23 @@ fn hotkey_tracker_ctrl_space_shift_shift_and_punctuation() {
         tracker.process_key(SwitchPreset::CtrlSpace, custom, conv, b' ' as u32, IBUS_CONTROL_MASK),
         HotkeySignal::ToggleVe
     );
+    tracker.process_key(
+        SwitchPreset::CtrlSpace,
+        custom,
+        conv,
+        b' ' as u32,
+        IBUS_CONTROL_MASK | IBUS_RELEASE_MASK,
+    );
     assert_eq!(
         tracker.process_key(SwitchPreset::CtrlSpace, custom, conv, KEY_KP_SPACE, IBUS_CONTROL_MASK),
         HotkeySignal::ToggleVe
+    );
+    tracker.process_key(
+        SwitchPreset::CtrlSpace,
+        custom,
+        conv,
+        KEY_KP_SPACE,
+        IBUS_CONTROL_MASK | IBUS_RELEASE_MASK,
     );
     assert_eq!(
         tracker.process_key(
@@ -658,6 +672,7 @@ fn undo_last_word_cursor_clipboard_hold_and_capslock() {
     assert!(undo1.handled);
     assert!(undo1.ops.contains(&IbusOp::CommitText("vieejt ".to_string())));
 
+    sess.process_key(b'u' as u32, 0, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK | IBUS_RELEASE_MASK);
     let undo2 = sess.process_key(b'u' as u32, 0, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK);
     assert!(undo2.handled);
     assert!(undo2.ops.contains(&IbusOp::CommitText("việt ".to_string())));
@@ -845,4 +860,67 @@ fn autostart_exe_prefers_installed_binary_over_cargo_output() {
     assert_eq!(preferred_autostart_exe(Some(dev), &[missing.as_path()]), dev.to_str().unwrap());
     assert_eq!(preferred_autostart_exe(None, &[missing.as_path()]), "mskey-linux");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_word_being_typed_is_left_for_ibus_to_commit() {
+    for leave in [IbusSession::focus_out, IbusSession::reset, |s: &mut IbusSession| s.focus_in("editor")] {
+        let mut sess = IbusSession::new(Config::default());
+        for ch in "vieetj".chars() {
+            sess.process_key(ch as u32, 0, 0);
+        }
+        assert_eq!(sess.preedit, "việt");
+        assert!(!leave(&mut sess).iter().any(|op| matches!(op, IbusOp::CommitText(_))));
+        assert!(sess.preedit.is_empty());
+        assert_eq!(sess.engine.current_word(), "");
+    }
+}
+
+#[test]
+fn a_held_switch_hotkey_toggles_once() {
+    let mut sess = IbusSession::new(Config {
+        switch_preset: SwitchPreset::CtrlSpace,
+        ..Config::default()
+    });
+    let ctrl = 1 << 2;
+    let release = 1 << 30;
+    for _ in 0..4 {
+        assert!(sess.process_key(0x20, 57, ctrl).handled);
+        assert!(!sess.engine.config().vietnamese_enabled);
+    }
+    sess.process_key(0x20, 57, ctrl | release);
+    sess.process_key(0x20, 57, ctrl);
+    assert!(sess.engine.config().vietnamese_enabled);
+}
+
+#[test]
+fn choosing_a_shared_config_never_loses_either_side() {
+    let dir = std::env::temp_dir().join(format!("mskey-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (primary, shared) = (dir.join("config.json"), dir.join("shared.json"));
+    let entry = |s: &str| MacroEntry { shortcut: s.into(), expansion: "x".into(), enabled: true };
+    let names = |cfg: &Config| cfg.macros.iter().map(|m| m.shortcut.clone()).collect::<Vec<_>>();
+    let other = Config { macros: vec![entry("vn")], ..Config::default() };
+    std::fs::write(&shared, other.to_json_pretty().unwrap()).unwrap();
+    let local = Config { macros: vec![entry("hn")], ..Config::default() };
+    save_config_at(&primary, &local);
+
+    let adopted = adopt_sync_file(&local, &shared.to_string_lossy()).unwrap();
+    assert_eq!(names(&adopted), ["vn", "hn"]);
+    save_config_at(&primary, &adopted);
+    assert_eq!(names(&import_config_json(&shared).unwrap()), ["vn", "hn"]);
+
+    std::fs::write(&shared, "not a config").unwrap();
+    assert!(adopt_sync_file(&local, &shared.to_string_lossy()).is_err());
+    save_config_at(&primary, &adopted);
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "not a config");
+
+    std::fs::write(&primary, r#"{"charset":"Future","macros":[{"shortcut":"vn","expansion":"x"}]}"#).unwrap();
+    assert_eq!(names(&load_config_at(&primary)), ["vn"]);
+    let copies = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".unreadable-"))
+        .count();
+    assert_eq!(copies, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

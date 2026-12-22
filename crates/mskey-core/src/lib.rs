@@ -1,4 +1,5 @@
 pub mod config;
+mod config_store;
 pub mod converter;
 pub mod converter_extra;
 pub mod dict;

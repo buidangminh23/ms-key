@@ -676,7 +676,13 @@ fn check_hotkey_decision(
         return Some(KeyDecision::Pass);
     }
     if !is_down {
+        if st.hotkey_down.is_some_and(|(held, _)| held == vk) {
+            st.hotkey_down = None;
+        }
         return Some(KeyDecision::Pass);
+    }
+    if is_hotkey_repeat(st, vk, Instant::now()) {
+        return Some(KeyDecision::Consume);
     }
     let ctrl_space = cfg.switch_preset == SwitchPreset::CtrlSpace
         && st.ctrl_down
@@ -706,6 +712,7 @@ fn check_hotkey_decision(
             vk as u32,
         );
     if alt_z || custom_sw {
+        st.hotkey_down = Some((vk, Instant::now()));
         trigger_ve_toggle(st, !cfg.vietnamese_enabled, fx);
         return Some(KeyDecision::Consume);
     }
@@ -717,6 +724,7 @@ fn check_hotkey_decision(
         st.win_down,
         vk as u32,
     ) {
+        st.hotkey_down = Some((vk, Instant::now()));
         fx.notify_hwnd = st.main_window();
         fx.post_convert_clipboard = true;
         fx.should_beep = cfg.beep_on_switch;
@@ -738,6 +746,7 @@ fn check_hotkey_decision(
             &st.fg_class,
             &st.fg_process,
         ) {
+            st.hotkey_down = Some((vk, Instant::now()));
             return Some(KeyDecision::Inject(payload));
         }
         return Some(KeyDecision::Pass);
@@ -750,6 +759,7 @@ fn check_hotkey_decision(
         st.win_down,
         vk as u32,
     ) {
+        st.hotkey_down = Some((vk, Instant::now()));
         fx.notify_hwnd = st.main_window();
         fx.post_convert_selection = Some(st.fg_hwnd);
         return Some(KeyDecision::Consume);
@@ -873,6 +883,18 @@ fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HW
     )
 }
 
+const HOTKEY_REPEAT_WINDOW: Duration = Duration::from_millis(1100);
+
+fn is_hotkey_repeat(st: &mut AppState, vk: u16, now: Instant) -> bool {
+    match &mut st.hotkey_down {
+        Some((held, at)) if *held == vk && now.duration_since(*at) <= HOTKEY_REPEAT_WINDOW => {
+            *at = now;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecision {
     let fg_now = unsafe { GetForegroundWindow() } as usize;
     if crate::ui_popup::is_popup_hwnd(fg_now) {
@@ -889,7 +911,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
     let decision = with_state(|st| {
         let hold_key = st.engine.config().hold_english_key;
         update_modifier_flags(st, hold_key, vk, is_down);
-        if crate::ui_extras::is_typing_preview(fg_now) {
+        if crate::ui_extras::is_typing_preview(fg_now) || st.keyboard_relayed {
             st.ctrl_shift = CtrlShiftTap::Idle;
             if vk == VK_CAPITAL {
                 if is_down && !st.caps_key_down {
@@ -1196,6 +1218,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_held_hotkey_switches_once_until_released() {
+        let mut st = AppState::new(Config {
+            switch_preset: SwitchPreset::AltZ,
+            ..Config::default()
+        });
+        let z = b'Z' as u16;
+        st.alt_down = true;
+        let mut press = |down: bool| {
+            let mut fx = KeySideEffects::new();
+            check_hotkey_decision(&mut st, z, down, !down, &mut fx);
+            fx.should_save
+        };
+        assert!(press(true));
+        assert!(!press(true));
+        assert!(!press(true));
+        assert!(!press(false));
+        assert!(press(true));
+        assert!(st.effective_vietnamese());
+
+        let later = Instant::now() + HOTKEY_REPEAT_WINDOW + Duration::from_millis(1);
+        assert!(!is_hotkey_repeat(&mut st, z, later));
     }
 
     fn traced_key(scan: u32) -> KBDLLHOOKSTRUCT {

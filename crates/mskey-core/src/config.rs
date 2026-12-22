@@ -124,6 +124,7 @@ impl Default for ConfigProfile {
 pub struct MacroEntry {
     pub shortcut: String,
     pub expansion: String,
+    #[serde(default = "crate::config_store::macro_enabled_by_default")]
     pub enabled: bool,
 }
 
@@ -464,12 +465,15 @@ impl Config {
     pub fn import_evkey_tree(content: &str) -> Self {
         let mut config = Self::default();
         let mut section = "";
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(name) = line.strip_suffix('{') {
+            if let Some(name) = line.strip_suffix('{')
+                && !name.contains([':', '='])
+            {
                 section = name.trim();
                 continue;
             }

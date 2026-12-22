@@ -2,6 +2,19 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Keyboard sharing (Deskflow, Synergy, Barrier, Input Leap):** on the Windows computer that owns the keyboard, MS Key now leaves keys alone while they are being sent to another computer. Before, if MS Key had started after the sharing app, both computers could compose the same word.
+- Holding a hotkey no longer switches Vietnamese and English back and forth, or repeats a conversion. This includes keys arriving through a sharing app, which do not carry a repeat flag. On Windows, Ctrl + Space already behaved this way.
+- On macOS, a word is kept when the app reports a new focused element while the same text is still in front of the caret. Before, the word was forgotten halfway, so doubling a letter to cancel an accent left both letters.
+- Choosing a sync file that already holds settings now loads it and adds this computer's own macros, dictionary words and profiles. Before, the file was overwritten. A file that is not an MS Key configuration is left untouched.
+- Saving on one computer writes only what changed there, so macros added on another computer stay in the shared file.
+- A configuration with a value this version does not know loses only that value. The original file is kept next to it as `config.json.unreadable-….bak`.
+- "Khôi phục mặc định" and EVKey import keep your macros, dictionary and profiles. EVKey import also accepts a byte order mark and expansions that end with `{`.
+- On Linux (IBus), switching windows in the middle of a word keeps the word.
+
 ## [0.2.22] - 2026-12-19
 
 ### Fixed

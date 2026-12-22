@@ -9,7 +9,9 @@ use std::thread;
 
 use mskey_core::{Config, HotkeyCombo, SwitchPreset};
 
-use crate::config_store::{config_dir, load_config, save_config, sync_linux_autostart};
+use crate::config_store::{
+    adopt_sync_file, config_dir, load_config, save_config, sync_linux_autostart,
+};
 use crate::gio_ffi::{cstr, g_idle_add, gdk_beep};
 use crate::gtk_dialogs::{
     capture_hotkey_dialog, pick_and_import_evkey_tree, pick_sync_file_path, show_converter_dialog,
@@ -18,7 +20,7 @@ use crate::gtk_dialogs_edit::{show_custom_keymap_dialog, show_macro_dialog};
 use crate::gtk_extras::{show_extras_dialog, show_sandbox_dialog, show_user_dict_dialog};
 use crate::gtk_ffi::{
     GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER, GTK_WIN_POS_CENTER, GTK_WINDOW_TOPLEVEL, GtkAllocation,
-    GtkWidget, connect_signal, gtk_button_set_label, gtk_container_add, gtk_container_set_border_width, gtk_init_check,
+    GtkWidget, GtkWindow, connect_signal, gtk_button_set_label, gtk_container_add, gtk_container_set_border_width, gtk_init_check,
     gtk_main, gtk_main_quit, gtk_notebook_append_page, gtk_notebook_new, gtk_scrolled_window_new,
     gtk_scrolled_window_set_overlay_scrolling, gtk_scrolled_window_set_policy, gtk_widget_destroy, gtk_widget_get_allocation,
     gtk_widget_set_sensitive, gtk_widget_show_all, gtk_window_new, gtk_window_set_default_size,
@@ -259,16 +261,43 @@ fn read_widgets_to_config() -> Option<mskey_core::ThemeMode> {
     if SYNCING.with(|s| s.get()) {
         return None;
     }
-    UI.with(|cell| {
+    let mut sync_file = None;
+    let changed = UI.with(|cell| {
         let mut b = cell.borrow_mut();
         let st = b.as_mut()?;
         if st.syncing {
             return None;
         }
+        let previous = st.cfg.sync_config_path.clone();
         let changed = st.read_to_config();
+        if st.cfg.sync_config_path != previous {
+            let chosen = std::mem::replace(&mut st.cfg.sync_config_path, previous);
+            sync_file = Some((st.win, use_sync_file(&mut st.cfg, &chosen)));
+        }
         save_config(&st.cfg);
         changed
-    })
+    });
+    if let Some((win, outcome)) = sync_file {
+        finish_sync_file_choice(win, outcome);
+    }
+    changed
+}
+
+fn use_sync_file(cfg: &mut Config, path: &str) -> Result<(), String> {
+    *cfg = adopt_sync_file(cfg, path)?;
+    save_config(cfg);
+    Ok(())
+}
+
+fn finish_sync_file_choice(win: *mut GtkWindow, outcome: Result<(), String>) {
+    sync_widgets_from_config();
+    if let Err(reason) = outcome {
+        show_info_modal(
+            win,
+            "MS Key",
+            &format!("Không dùng được tệp đồng bộ, tệp được giữ nguyên. {reason}"),
+        );
+    }
 }
 
 unsafe extern "C" fn on_widget_changed(_: *mut GtkWidget, _: *mut c_void) {
@@ -480,13 +509,12 @@ unsafe extern "C" fn on_sync_pick(_: *mut GtkWidget, _: *mut c_void) {
     if let Some((win, cur)) = pair
         && let Some(path) = pick_sync_file_path(win, &cur)
     {
-        UI.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                st.cfg.sync_config_path = path;
-                save_config(&st.cfg);
-            }
+        let outcome = UI.with(|c| {
+            c.borrow_mut()
+                .as_mut()
+                .map_or(Ok(()), |st| use_sync_file(&mut st.cfg, &path))
         });
-        sync_widgets_from_config();
+        finish_sync_file_choice(win, outcome);
     }
 }
 
@@ -626,7 +654,13 @@ unsafe extern "C" fn on_check_update(_: *mut GtkWidget, _: *mut c_void) {
 
 unsafe extern "C" fn on_import_tree(_: *mut GtkWidget, _: *mut c_void) {
     let win = UI.with(|c| c.borrow().as_ref().map(|s| s.win).unwrap_or(ptr::null_mut()));
-    if let Some(cfg) = pick_and_import_evkey_tree(win) {
+    if let Some(mut cfg) = pick_and_import_evkey_tree(win) {
+        UI.with(|c| {
+            if let Some(st) = c.borrow().as_ref() {
+                cfg.keep_user_data_from(&st.cfg);
+                cfg.sync_config_path = st.cfg.sync_config_path.clone();
+            }
+        });
         save_config(&cfg);
         apply_gtk_theme(cfg.theme);
         UI.with(|c| {
@@ -645,7 +679,12 @@ unsafe extern "C" fn on_open_dir(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_reset_default(_: *mut GtkWidget, _: *mut c_void) {
-    let def = Config::default();
+    let mut def = Config::default();
+    UI.with(|c| {
+        if let Some(st) = c.borrow().as_ref() {
+            def.keep_user_data_from(&st.cfg);
+        }
+    });
     save_config(&def);
     sync_linux_autostart(def.auto_start);
     apply_gtk_theme(def.theme);

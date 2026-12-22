@@ -313,6 +313,34 @@ public final class RustEngine: @unchecked Sendable {
         }
     }
 
+    private static func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let ptr else { return nil }
+        defer { mskey_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
+    static func decodeConfig(_ json: String?) -> MSKeyConfig? {
+        json.flatMap { try? JSONDecoder().decode(MSKeyConfig.self, from: Data($0.utf8)) }
+    }
+
+    static func encodeConfig(_ config: MSKeyConfig) -> String? {
+        (try? JSONEncoder().encode(config)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func loadConfig(_ rawText: String) -> MSKeyConfig? {
+        decodeConfig(takeString(mskey_load_config_json(rawText)))
+    }
+
+    static func keepUserData(in config: MSKeyConfig, from previous: MSKeyConfig) -> MSKeyConfig {
+        guard let current = encodeConfig(config), let old = encodeConfig(previous) else { return config }
+        return decodeConfig(takeString(mskey_keep_user_data(current, old))) ?? config
+    }
+
+    static func syncFileUpdate(config: MSKeyConfig, previousLocal: String?, syncFile: String?) -> String? {
+        guard let current = encodeConfig(config) else { return nil }
+        return takeString(mskey_sync_file_update(current, previousLocal, syncFile))
+    }
+
     public static func importEVKeyTree(_ rawText: String) -> MSKeyConfig? {
         rawText.withCString { ptr in
             guard let jsonPtr = mskey_import_evkey_tree(ptr) else { return nil }

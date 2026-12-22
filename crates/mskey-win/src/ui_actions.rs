@@ -31,7 +31,12 @@ pub fn import_evkey_tree_via_dialog(hwnd: HWND) {
         let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
         let path = String::from_utf16_lossy(&file_buf[..len]);
         if let Ok(raw) = fs::read_to_string(&path) {
-            let imported = Config::import_evkey_tree(&raw);
+            let mut imported = Config::import_evkey_tree(&raw);
+            with_state(|st| {
+                let current = st.engine.config();
+                imported.keep_user_data_from(current);
+                imported.sync_config_path = current.sync_config_path.clone();
+            });
             save_config(&imported);
             with_state(|st| {
                 st.engine.update_config(imported);

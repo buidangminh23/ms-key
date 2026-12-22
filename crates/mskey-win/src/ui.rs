@@ -499,13 +499,7 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
             let current = with_state(|st| st.engine.config().sync_config_path.clone());
             if let Some(path) = crate::platform_extra::browse_sync_file_dialog(hwnd, &current) {
                 let path_str = path.to_string_lossy().to_string();
-                with_state(|st| {
-                    let mut cfg = st.engine.config().clone();
-                    cfg.sync_config_path = path_str;
-                    save_config(&cfg);
-                    st.engine.update_config(cfg);
-                });
-                refresh_ui_and_tray(hwnd);
+                use_sync_file(hwnd, &path_str);
             }
         }
         crate::tray::ID_TRAY_QUICK_TELEX | crate::tray::ID_TRAY_SHOW_OSD => {
@@ -540,7 +534,8 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
             }
         }
         IDC_BTN_DEFAULT => {
-            let def = Config::default();
+            let mut def = Config::default();
+            with_state(|st| def.keep_user_data_from(st.engine.config()));
             sync_startup_setting_in_background(def.auto_start, def.run_as_admin);
             save_config(&def);
             let eff = with_state(|st| {
@@ -553,11 +548,11 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
         }
         IDC_BTN_SAVE => {
             let sync_txt = with_main_data(|d| read_window_text(d.ctrls.edit_sync_path));
+            if let Some(txt) = sync_txt {
+                use_sync_file(hwnd, txt.trim());
+            }
             let (cfg, eff) = with_state(|st| {
-                let mut c = st.engine.config().clone();
-                if let Some(txt) = sync_txt {
-                    c.sync_config_path = txt.trim().to_string();
-                }
+                let c = st.engine.config().clone();
                 save_config(&c);
                 let eff = st.effective_vietnamese();
                 st.engine.update_config(c.clone());
@@ -571,6 +566,31 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
         ID_TRAY_PROFILE_BASE..=ID_TRAY_PROFILE_MAX => apply_profile_by_index(hwnd, id - ID_TRAY_PROFILE_BASE),
         _ => handle_control_change(hwnd, id, code),
     }
+}
+
+fn use_sync_file(hwnd: HWND, path: &str) {
+    let current = with_state(|st| st.engine.config().clone());
+    if current.sync_config_path == path {
+        return;
+    }
+    match crate::platform::adopt_sync_file(&current, path) {
+        Ok(cfg) => {
+            save_config(&cfg);
+            let eff = with_state(|st| {
+                st.engine.update_config(cfg);
+                st.effective_vietnamese()
+            });
+            rebuild_theme_resources(hwnd);
+            crate::ui_osd::update_caret_osd(eff);
+        }
+        Err(reason) => {
+            if let Some(edit) = with_main_data(|d| d.ctrls.edit_sync_path) {
+                crate::dialog_helpers::write_window_text(edit, &current.sync_config_path);
+            }
+            crate::trace_win::warn(hwnd, &format!("Không dùng được tệp đồng bộ, tệp được giữ nguyên.\n\n{reason}"));
+        }
+    }
+    refresh_ui_and_tray(hwnd);
 }
 
 fn apply_profile_by_index(hwnd: HWND, idx: usize) {
@@ -664,21 +684,7 @@ fn handle_control_change(hwnd: HWND, id: usize, code: usize) {
         let Some(txt) = with_main_data(|d| read_window_text(d.ctrls.edit_sync_path)) else {
             return;
         };
-        let trimmed = txt.trim().to_string();
-        let changed = with_state(|st| {
-            let mut cfg = st.engine.config().clone();
-            if cfg.sync_config_path != trimmed {
-                cfg.sync_config_path = trimmed;
-                save_config(&cfg);
-                st.engine.update_config(cfg);
-                true
-            } else {
-                false
-            }
-        });
-        if changed {
-            refresh_ui_and_tray(hwnd);
-        }
+        use_sync_file(hwnd, txt.trim());
         return;
     }
     let combo_sel = if code == CBN_SELCHANGE {

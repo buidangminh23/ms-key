@@ -174,19 +174,51 @@ fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn read_config_or_set_aside(path: &Path) -> Option<Config> {
+    let bytes = fs::read(path).ok()?;
+    let loaded = Config::load_json(&String::from_utf8_lossy(&bytes));
+    if !bytes.is_empty() && !matches!(loaded, Some((_, false))) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(format!(".unreadable-{stamp}.bak"));
+        let _ = fs::write(PathBuf::from(copy), &bytes);
+    }
+    loaded.map(|(config, _)| config)
+}
+
+pub fn adopt_sync_file(current: &Config, path: &str) -> Result<Config, String> {
+    let mut next = current.clone();
+    if !path.is_empty() {
+        match fs::read(path) {
+            Ok(bytes) => {
+                let raw = String::from_utf8_lossy(&bytes);
+                if !raw.trim().is_empty() {
+                    let (shared, _) = Config::load_json(&raw)
+                        .ok_or_else(|| "Tệp này không phải cấu hình MS Key.".to_string())?;
+                    next = shared;
+                    next.keep_user_data_from(current);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    next.sync_config_path = path.to_string();
+    Ok(next)
+}
+
 pub fn load_config() -> Config {
     let path = config_file_path();
-    let local = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| Config::from_json_str(&raw).ok())
-        .unwrap_or_default();
+    let local = read_config_or_set_aside(&path).unwrap_or_default();
 
     let sync_str = local.sync_config_path.trim().to_string();
     if !sync_str.is_empty() {
         let sync_path = PathBuf::from(&sync_str);
         if sync_path != path
             && let Ok(raw) = fs::read_to_string(&sync_path)
-            && let Ok(mut synced) = Config::from_json_str(&raw)
+            && let Some((mut synced, _)) = Config::load_json(&raw)
         {
             let local_t = file_mtime(&path);
             let sync_t = file_mtime(&sync_path);
@@ -218,6 +250,7 @@ pub fn save_config(cfg: &Config) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let previous_local = fs::read_to_string(&path).ok();
     write_file_atomically(&path, json.as_bytes());
 
     let sync_str = cfg.sync_config_path.trim();
@@ -227,7 +260,14 @@ pub fn save_config(cfg: &Config) {
             if let Some(parent) = sync_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            write_file_atomically(&sync_path, json.as_bytes());
+            let shared = match fs::read(&sync_path) {
+                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return,
+            };
+            if let Some(update) = cfg.sync_file_update(previous_local.as_deref(), shared.as_deref()) {
+                write_file_atomically(&sync_path, update.as_bytes());
+            }
         }
     }
 }

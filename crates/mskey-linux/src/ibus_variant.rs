@@ -140,6 +140,8 @@ pub fn emit_commit_text(conn: *mut GDBusConnection, path: &str, text: &str) {
     }
 }
 
+const IBUS_ENGINE_PREEDIT_COMMIT: u32 = 1;
+
 pub fn emit_preedit(conn: *mut GDBusConnection, path: &str, text: &str) {
     let char_len = text.chars().count() as u32;
     unsafe {
@@ -148,7 +150,7 @@ pub fn emit_preedit(conn: *mut GDBusConnection, path: &str, text: &str) {
             vt,
             g_variant_new_uint32(char_len),
             g_variant_new_boolean(1),
-            g_variant_new_uint32(0),
+            g_variant_new_uint32(IBUS_ENGINE_PREEDIT_COMMIT),
         ];
         let tuple = g_variant_new_tuple(args.as_ptr(), 4);
         emit_signal(conn, path, "UpdatePreeditText", tuple);

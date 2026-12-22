@@ -21,6 +21,7 @@ public final class EventTapManager: @unchecked Sendable {
     private var effectiveVE: Bool
     private var hotkeys = MacHotkeyTracker()
     private var heldKeys = MacHeldKeys()
+    private var hotkeyRepeat = HotkeyRepeatGuard()
     private var activeApp = ""
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -241,8 +242,23 @@ public final class EventTapManager: @unchecked Sendable {
         lock.unlock()
     }
 
-    func updateTypingFocus(_ focus: MacTypingFocus?, targetChanged: Bool) {
+    var isComposingWord: Bool {
         lock.lock()
+        defer { lock.unlock() }
+        return bufferActive
+    }
+
+    static func continuesWord(_ composing: String, wordBeforeCaret: String?) -> Bool {
+        guard let wordBeforeCaret, !wordBeforeCaret.isEmpty else { return false }
+        return composing == wordBeforeCaret || (wordBeforeCaret.count > 1 && composing.hasPrefix(wordBeforeCaret))
+    }
+
+    func updateTypingFocus(_ focus: MacTypingFocus?, targetChanged reportedChange: Bool, wordBeforeCaret: String? = nil) {
+        lock.lock()
+        let keepsWord = reportedChange && bufferActive && focus?.secureField == false
+            && focus?.pid == typingFocus?.pid
+            && Self.continuesWord(rust.currentWord(), wordBeforeCaret: wordBeforeCaret)
+        let targetChanged = reportedChange && !keepsWord
         if TypingTrace.isEnabled, targetChanged || typingFocus != focus {
             let changed = targetChanged ? 1 : 0
             if let focus {
@@ -443,6 +459,7 @@ public final class EventTapManager: @unchecked Sendable {
             let code = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
             if type == .keyDown && handleKeyDown(event, proxy: proxy) == nil { return nil }
             lock.lock()
+            if type == .keyUp { hotkeyRepeat.release(UInt16(code)) }
             heldKeys.set(code, down: type == .keyDown)
             lock.unlock()
         }
@@ -521,6 +538,11 @@ public final class EventTapManager: @unchecked Sendable {
         let secureInput = IsSecureEventInputEnabled()
 
         lock.lock()
+        if hotkeyRepeat.isRepeat(keyCode) {
+            trace.route = "hotkey-repeat"
+            lock.unlock()
+            return nil
+        }
         if let holdState = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: nil) {
             rust.setTemporaryEnglish(holdState)
             trace.hold = holdState
@@ -544,6 +566,7 @@ public final class EventTapManager: @unchecked Sendable {
             undoHotkey: config.undoLastWordHotkey,
             convertSelectionHotkey: config.convertSelectionHotkey
         )
+        if sig == .toggleVE || sig == .convertClipboard { hotkeyRepeat.hold(keyCode) }
         if sig == .toggleVE {
             trace.route = "toggle-ve"
             let uiSync = toggleVEInsideLock()
@@ -575,6 +598,7 @@ public final class EventTapManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         if sig == .convertSelection {
+            hotkeyRepeat.hold(keyCode)
             trace.route = "convert-selection"
             rust.resetAll()
             markBufferInactive("convert-selection")
@@ -594,6 +618,7 @@ public final class EventTapManager: @unchecked Sendable {
                 traceEngine("undo", before: undoBefore, act: undoAct)
             }
             if undoAct.replace {
+                hotkeyRepeat.hold(keyCode)
                 markBufferInactive("undo")
                 let undoOpts = makeSendOptionsInsideLock(activeApp: activeApp)
                 lock.unlock()

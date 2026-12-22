@@ -436,6 +436,53 @@ final class MSKeyMacTests: XCTestCase {
         XCTAssertEqual(MacConfigStore.parseUserDictText(formattedDict), ["Swinburne", "Anthropic"])
     }
 
+    func testUserDataSurvivesSharedFilesAndUnreadableConfig() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mskey-data-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let shared = dir.appendingPathComponent("shared.json")
+        let localFile = dir.appendingPathComponent("config.json")
+
+        var other = MSKeyConfig()
+        other.macros = [MacroItem(shortcut: "vn", expansion: "Việt Nam", enabled: true)]
+        other.syncConfigPath = "/other/machine.json"
+        try JSONEncoder().encode(other).write(to: shared)
+        var local = MSKeyConfig()
+        local.macros = [MacroItem(shortcut: "hn", expansion: "Hà Nội", enabled: true)]
+        MacConfigStore.save(local, to: localFile)
+
+        let adopted = try XCTUnwrap(MacConfigStore.adoptSyncFile(at: shared, current: local))
+        XCTAssertEqual(adopted.macros.map(\.shortcut), ["vn", "hn"])
+        XCTAssertEqual(adopted.syncConfigPath, shared.path)
+        MacConfigStore.save(adopted, to: localFile)
+
+        var newer = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
+        XCTAssertEqual(newer.macros.map(\.shortcut), ["vn", "hn"])
+        newer.macros.append(MacroItem(shortcut: "sg", expansion: "Sài Gòn", enabled: true))
+        try JSONEncoder().encode(newer).write(to: shared)
+        var stale = adopted
+        stale.vietnamese_enabled = false
+        MacConfigStore.save(stale, to: localFile)
+        let merged = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
+        XCTAssertEqual(merged.macros.map(\.shortcut), ["vn", "hn", "sg"])
+        XCTAssertFalse(merged.vietnamese_enabled)
+
+        let notes = dir.appendingPathComponent("notes.json")
+        try Data("not a config".utf8).write(to: notes)
+        XCTAssertNil(MacConfigStore.adoptSyncFile(at: notes, current: local))
+        var pointed = local
+        pointed.syncConfigPath = notes.path
+        MacConfigStore.save(pointed, to: localFile)
+        XCTAssertEqual(try String(contentsOf: notes, encoding: .utf8), "not a config")
+
+        let raw = #"{"charset":"FromTheFuture","macros":[{"shortcut":"vn","expansion":"Việt Nam","enabled":true}]}"#
+        try Data(raw.utf8).write(to: localFile)
+        XCTAssertEqual(MacConfigStore.load(from: localFile).macros.map(\.shortcut), ["vn"])
+        let copies = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.contains(".unreadable-") }
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent(copies[0]), encoding: .utf8), raw)
+    }
+
     func testNewRustBridgeFeatureAPIs() throws {
         XCTAssertEqual(RustEngine.normalizeToneStyle("hòa khóa", modernTone: true), "hoà khoá")
         XCTAssertEqual(RustEngine.normalizeToneStyle("hoà khoá", modernTone: false), "hòa khóa")

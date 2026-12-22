@@ -172,6 +172,8 @@ final class MacTypingFocusMonitor {
             return
         }
         ready = nextFocus != nil
-        tap.updateTypingFocus(nextFocus, targetChanged: targetChanged)
+        let word = targetChanged && nextFocus?.secureField == false && tap.isComposingWord
+            ? MacAppDetector.surroundingWordBeforeCaret() : nil
+        tap.updateTypingFocus(nextFocus, targetChanged: targetChanged, wordBeforeCaret: word)
     }
 }

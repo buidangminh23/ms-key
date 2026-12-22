@@ -281,9 +281,18 @@ impl IbusSession {
         if self.uses_preedit_mode() { "preedit" } else { "direct" }
     }
 
+    fn leave_preedit_to_client(&mut self) -> Vec<IbusOp> {
+        if self.preedit.is_empty() {
+            return Vec::new();
+        }
+        let committed = vec![IbusOp::CommitText(std::mem::take(&mut self.preedit))];
+        self.trace_flushed_ops(&committed);
+        committed
+    }
+
     pub fn focus_in(&mut self, app_name: &str) -> Vec<IbusOp> {
         let mut ops = Vec::new();
-        self.flush_preedit(&mut ops);
+        self.leave_preedit_to_client();
         self.engine.reset_all();
         self.engine.set_temporary_english(false);
         self.hotkeys.reset();
@@ -317,15 +326,15 @@ impl IbusSession {
             return Vec::new();
         }
         let dropped = self.traced_word();
-        let mut ops = Vec::new();
-        self.flush_preedit(&mut ops);
+        let ops = Vec::new();
+        let committed = self.leave_preedit_to_client();
         self.engine.reset_word();
         self.engine.set_temporary_english(false);
         self.hotkeys.reset();
         self.hold_english_active = false;
         self.hydrated_surrounding_len = 0;
         self.caret_left_typed_word();
-        self.record_self_surrounding_edits(&ops);
+        self.record_self_surrounding_edits(&committed);
         match dropped {
             Some(word) => trace_event!("reset", "src=ibus -> honoured w={}", Word(&word)),
             None => trace_event!("reset", "src=ibus -> honoured"),
@@ -335,15 +344,15 @@ impl IbusSession {
     }
 
     pub fn focus_out(&mut self) -> Vec<IbusOp> {
-        let mut ops = Vec::new();
-        self.flush_preedit(&mut ops);
+        let ops = Vec::new();
+        let committed = self.leave_preedit_to_client();
         self.engine.reset_all();
         self.engine.set_temporary_english(false);
         self.hotkeys.reset();
         self.hold_english_active = false;
         self.hydrated_surrounding_len = 0;
         self.caret_left_typed_word();
-        self.record_self_surrounding_edits(&ops);
+        self.record_self_surrounding_edits(&committed);
         trace_event!("focus", "out");
         self.trace_flushed_ops(&ops);
         ops
@@ -614,6 +623,9 @@ impl IbusSession {
             }
             HotkeySignal::UndoLastWord => {
                 return self.process_undo_last_word(keycode, state);
+            }
+            HotkeySignal::Repeat => {
+                return IbusProcessResult { handled: true, ops: Vec::new() };
             }
             HotkeySignal::None => {}
         }

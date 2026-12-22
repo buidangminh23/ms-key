@@ -22,6 +22,13 @@ void mskey_destroy(MsKeyHandle *handle);
 char *mskey_default_config_json(void);
 char *mskey_get_config_json(MsKeyHandle *handle);
 bool mskey_set_config_json(MsKeyHandle *handle, const char *config_json);
+char *mskey_load_config_json(const char *raw_json);
+char *mskey_keep_user_data(const char *config_json, const char *previous_json);
+char *mskey_sync_file_update(
+    const char *config_json,
+    const char *previous_local_json,
+    const char *sync_file_json
+);
 char *mskey_import_evkey_tree(const char *tree_text);
 
 void mskey_set_enabled(MsKeyHandle *handle, bool enabled);

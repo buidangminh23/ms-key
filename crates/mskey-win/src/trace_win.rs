@@ -109,6 +109,12 @@ fn message(owner: HWND, body: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), flags) }
 }
 
+pub fn warn(owner: HWND, body: &str) {
+    let title = to_wide("MS Key");
+    let body = to_wide(body);
+    unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+}
+
 fn reveal(path: &Path) {
     let verb = to_wide("open");
     let explorer = to_wide("explorer.exe");
