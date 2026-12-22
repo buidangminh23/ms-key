@@ -2,7 +2,7 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.23] - 2026-12-22
 
 ### Fixed
 
@@ -14,6 +14,18 @@ All notable changes to MS Key are documented here. The format follows [Keep a Ch
 - A configuration with a value this version does not know loses only that value. The original file is kept next to it as `config.json.unreadable-….bak`.
 - "Khôi phục mặc định" and EVKey import keep your macros, dictionary and profiles. EVKey import also accepts a byte order mark and expansions that end with `{`.
 - On Linux (IBus), switching windows in the middle of a word keeps the word.
+
+### Verification
+
+- Automated tests on Windows, macOS and Linux cover relayed keyboards, held hotkeys, shared settings files, damaged configurations and focus changes.
+- To check a shared keyboard: start Deskflow, restart MS Key on the computer that owns the keyboard, move the pointer to the other computer and type `tieesng Vieejt`. The result is `tiếng Việt`.
+- These fixes were tested with simulated input, not with a live Deskflow session or a live IBus desktop. A keyboard that physically sends one press twice is not filtered.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.23/install-macos.sh | bash
+```
 
 ## [0.2.22] - 2026-12-19
 
