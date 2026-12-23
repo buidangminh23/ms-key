@@ -2,6 +2,27 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.24] - 2026-12-23
+
+### Fixed
+
+- **Vietnamese letters lost when typing on another computer through Deskflow, Synergy, Barrier or Input Leap:** the Windows computer that owns the keyboard kept composing words meant for the other computer. It held back the accent keys and sent replacement characters that the sharing app could not pass on. The fix in 0.2.23 did not work with a real Deskflow session, because it waited for Deskflow to become the foreground window and Windows often refuses that.
+- MS Key now checks, on every key, whether the sharing app is showing the window it uses while the pointer is on another computer. While it is, every key passes through untouched. Typing on this computer resumes with a fresh word as soon as the pointer returns.
+- A Windows computer that only receives the shared keyboard is not affected and keeps composing words typed on its own keyboard.
+
+### Verification
+
+- A new automated test shows the sharing window without giving it the foreground, as Deskflow does. It fails on 0.2.23 and passes on this version.
+- The detection was run on a Windows PC with a live Deskflow 1.27.0 session and compared with Deskflow's own log.
+- Synergy, Barrier and Input Leap are recognised by the window names in their code and were not run live.
+- macOS and Linux have no typing changes in this version.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.2.24/install-macos.sh | bash
+```
+
 ## [0.2.23] - 2026-12-22
 
 ### Fixed
