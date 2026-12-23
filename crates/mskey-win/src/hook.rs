@@ -148,6 +148,17 @@ fn refresh_foreground() {
     }
 }
 
+fn refresh_keyboard_relay() {
+    let relayed = crate::keyboard_relay::keyboard_controls_another_computer();
+    if !with_state(|st| st.update_keyboard_relayed(relayed)) {
+        return;
+    }
+    mskey_core::trace_event!("relay", "on={}", u8::from(relayed));
+    if let Ok(mut caps) = CAPS_TAP.lock() {
+        caps.reset();
+    }
+}
+
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -905,6 +916,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
     if fg_now != 0 && fg_now != cached_fg {
         refresh_foreground();
     }
+    refresh_keyboard_relay();
 
     let mut fx = KeySideEffects::new();
 
@@ -1126,6 +1138,42 @@ mod tests {
         update_modifier_flags(st, HoldEnglishKey::None, vk, down);
         check_hotkey_decision(st, vk, down, !down, &mut fx);
         fx.should_save
+    }
+
+    fn letters_touched_here(keys: &str) -> usize {
+        with_state(|st| st.engine.reset_all());
+        keys.bytes()
+            .map(|key| {
+                let vk = u16::from(key.to_ascii_uppercase());
+                let down = handle_key_event(vk, 0, true, false);
+                let up = handle_key_event(vk, 0, false, true);
+                [down, up]
+                    .iter()
+                    .filter(|decision| !matches!(decision, KeyDecision::Pass))
+                    .count()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn sharing_app_that_cannot_take_the_foreground_still_gets_every_key() {
+        crate::state::init_state(Config {
+            mechanism: Mechanism::CompatibleHook,
+            ..Config::default()
+        });
+        let desk = crate::keyboard_relay::test_desk::Desk::new();
+        assert_ne!(letters_touched_here("tieesng"), 0);
+
+        desk.pointer_left();
+        assert_eq!(letters_touched_here("tieesng"), 0);
+        assert_eq!(with_state(|st| st.engine.current_word().to_string()), "");
+
+        desk.pointer_returned();
+        assert_ne!(letters_touched_here("tieesng"), 0);
+
+        desk.pointer_left();
+        desk.capture_mouse();
+        assert_ne!(letters_touched_here("vieejt"), 0);
     }
 
     #[test]

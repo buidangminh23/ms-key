@@ -68,13 +68,6 @@ fn own_process_name() -> &'static str {
     })
 }
 
-fn relays_keyboard_to_another_computer(window_class: &str) -> bool {
-    matches!(
-        window_class,
-        "DeskflowDesk" | "SynergyDesk" | "BarrierDesk" | "InputLeapDesk"
-    )
-}
-
 fn is_shell_or_own_window(class_name: &str, process: &str) -> bool {
     let own = own_process_name();
     matches!(
@@ -198,6 +191,19 @@ impl AppState {
         self.engine.set_vietnamese_enabled(enabled);
     }
 
+    pub fn update_keyboard_relayed(&mut self, relayed: bool) -> bool {
+        if relayed == self.keyboard_relayed {
+            return false;
+        }
+        self.keyboard_relayed = relayed;
+        self.ctrl_shift = Default::default();
+        self.hotkey_down = None;
+        self.hold_key_swallowed = false;
+        self.engine.set_temporary_english(false);
+        self.engine.reset_all();
+        true
+    }
+
     pub fn update_foreground(
         &mut self,
         hwnd: usize,
@@ -208,7 +214,6 @@ impl AppState {
         if hwnd != self.fg_hwnd {
             self.ctrl_shift = Default::default();
         }
-        self.keyboard_relayed = relays_keyboard_to_another_computer(&class_name);
         if is_shell_or_own_window(&class_name, &process) {
             self.fg_hwnd = hwnd;
             self.engine.reset_all();
@@ -274,10 +279,12 @@ mod tests {
     fn keys_sent_to_another_computer_are_not_composed_here() {
         let mut st = AppState::new(Config::default());
         st.engine.process_key('a');
-        st.update_foreground(9, "deskflow-core.exe".into(), "DeskflowDesk".into(), true);
-        assert!(st.keyboard_relayed);
+        assert!(st.update_keyboard_relayed(true));
         assert_eq!(st.engine.current_word(), "");
-        st.update_foreground(10, "explorer.exe".into(), "Shell_TrayWnd".into(), true);
+        st.update_foreground(10, "chrome.exe".into(), "Chrome_WidgetWin_1".into(), true);
+        assert!(st.keyboard_relayed);
+        assert!(!st.update_keyboard_relayed(true));
+        assert!(st.update_keyboard_relayed(false));
         assert!(!st.keyboard_relayed);
     }
 

@@ -9,6 +9,7 @@ mod hook;
 #[cfg(test)]
 mod hook_e2e;
 mod hook_send;
+mod keyboard_relay;
 mod platform;
 mod platform_extra;
 mod state;
