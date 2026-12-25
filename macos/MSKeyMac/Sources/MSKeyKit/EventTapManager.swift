@@ -881,10 +881,7 @@ public final class EventTapManager: @unchecked Sendable {
             lock.unlock()
             return Unmanaged.passUnretained(event)
         } else if let scalar = Self.extractScalar(from: event, keyCode: keyCode) {
-            let needsClipboard = config.macro_enabled
-                && config.macros.contains(where: { $0.enabled && $0.expansion.contains("{clipboard}") })
-                && rust.isActiveDelimiter(scalar: scalar)
-            if needsClipboard {
+            if rust.needsClipboard(for: scalar) {
                 lock.unlock()
                 let clip = runOnMainSync { NSPasteboard.general.string(forType: .string) ?? "" }
                 lock.lock()

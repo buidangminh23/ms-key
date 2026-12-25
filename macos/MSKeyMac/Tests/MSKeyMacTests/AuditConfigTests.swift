@@ -502,6 +502,8 @@ final class AuditConfigTests: XCTestCase {
         )
         let f24 = HotkeyComboModel(ctrl: false, alt: false, shift: false, key_code: 0x87)
         XCTAssertEqual(f24.displayText, "F24")
+        XCTAssertEqual(HotkeyComboModel(shift: false, key_code: 0x2D).displayText, "Ctrl + Insert")
+        XCTAssertEqual(HotkeyComboModel(shift: false, key_code: 0x5D).displayText, "Ctrl + Menu")
         XCTAssertNil(HotkeyCaptureOutcome.refusal(of: f24, for: .undoHotkey, in: config))
         XCTAssertNotNil(HotkeyCaptureOutcome.refusal(of: HotkeyComboModel(key_code: 0), for: .undoHotkey, in: config))
 
@@ -587,11 +589,87 @@ final class AuditConfigTests: XCTestCase {
         config.macros = [MacroItem(shortcut: "cb", expansion: "[{clipboard}]")]
         let engine = RustEngine()
         engine.setConfig(config)
-        XCTAssertTrue(engine.needsClipboard(for: 32, config: config))
-        XCTAssertFalse(engine.needsClipboard(for: 97, config: config))
+        func type(_ word: String) {
+            engine.resetAll()
+            for scalar in word.unicodeScalars { _ = engine.processKey(scalar: scalar.value) }
+        }
+        XCTAssertFalse(engine.needsClipboard(for: 32))
+        type("ab")
+        XCTAssertFalse(engine.needsClipboard(for: 32))
+        type("cb")
+        XCTAssertTrue(engine.needsClipboard(for: 32))
+        XCTAssertFalse(engine.needsClipboard(for: 97))
+        type("CB")
+        XCTAssertTrue(engine.needsClipboard(for: 32))
         config.macros[0].enabled = false
-        XCTAssertFalse(engine.needsClipboard(for: 32, config: config))
-        XCTAssertFalse(engine.needsClipboard(for: 32, config: nil))
+        engine.setConfig(config)
+        type("cb")
+        XCTAssertFalse(engine.needsClipboard(for: 32))
+    }
+
+    func testBackspaceStepsTheSentenceCapitalBack() {
+        var config = MSKeyConfig()
+        config.auto_capitalize_sentence = true
+        for (typed, expected) in [
+            ("abc.\u{8} xin", "abc xin"), ("abc. \u{8}com", "abc.com"),
+            ("xong. \u{8}\u{8}a", "xonga"), ("abc. \u{8} xin", "abc. Xin"), ("abc. xin", "abc. Xin"),
+        ] {
+            let engine = RustEngine()
+            engine.setConfig(config)
+            var text = String.UnicodeScalarView()
+            for scalar in typed.unicodeScalars {
+                let act = scalar == "\u{8}" ? engine.processBackspace() : engine.processKey(scalar: scalar.value)
+                if act.replace {
+                    text.removeLast(act.backspaces)
+                    text.append(contentsOf: act.text.unicodeScalars)
+                } else if scalar == "\u{8}" {
+                    text.removeLast()
+                } else {
+                    text.append(scalar)
+                }
+            }
+            XCTAssertEqual(String(text), expected)
+        }
+    }
+
+    func testMacroLookupPrefersTheExactShortcut() {
+        var macros = [macro("VN"), macro("vn"), macro("Đc")]
+        XCTAssertEqual(MacroItem.findTyped("vn", in: macros), 1)
+        XCTAssertEqual(MacroItem.findTyped("Vn", in: macros), 0)
+        XCTAssertEqual(MacroItem.findTyped("đC", in: macros), 2)
+        XCTAssertNil(MacroItem.findTyped("dc", in: macros))
+
+        macros[2].enabled = false
+        XCTAssertNil(MacroItem.store(shortcut: "ĐC", expansion: "được", in: &macros))
+        XCTAssertEqual(macros[2], MacroItem(shortcut: "Đc", expansion: "được", enabled: true))
+        XCTAssertEqual(macros.count, 3)
+    }
+
+    func testMacroShortcutsWithAWordDelimiterAreRefused() throws {
+        var macros = [macro("old name")]
+        for (shortcut, shown) in [("a@b", "“@”"), ("a b", "khoảng trắng"), ("v.n", "“.”")] {
+            let reason = try XCTUnwrap(MacroItem.store(shortcut: shortcut, expansion: "x", in: &macros))
+            XCTAssertTrue(reason.hasPrefix("Từ viết tắt không được chứa \(shown), vì ký tự này"), reason)
+        }
+        XCTAssertEqual(macros.count, 1)
+        XCTAssertNil(MacroItem.store(shortcut: "old name", expansion: "y", in: &macros))
+        XCTAssertNil(MacroItem.store(shortcut: "dc1", expansion: "địa chỉ", in: &macros))
+        XCTAssertEqual(macros.map(\.expansion), ["y", "địa chỉ"])
+    }
+
+    func testImportedMacroTextIsMergedLikeOnTheOtherSystems() {
+        let parsed = RustEngine.parseMacroText("\u{FEFF}vn:Việt Nam\nBRB:quay lại ngay\nnew:mới\na@b:x\n")
+        XCTAssertEqual(parsed.first?.shortcut, "vn")
+        var macros = [macro("vn", "cũ"), MacroItem(shortcut: "brb", expansion: "cũ", enabled: false)]
+        XCTAssertEqual(MacroItem.merge(parsed, into: &macros), ["a@b"])
+        XCTAssertEqual(macros, [
+            macro("vn", "Việt Nam"),
+            MacroItem(shortcut: "brb", expansion: "quay lại ngay", enabled: false),
+            macro("new", "mới"),
+        ])
+        XCTAssertEqual(MacroItem.refusedNotice([]), "")
+        XCTAssertTrue(MacroItem.refusedNotice(["a@b"]).hasSuffix("không bao giờ chạy: a@b"))
+        XCTAssertTrue(MacroItem.refusedNotice((1...12).map { "a.\($0)" }).hasSuffix("a.10 … và 2 mục khác"))
     }
 
     func testAutomaticUpdateCheckWaitsForNetwork() {

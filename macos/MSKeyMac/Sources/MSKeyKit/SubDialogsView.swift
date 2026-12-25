@@ -9,6 +9,7 @@ public struct MacroManagerView: View {
     @State private var shortcut = ""
     @State private var expansion = ""
     @State private var statusText = ""
+    @State private var refusalText = ""
 
     public init(store: MSKeyStore) {
         self.store = store
@@ -81,20 +82,22 @@ public struct MacroManagerView: View {
                     let s = shortcut.trimmingCharacters(in: .whitespaces)
                     let e = MacroItem.unescapeFromEditing(expansion)
                     guard !s.isEmpty else { return }
-                    store.updateConfig { cfg in
-                        if let idx = cfg.macros.firstIndex(where: { $0.shortcut == s }) {
-                            let prevEnabled = cfg.macros[idx].enabled
-                            cfg.macros[idx] = MacroItem(shortcut: s, expansion: e, enabled: prevEnabled)
-                        } else {
-                            cfg.macros.append(MacroItem(shortcut: s, expansion: e, enabled: true))
-                        }
-                    }
+                    var macros = store.config.macros
+                    refusalText = MacroItem.store(shortcut: s, expansion: e, in: &macros) ?? ""
+                    guard refusalText.isEmpty else { return }
+                    store.updateConfig { $0.macros = macros }
                     shortcut = ""
                     expansion = ""
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(shortcut.trimmingCharacters(in: .whitespaces).isEmpty)
                 .frame(height: 28)
+            }
+            if !refusalText.isEmpty {
+                Text(refusalText)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
@@ -126,16 +129,11 @@ public struct MacroManagerView: View {
             statusText = "Không tìm thấy mục gõ tắt hợp lệ"
             return
         }
-        store.updateConfig { cfg in
-            for item in parsed {
-                if let idx = cfg.macros.firstIndex(where: { $0.shortcut == item.shortcut }) {
-                    cfg.macros[idx] = item
-                } else {
-                    cfg.macros.append(item)
-                }
-            }
-        }
-        statusText = "Đã nhập \(parsed.count) mục"
+        var macros = store.config.macros
+        let refused = MacroItem.merge(parsed, into: &macros)
+        refusalText = MacroItem.refusedNotice(refused)
+        store.updateConfig { $0.macros = macros }
+        statusText = "Đã nhập \(parsed.count - refused.count) mục"
     }
 
     private func exportMacrosTxt() {

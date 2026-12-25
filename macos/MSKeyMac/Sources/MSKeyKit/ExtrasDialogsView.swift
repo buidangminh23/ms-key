@@ -67,7 +67,7 @@ private final class SandboxNSTextView: NSTextView {
             super.keyDown(with: event)
             return
         }
-        if engine.needsClipboard(for: sc, config: lastConfigSnapshot) {
+        if engine.needsClipboard(for: sc) {
             engine.setClipboardText(NSPasteboard.general.string(forType: .string) ?? "")
         }
         let act = engine.processKey(scalar: sc)

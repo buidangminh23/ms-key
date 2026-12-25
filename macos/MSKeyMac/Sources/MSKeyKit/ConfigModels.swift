@@ -197,7 +197,9 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
         case 0x6E: return "Num ."
         case 0x6F: return "Num /"
         case 0x08: return "Delete"
+        case 0x2D: return "Insert"
         case 0x2E: return "Forward Delete"
+        case 0x5D: return "Menu"
         case 0x1B: return "Esc"
         case 0x21: return "Page Up"
         case 0x22: return "Page Down"
@@ -675,6 +677,64 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
         }
         activeProfile = clean
         return true
+    }
+}
+
+extension MacroItem {
+    var key: String {
+        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(String.UnicodeScalarView(trimmed.unicodeScalars.map { scalar in
+            ("A"..."Z").contains(scalar) ? UnicodeScalar(UInt8(scalar.value + 0x20)) : scalar
+        }))
+    }
+
+    static func findTyped(_ typed: String, in macros: [MacroItem]) -> Int? {
+        let folded = typed.lowercased()
+        return macros.firstIndex { $0.shortcut == typed }
+            ?? macros.firstIndex { $0.shortcut.lowercased() == folded }
+    }
+
+    static func wordBreak(in shortcut: String) -> UnicodeScalar? {
+        shortcut.unicodeScalars.first(where: RustEngine.isWordDelimiter)
+    }
+
+    static func store(shortcut: String, expansion: String, in macros: inout [MacroItem]) -> String? {
+        if let index = findTyped(shortcut, in: macros) {
+            macros[index].expansion = expansion
+            macros[index].enabled = true
+            return nil
+        }
+        if let mark = wordBreak(in: shortcut) {
+            let shown = mark.properties.isWhitespace ? "khoảng trắng" : "“\(mark)”"
+            return "Từ viết tắt không được chứa \(shown), vì ký tự này kết thúc từ đang gõ nên mục gõ tắt sẽ không bao giờ chạy. Hãy chỉ dùng chữ và số, ví dụ brb hoặc dc1."
+        }
+        macros.append(MacroItem(shortcut: shortcut, expansion: expansion))
+        return nil
+    }
+
+    static func merge(_ imported: [MacroItem], into macros: inout [MacroItem]) -> [String] {
+        var refused: [String] = []
+        for item in imported {
+            if let index = macros.firstIndex(where: { $0.key == item.key }) {
+                macros[index].expansion = item.expansion
+                macros[index].enabled = macros[index].enabled && item.enabled
+            } else if wordBreak(in: item.shortcut) != nil {
+                refused.append(item.shortcut)
+            } else {
+                macros.append(item)
+            }
+        }
+        return refused
+    }
+
+    static func refusedNotice(_ refused: [String]) -> String {
+        guard !refused.isEmpty else { return "" }
+        let limit = 10
+        var names = refused.prefix(limit).joined(separator: ", ")
+        if refused.count > limit {
+            names += " … và \(refused.count - limit) mục khác"
+        }
+        return "Đã bỏ qua \(refused.count) mục có khoảng trắng hoặc dấu câu trong từ viết tắt, vì các mục này không bao giờ chạy: \(names)"
     }
 }
 

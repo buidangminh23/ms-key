@@ -183,12 +183,15 @@ public final class RustEngine: @unchecked Sendable {
         word.withCString { mskey_hydrate_word(h, $0) }
     }
 
-    func needsClipboard(for scalar: UInt32, config: MSKeyConfig?) -> Bool {
-        guard let config, config.macro_enabled,
-              config.macros.contains(where: { $0.enabled && $0.expansion.contains("{clipboard}") }) else {
-            return false
-        }
-        return isActiveDelimiter(scalar: scalar)
+    public func needsClipboard(for scalar: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else { return false }
+        return mskey_needs_clipboard(h, scalar)
+    }
+
+    public static func isWordDelimiter(_ scalar: UnicodeScalar) -> Bool {
+        mskey_is_word_delimiter(scalar.value)
     }
 
     public func setClipboardText(_ text: String) {

@@ -7,7 +7,7 @@ public struct SettingsTabsView: View {
     public let selectedTab: Int
     @State private var profileNameInput = ""
     @State private var profileMessage = ""
-    @State private var switchPresetMessage = ""
+    @State private var refusedSwitchPreset: SwitchPresetKind?
 
     public init(store: MSKeyStore, selectedTab: Int) {
         self.store = store
@@ -106,8 +106,8 @@ public struct SettingsTabsView: View {
                         }
                     }
                 }
-                if !switchPresetMessage.isEmpty {
-                    Text(switchPresetMessage)
+                if let refusal = refusedSwitchPreset.flatMap(store.config.switchPresetRefusal) {
+                    Text(refusal)
                         .font(.caption)
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
@@ -263,8 +263,11 @@ public struct SettingsTabsView: View {
         Binding(
             get: { store.config.switch_preset },
             set: { preset in
-                switchPresetMessage = store.config.switchPresetRefusal(preset) ?? ""
-                guard switchPresetMessage.isEmpty else { return }
+                guard store.config.switchPresetRefusal(preset) == nil else {
+                    refusedSwitchPreset = preset
+                    return
+                }
+                refusedSwitchPreset = nil
                 store.updateConfig { $0.switch_preset = preset }
             }
         )
