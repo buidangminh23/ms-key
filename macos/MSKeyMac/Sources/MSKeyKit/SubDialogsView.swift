@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 
 public struct MacroManagerView: View {
@@ -31,14 +32,14 @@ public struct MacroManagerView: View {
                     HStack(spacing: 8) {
                         Button {
                             shortcut = item.shortcut
-                            expansion = item.expansion.replacingOccurrences(of: "\n", with: "\\n")
+                            expansion = MacroItem.escapeForEditing(item.expansion)
                         } label: {
                             HStack(spacing: 8) {
                                 Text(item.shortcut)
                                     .font(.body.monospaced().weight(.medium))
                                     .lineLimit(1)
                                     .frame(width: 104, alignment: .leading)
-                                Text(item.expansion.replacingOccurrences(of: "\n", with: "\\n"))
+                                Text(MacroItem.escapeForEditing(item.expansion))
                                     .lineLimit(1)
                                     .foregroundStyle(.secondary)
                                 if !item.enabled {
@@ -75,10 +76,10 @@ public struct MacroManagerView: View {
 
             HStack(spacing: 8) {
                 TextField("Từ tắt", text: $shortcut).frame(width: 104)
-                TextField("Nội dung (dùng \\n để xuống dòng)", text: $expansion)
+                TextField("Nội dung (\\n để xuống dòng, \\\\ cho dấu \\)" as String, text: $expansion)
                 Button("Thêm / Cập nhật") {
                     let s = shortcut.trimmingCharacters(in: .whitespaces)
-                    let e = expansion.replacingOccurrences(of: "\\n", with: "\n")
+                    let e = MacroItem.unescapeFromEditing(expansion)
                     guard !s.isEmpty else { return }
                     store.updateConfig { cfg in
                         if let idx = cfg.macros.firstIndex(where: { $0.shortcut == s }) {
@@ -115,8 +116,9 @@ public struct MacroManagerView: View {
         panel.title = "Nhập bảng gõ tắt (.txt)"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url,
-              let raw = try? String(contentsOf: url, encoding: .utf8) else {
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let raw = MacConfigStore.readText(from: url) else {
+            statusText = "Không đọc được \(url.lastPathComponent)"
             return
         }
         let parsed = RustEngine.parseMacroText(raw)
@@ -181,7 +183,7 @@ public struct CustomKeymapView: View {
                 Button("Huỷ") { dismiss() }.frame(height: 32)
                 Button("Áp dụng") {
                     store.updateConfig {
-                        $0.custom_keymap = normalize(map)
+                        $0.custom_keymap = map.normalized()
                         $0.input_method = .custom
                     }
                     dismiss()
@@ -201,30 +203,6 @@ public struct CustomKeymapView: View {
             Text(rightTitle)
             TextField(rightTitle, text: right).labelsHidden().frame(width: 64)
         }
-    }
-
-    private func normalize(_ m: CustomKeyMapModel) -> CustomKeyMapModel {
-        var copy = m
-        let single: (String, String) -> String = { v, d in
-            v.first.map { String($0) } ?? d
-        }
-        copy.acute = single(m.acute, "s")
-        copy.grave = single(m.grave, "f")
-        copy.hook = single(m.hook, "r")
-        copy.tilde = single(m.tilde, "x")
-        copy.dot = single(m.dot, "j")
-        copy.remove_tone = single(m.remove_tone, "z")
-        copy.circumflex_a = single(m.circumflex_a, "a")
-        copy.circumflex_e = single(m.circumflex_e, "e")
-        copy.circumflex_o = single(m.circumflex_o, "o")
-        copy.horn_o = single(m.horn_o, "w")
-        copy.horn_u = single(m.horn_u, "w")
-        copy.breve_a = single(m.breve_a, "w")
-        copy.d_stroke = single(m.d_stroke, "d")
-        copy.quick_u_horn = single(m.quick_u_horn, "w")
-        copy.quick_o_horn_key = single(m.quick_o_horn_key, "[")
-        copy.quick_u_horn_key = single(m.quick_u_horn_key, "]")
-        return copy
     }
 }
 
@@ -325,6 +303,23 @@ public enum HotkeyCaptureTarget: Sendable {
     case convertSelectionHotkey
 }
 
+enum HotkeyCaptureOutcome: Equatable {
+    case dismiss, ignore, capture(HotkeyComboModel)
+
+    static func resolve(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> HotkeyCaptureOutcome {
+        let modifiers = flags.intersection([.control, .option, .shift, .command])
+        if Int(keyCode) == kVK_Escape && modifiers.isEmpty { return .dismiss }
+        guard MacKeycode.isMappedKey(keyCode) else { return .ignore }
+        return .capture(HotkeyComboModel(
+            ctrl: modifiers.contains(.control),
+            alt: modifiers.contains(.option),
+            shift: modifiers.contains(.shift),
+            win_cmd: modifiers.contains(.command),
+            key_code: MacKeycode.toPortableVK(keyCode)
+        ))
+    }
+}
+
 public struct HotkeyCaptureView: View {
     @ObservedObject public var store: MSKeyStore
     public let target: HotkeyCaptureTarget
@@ -341,7 +336,7 @@ public struct HotkeyCaptureView: View {
         VStack(alignment: .leading, spacing: 16) {
             SettingsSheetTitle(
                 title: "Đặt tổ hợp phím",
-                detail: "Nhấn tổ hợp phím mới. Hỗ trợ A–Z, 0–9, F1–F12, Space, Tab, Return và dấu câu."
+                detail: "Nhấn phím kèm Control, Option hoặc Command. Riêng F1–F12 dùng được một mình. Nhấn Esc để đóng."
             )
             Text(captured.displayText)
                 .font(.title3.monospaced())
@@ -369,6 +364,7 @@ public struct HotkeyCaptureView: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(!MacKeycode.isUsableGlobalHotkey(captured))
                 .frame(height: 32)
             }
         }
@@ -385,15 +381,11 @@ public struct HotkeyCaptureView: View {
                 captured = store.config.convertSelectionHotkey
             }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
-                let vk = MacKeycode.toPortableVK(ev.keyCode)
-                let flags = ev.modifierFlags
-                captured = HotkeyComboModel(
-                    ctrl: flags.contains(.control),
-                    alt: flags.contains(.option),
-                    shift: flags.contains(.shift),
-                    win_cmd: flags.contains(.command),
-                    key_code: vk
-                )
+                switch HotkeyCaptureOutcome.resolve(keyCode: ev.keyCode, flags: ev.modifierFlags) {
+                case .dismiss: dismiss()
+                case .ignore: break
+                case .capture(let combo): captured = combo
+                }
                 return nil
             }
         }

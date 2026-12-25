@@ -67,7 +67,13 @@ private final class SandboxNSTextView: NSTextView {
             super.keyDown(with: event)
             return
         }
-        apply(engine.processKey(scalar: sc)) { super.keyDown(with: event) }
+        if engine.needsClipboard(for: sc, config: lastConfigSnapshot) {
+            engine.setClipboardText(NSPasteboard.general.string(forType: .string) ?? "")
+        }
+        let act = engine.processKey(scalar: sc)
+        let cursorLeft = act.replace ? engine.takePendingCursorLeft() : 0
+        apply(act) { super.keyDown(with: event) }
+        for _ in 0..<cursorLeft { moveLeft(nil) }
     }
 
     private func apply(_ act: KeyActionResult, fallback: () -> Void) {
@@ -259,7 +265,6 @@ struct AdvancedSettingsView: View {
                 Toggle("Gõ tắt phụ âm đầu (f→ph, j→gi, w→qu)", isOn: binding(\.quick_start_consonant))
                 Toggle("Gõ tắt phụ âm cuối (g→ng, h→nh, k→ch)", isOn: binding(\.quick_end_consonant))
                 Toggle("Hiện chỉ báo nổi khi chuyển V/E", isOn: binding(\.show_switch_osd))
-                Toggle("Dùng Shift + Insert khi dán clipboard", isOn: binding(\.paste_via_shift_insert))
                 Divider()
                 HStack(spacing: 8) {
                     Text("Độ trễ gửi phím")
@@ -323,11 +328,12 @@ struct AdvancedSettingsView: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        if let loaded = MacConfigStore.importJSON(from: url) {
+        switch MacConfigStore.importJSON(from: url, replacing: store.config) {
+        case .success(let loaded):
             store.updateConfig { $0 = loaded }
             statusMessage = "Đã nhập \(url.lastPathComponent)"
-        } else {
-            statusMessage = "File JSON không hợp lệ"
+        case .failure(let failure):
+            statusMessage = failure.message
         }
     }
 }
@@ -430,8 +436,9 @@ public struct UserDictView: View {
         panel.title = "Nhập từ điển cá nhân (.txt)"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url,
-              let raw = try? String(contentsOf: url, encoding: .utf8) else {
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let raw = MacConfigStore.readText(from: url) else {
+            statusText = "Không đọc được \(url.lastPathComponent)"
             return
         }
         let parsed = MacConfigStore.parseUserDictText(raw)

@@ -64,12 +64,12 @@ public final class RustEngine: @unchecked Sendable {
 
     @discardableResult
     public func setConfig(_ config: MSKeyConfig) -> Bool {
-        let enc = JSONEncoder()
-        guard let data = try? enc.encode(config),
-              let json = String(data: data, encoding: .utf8) else {
-            return false
-        }
-        return setConfigJSON(json)
+        var clean = config
+        clean.custom_keymap = config.custom_keymap.normalized()
+        guard let json = Self.encodeConfig(clean) else { return false }
+        if setConfigJSON(json) { return true }
+        guard let recovered = Self.loadConfig(json).flatMap(Self.encodeConfig) else { return false }
+        return setConfigJSON(recovered)
     }
 
     @discardableResult
@@ -181,6 +181,14 @@ public final class RustEngine: @unchecked Sendable {
         defer { lock.unlock() }
         guard let h = handle else { return }
         word.withCString { mskey_hydrate_word(h, $0) }
+    }
+
+    func needsClipboard(for scalar: UInt32, config: MSKeyConfig?) -> Bool {
+        guard let config, config.macro_enabled,
+              config.macros.contains(where: { $0.enabled && $0.expansion.contains("{clipboard}") }) else {
+            return false
+        }
+        return isActiveDelimiter(scalar: scalar)
     }
 
     public func setClipboardText(_ text: String) {
