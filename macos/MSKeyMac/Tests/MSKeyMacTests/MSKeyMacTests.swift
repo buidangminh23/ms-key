@@ -20,6 +20,7 @@ final class MSKeyMacTests: XCTestCase {
 
         func typeKey(_ keyCode: CGKeyCode, _ string: String) throws {
             let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true))
+            event.flags = []
             var units = Array(string.utf16)
             event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
             editor.interpretKeyEvents([try XCTUnwrap(NSEvent(cgEvent: event))])
