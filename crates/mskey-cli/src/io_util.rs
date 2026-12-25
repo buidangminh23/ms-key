@@ -115,6 +115,9 @@ fn looks_like_damaged_utf8(bytes: &[u8]) -> bool {
     for chunk in bytes.utf8_chunks() {
         let mut previous = None;
         for ch in chunk.valid().chars() {
+            if matches!(ch, '\u{1EA0}'..='\u{1EF9}') {
+                return true;
+            }
             let mut buf = [0u8; 4];
             let encoded = ch.encode_utf8(&mut buf).as_bytes();
             let has_legacy_reading = encoded[1..].iter().all(|byte| is_legacy_punctuation(*byte));
@@ -232,6 +235,8 @@ mod tests {
         damaged.push(0xFF);
         assert!(decode(&damaged, AUTO).is_err());
         assert!(decode(b"caf\xC3\xA9 \xFF", AUTO).is_err());
+        let mostly_stray = b"\x93Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t\x94 \x96 ok";
+        assert!(decode(mostly_stray, AUTO).is_err());
         for text in ["và là đi ", "và ", "đi ", "Ông ", "CÔNG "] {
             let mut damaged = text.as_bytes().to_vec();
             damaged.push(0xFF);
@@ -258,6 +263,16 @@ mod tests {
         replace_file_atomically(&path, "new").expect("replace file");
         assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
         assert_eq!(fs::read_dir(&dir).expect("list dir").count(), 1);
+
+        let writable = fs::metadata(&path).expect("read metadata").permissions();
+        let mut locked = writable.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked).expect("lock file");
+        let refused = replace_file_atomically(&path, "newer").expect_err("read-only file");
+        assert!(refused.contains("read-only"), "{refused}");
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "new");
+        assert_eq!(fs::read_dir(&dir).expect("list dir").count(), 1);
+        fs::set_permissions(&path, writable).expect("unlock file");
         fs::remove_dir_all(&dir).expect("remove scratch dir");
     }
 }

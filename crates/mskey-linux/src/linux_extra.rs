@@ -507,7 +507,8 @@ pub fn import_evkey_over(current: &Config, content: &str) -> Result<Config, Stri
 
 pub fn merge_imported_macros(macros: &mut Vec<MacroEntry>, imported: Vec<MacroEntry>) {
     for entry in imported {
-        match macros.iter_mut().find(|m| m.shortcut.eq_ignore_ascii_case(&entry.shortcut)) {
+        let key = MacroEntry::key(&entry.shortcut);
+        match macros.iter_mut().find(|m| MacroEntry::key(&m.shortcut) == key) {
             Some(existing) => {
                 existing.expansion = entry.expansion;
                 existing.enabled &= entry.enabled;
@@ -518,16 +519,11 @@ pub fn merge_imported_macros(macros: &mut Vec<MacroEntry>, imported: Vec<MacroEn
 }
 
 pub fn expansion_to_entry_text(expansion: &str) -> String {
-    let mut out = String::with_capacity(expansion.len());
-    for ch in expansion.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    expansion
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
 }
 
 pub fn expansion_from_entry_text(text: &str) -> String {
@@ -540,7 +536,6 @@ pub fn expansion_from_entry_text(text: &str) -> String {
         }
         match chars.next() {
             Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
             Some('\\') | None => out.push('\\'),
             Some(other) => out.extend(['\\', other]),
         }
@@ -1101,25 +1096,43 @@ fn active_xkb_group(raw: &str) -> usize {
     }
 }
 
-pub fn is_us_keyboard_layout() -> bool {
-    if env::var_os("DISPLAY").is_some()
-        && let Ok(out) = Command::new("setxkbmap").arg("-query").output()
-            && out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if let Some(layout) = parse_setxkbmap_group(&s, active_xkb_group(&s)) {
-                    return is_us_xkb_layout(&layout);
-                }
-            }
-    if let Ok(out) = Command::new("gsettings")
+fn xkb_layout() -> Option<String> {
+    env::var_os("DISPLAY")?;
+    let out = Command::new("setxkbmap").arg("-query").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    parse_setxkbmap_group(&raw, active_xkb_group(&raw))
+}
+
+fn gnome_layout() -> Option<String> {
+    let out = Command::new("gsettings")
         .args(["get", "org.gnome.desktop.input-sources", "mru-sources"])
         .output()
-        && out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(layout) = parse_gnome_mru_xkb(&s) {
-                return is_us_xkb_layout(&layout);
-            }
-        }
-    true
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_gnome_mru_xkb(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn gnome_source_comes_first(wayland: bool, desktop: &str) -> bool {
+    wayland && desktop.to_ascii_lowercase().contains("gnome")
+}
+
+fn active_layout(
+    gnome_first: bool,
+    xkb: impl FnOnce() -> Option<String>,
+    gnome: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if gnome_first { gnome().or_else(xkb) } else { xkb().or_else(gnome) }
+}
+
+pub fn is_us_keyboard_layout() -> bool {
+    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let gnome_first = gnome_source_comes_first(is_wayland_session(), &desktop);
+    active_layout(gnome_first, xkb_layout, gnome_layout).is_none_or(|layout| is_us_xkb_layout(&layout))
 }
 
 #[cfg(target_os = "linux")]
@@ -1714,7 +1727,14 @@ mod linux_gui {
             assert!(held.is_some());
             assert!(acquire_lock_in(&dir).unwrap().is_none());
             drop(held);
-            assert!(acquire_lock_in(&dir).unwrap().is_some());
+            let is_free_again = (0..200).any(|_| {
+                let is_free = acquire_lock_in(&dir).unwrap().is_some();
+                if !is_free {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                is_free
+            });
+            assert!(is_free_again);
             let file = dir.join("setup.lock");
             assert!(acquire_lock_in(&file).is_err());
             let _ = std::fs::remove_file(&file);
@@ -1992,11 +2012,34 @@ mod tests {
 
     #[test]
     fn a_real_backslash_survives_the_macro_editor() {
-        for expansion in ["D:\\nhansu\\bangluong", "\\\\server\\nas", "dòng 1\ndòng 2", "cuối\\", "a\r\nb"] {
+        for expansion in [
+            "D:\\nhansu\\bangluong",
+            "C:\\reports\\2026",
+            "\\\\server\\nas",
+            "dòng 1\ndòng 2",
+            "cuối\\",
+        ] {
             assert_eq!(expansion_from_entry_text(&expansion_to_entry_text(expansion)), expansion);
         }
         assert_eq!(expansion_from_entry_text("a\\nb"), "a\nb");
         assert_eq!(expansion_from_entry_text("D:\\data"), "D:\\data");
+        assert_eq!(expansion_from_entry_text("C:\\reports\\2026"), "C:\\reports\\2026");
+        assert_eq!(expansion_from_entry_text("C:\\new"), "C:\new");
+        assert_eq!(expansion_from_entry_text("C:\\\\new"), "C:\\new");
+        assert_eq!(expansion_to_entry_text("a\r\nb\rc\nd"), "a\\nb\\nc\\nd");
+    }
+
+    #[test]
+    fn the_gnome_source_decides_the_layout_on_wayland_only() {
+        assert!(gnome_source_comes_first(true, "ubuntu:GNOME"));
+        assert!(!gnome_source_comes_first(false, "ubuntu:GNOME"));
+        assert!(!gnome_source_comes_first(true, "KDE"));
+        let layout = |name: &str| Some(name.to_string());
+        assert_eq!(active_layout(true, || layout("us"), || layout("fr")).as_deref(), Some("fr"));
+        assert_eq!(active_layout(true, || layout("us"), || None).as_deref(), Some("us"));
+        assert_eq!(active_layout(false, || layout("us"), || layout("fr")).as_deref(), Some("us"));
+        assert_eq!(active_layout(false, || None, || layout("fr")).as_deref(), Some("fr"));
+        assert_eq!(active_layout(true, || None, || None), None);
     }
 
     #[test]

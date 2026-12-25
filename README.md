@@ -53,7 +53,7 @@ ibus restart
 
 For ARM64 Debian/Ubuntu systems, use `mskey_<version>_arm64.deb`. Then add **MS Key (Tiếng Việt)** in **Settings > Keyboard > Input Sources** (or `ibus-setup`). Remove it with `sudo apt remove mskey`.
 
-The `.deb` and `.tar.gz` packages also carry the Fcitx5 addon; the tarball installer adds it when `fcitx5` is installed.
+The `.deb` and `.tar.gz` packages also carry the Fcitx5 addon; the tarball installer adds it when `fcitx5` is installed. The clipboard send, send delay, `Shift+Insert` paste and browser suggestion options apply to IBus only and have no effect under Fcitx5.
 
 On other distributions with GTK 3 and IBus, extract `MSKey-<version>-linux-amd64.tar.gz` (or `MSKey-<version>-linux-arm64.tar.gz`) and run `./install.sh` (`./uninstall.sh` to remove). Prebuilt binaries require glibc 2.35 or newer.
 
@@ -147,9 +147,12 @@ mskey check <WORD>... [--in <PATH>] [--allow-fjwz] [--json]
 mskey import-evkey <TREE_PATH> [--out <PATH>]
 mskey macros export --config <PATH> [--out <PATH>]
 mskey macros import --config <PATH> [--file <PATH>] [--replace]
+mskey update [--check|--download|--apply [--force]] [--target app|cli] [--to-dir <PATH>] [--json]
 mskey help [COMMAND]
 mskey --version
 ```
+
+On Windows and macOS, quit MS Key before `macros import` writes to its own `config.json`, then start it again: a running app does not pick up the imported macros. `mskey update --apply` updates the CLI itself; for the app, use `--download` and run the installer.
 
 ## How it works on each system
 
@@ -223,7 +226,7 @@ Brand assets live in `assets/branding`. `mskey-logo.png` preserves the supplied 
 | `packaging/homebrew/` | Homebrew Cask (`Casks/mskey.rb`) and CLI Formula (`Formula/mskey-cli.rb`) |
 | `packaging/aur/` | Arch Linux `PKGBUILD` and `.SRCINFO` (`mskey-linux`, `mskey`, optional Fcitx5 addon) |
 
-Pushing a tag such as `v0.1.3` runs `.github/workflows/release.yml`. It builds desktop packages and `mskey-cli` archives across Windows (`x64` and cross-compiled `arm64`), Linux (`amd64` and `arm64`), and macOS (universal), runs smoke checks, and publishes the release with `SHA256SUMS` and the matching section of [CHANGELOG.md](CHANGELOG.md). The tag must match the version in `Cargo.toml`.
+Pushing a tag such as `v0.1.3` runs `.github/workflows/release.yml`. It builds desktop packages and `mskey-cli` archives across Windows (`x64` and cross-compiled `arm64`), Linux (`amd64` and `arm64`), and macOS (universal), runs smoke checks, and publishes the release with `SHA256SUMS` and the matching section of [CHANGELOG.md](CHANGELOG.md). The tag must match the version in `Cargo.toml`. After publishing, update the version and checksums of every manifest under `packaging/` in a follow-up commit; `sha256sums` in the AUR `PKGBUILD` and `.SRCINFO` is the hash of the tag archive, which exists only once the tag does.
 
 The DMG installer animates the MS Key logo while copying, reports bytes copied, verifies the app signature and restores the previous app if the final replacement fails. It supports cancellation and Reduce Motion. Finder drag-to-Applications remains available. The Terminal installer adds live download progress and activity indicators during unpacking, signature verification and copying.
 

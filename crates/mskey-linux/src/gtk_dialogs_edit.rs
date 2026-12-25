@@ -194,7 +194,8 @@ unsafe extern "C" fn on_macro_add(_: *mut GtkWidget, _: *mut c_void) {
             if k.is_empty() {
                 return;
             }
-            if let Some(ex) = st.cfg.macros.iter_mut().find(|m| m.shortcut.eq_ignore_ascii_case(&k)) {
+            if let Some(idx) = MacroEntry::find_typed(&st.cfg.macros, &k, |_| true) {
+                let ex = &mut st.cfg.macros[idx];
                 ex.expansion = v;
                 ex.enabled = true;
             } else {
@@ -284,30 +285,45 @@ unsafe extern "C" fn on_macro_close(_: *mut GtkWidget, _: *mut c_void) {
     }
 }
 
+fn keymap_fields(map: &mut CustomKeyMap) -> [(&'static str, &mut char); 16] {
+    [
+        ("Dấu sắc", &mut map.acute),
+        ("Dấu huyền", &mut map.grave),
+        ("Dấu hỏi", &mut map.hook),
+        ("Dấu ngã", &mut map.tilde),
+        ("Dấu nặng", &mut map.dot),
+        ("Xóa dấu", &mut map.remove_tone),
+        ("Chữ â", &mut map.circumflex_a),
+        ("Chữ ê", &mut map.circumflex_e),
+        ("Chữ ô", &mut map.circumflex_o),
+        ("Chữ ơ", &mut map.horn_o),
+        ("Chữ ư", &mut map.horn_u),
+        ("Chữ ă", &mut map.breve_a),
+        ("Chữ đ", &mut map.d_stroke),
+        ("Gõ nhanh ư", &mut map.quick_u_horn),
+        ("Móc ơ nhanh", &mut map.quick_o_horn_key),
+        ("Móc ư nhanh", &mut map.quick_u_horn_key),
+    ]
+}
+
+fn keymap_from_fields(typed: &[String]) -> CustomKeyMap {
+    let mut map = CustomKeyMap::default();
+    for ((_, key), text) in keymap_fields(&mut map).into_iter().zip(typed) {
+        if let Some(ch) = text.trim().chars().next() {
+            *key = ch;
+        }
+    }
+    map
+}
+
 pub fn show_custom_keymap_dialog(parent: *mut GtkWindow, cfg: &mut Config) -> bool {
     let dlg = create_modal_gtk(parent, "Tự định nghĩa kiểu gõ", 420, 360);
     let root = make_vbox(8);
     let grid = make_grid(4, 12);
-    let k = &cfg.custom_keymap;
-    let fields = [
-        ("Dấu sắc", k.acute),
-        ("Dấu huyền", k.grave),
-        ("Dấu hỏi", k.hook),
-        ("Dấu ngã", k.tilde),
-        ("Dấu nặng", k.dot),
-        ("Xóa dấu", k.remove_tone),
-        ("Chữ â", k.circumflex_a),
-        ("Chữ ê", k.circumflex_e),
-        ("Chữ ô", k.circumflex_o),
-        ("Chữ ơ", k.horn_o),
-        ("Chữ ư", k.horn_u),
-        ("Chữ ă", k.breve_a),
-        ("Chữ đ", k.d_stroke),
-        ("Móc ơ nhanh", k.quick_o_horn_key),
-        ("Móc ư nhanh", k.quick_u_horn_key),
-    ];
+    let mut shown = cfg.custom_keymap.clone();
+    let fields = keymap_fields(&mut shown);
     let mut edits = Vec::with_capacity(fields.len());
-    for (idx, (lbl, ch)) in fields.iter().enumerate() {
+    for (idx, (lbl, ch)) in fields.into_iter().enumerate() {
         let col = (idx / 8) as i32 * 2;
         let row = (idx % 8) as i32;
         let ed = make_entry(&ch.to_string());
@@ -350,13 +366,8 @@ pub fn show_custom_keymap_dialog(parent: *mut GtkWindow, cfg: &mut Config) -> bo
 unsafe extern "C" fn on_cust_reset(_: *mut GtkWidget, _: *mut c_void) {
     CUST_DLG.with(|c| {
         if let Some(st) = c.borrow().as_ref() {
-            let d = CustomKeyMap::default();
-            let vals = [
-                d.acute, d.grave, d.hook, d.tilde, d.dot, d.remove_tone, d.circumflex_a,
-                d.circumflex_e, d.circumflex_o, d.horn_o, d.horn_u, d.breve_a, d.d_stroke,
-                d.quick_o_horn_key, d.quick_u_horn_key,
-            ];
-            for (ed, ch) in st.edits.iter().zip(vals.iter()) {
+            let mut defaults = CustomKeyMap::default();
+            for (ed, (_, ch)) in st.edits.iter().zip(keymap_fields(&mut defaults)) {
                 write_entry(*ed, &ch.to_string());
             }
         }
@@ -367,26 +378,8 @@ unsafe extern "C" fn on_cust_save(_: *mut GtkWidget, _: *mut c_void) {
     let dlg = CUST_DLG.with(|c| {
         let mut b = c.borrow_mut();
         let Some(st) = b.as_mut() else { return ptr::null_mut() };
-        let g = |i: usize, fb: char| read_entry(st.edits[i]).trim().chars().next().unwrap_or(fb);
-        let d = CustomKeyMap::default();
-        st.cfg.custom_keymap = CustomKeyMap {
-            acute: g(0, d.acute),
-            grave: g(1, d.grave),
-            hook: g(2, d.hook),
-            tilde: g(3, d.tilde),
-            dot: g(4, d.dot),
-            remove_tone: g(5, d.remove_tone),
-            circumflex_a: g(6, d.circumflex_a),
-            circumflex_e: g(7, d.circumflex_e),
-            circumflex_o: g(8, d.circumflex_o),
-            horn_o: g(9, d.horn_o),
-            horn_u: g(10, d.horn_u),
-            breve_a: g(11, d.breve_a),
-            d_stroke: g(12, d.d_stroke),
-            quick_u_horn: st.cfg.custom_keymap.quick_u_horn,
-            quick_o_horn_key: g(13, d.quick_o_horn_key),
-            quick_u_horn_key: g(14, d.quick_u_horn_key),
-        };
+        let typed: Vec<String> = st.edits.iter().map(|ed| read_entry(*ed)).collect();
+        st.cfg.custom_keymap = keymap_from_fields(&typed);
         st.saved = true;
         st.dlg
     });
@@ -398,5 +391,30 @@ unsafe extern "C" fn on_cust_save(_: *mut GtkWidget, _: *mut c_void) {
 unsafe extern "C" fn on_cust_close(_: *mut GtkWidget, _: *mut c_void) {
     if let Some(dlg) = CUST_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg)) {
         unsafe { gtk_widget_destroy(dlg) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_of_the_custom_keymap_can_be_edited() {
+        let typed: Vec<String> = ('a'..='p').map(String::from).collect();
+        let mut map = keymap_from_fields(&typed);
+        let stored: Vec<String> = keymap_fields(&mut map).iter().map(|(_, key)| key.to_string()).collect();
+        assert_eq!(stored, typed);
+        assert_eq!(map.quick_u_horn, 'n');
+        let saved = serde_json::to_value(&map).unwrap();
+        let mut keys: Vec<String> =
+            saved.as_object().unwrap().values().map(|key| key.as_str().unwrap().to_string()).collect();
+        keys.sort();
+        assert_eq!(keys, typed);
+    }
+
+    #[test]
+    fn an_empty_field_goes_back_to_the_default_key() {
+        let typed = vec![" ".to_string(); 16];
+        assert_eq!(keymap_from_fields(&typed), CustomKeyMap::default());
     }
 }

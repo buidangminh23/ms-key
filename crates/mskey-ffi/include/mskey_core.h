@@ -23,6 +23,12 @@ char *mskey_default_config_json(void);
 char *mskey_get_config_json(MsKeyHandle *handle);
 bool mskey_set_config_json(MsKeyHandle *handle, const char *config_json);
 char *mskey_load_config_json(const char *raw_json);
+char *mskey_load_synced_config_json(const char *config_path, const char *sync_path);
+bool mskey_save_synced_config_json(
+    const char *config_path,
+    const char *sync_path,
+    const char *config_json
+);
 char *mskey_keep_user_data(const char *config_json, const char *previous_json);
 char *mskey_sync_file_update(
     const char *config_json,
@@ -35,6 +41,7 @@ void mskey_set_enabled(MsKeyHandle *handle, bool enabled);
 bool mskey_is_enabled(MsKeyHandle *handle);
 void mskey_set_temporary_english(MsKeyHandle *handle, bool enabled);
 void mskey_reset_word(MsKeyHandle *handle);
+void mskey_step_back_delimiter(MsKeyHandle *handle);
 void mskey_reset_all(MsKeyHandle *handle);
 
 MsKeyAction mskey_process_key(MsKeyHandle *handle, uint32_t codepoint);

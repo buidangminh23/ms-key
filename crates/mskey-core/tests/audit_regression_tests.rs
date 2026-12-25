@@ -684,6 +684,8 @@ fn letter_quick_key_pressed_twice_stays_a_letter_inside_the_word() {
             ("tq ", "tơ "),
             ("qq\x08\x08q ", "ơ "),
             ("[[ ", "[[ "),
+            ("chuwx]] ", "chữ] "),
+            ("tqq ", "tq "),
         ],
     );
 }

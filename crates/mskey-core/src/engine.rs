@@ -2,11 +2,11 @@ use std::collections::VecDeque;
 
 use crate::config::{Charset, Config, InputMethod};
 use crate::engine_helpers::{
-    RevertState, encode_string, encoded_len, has_vietnamese_diacritics, match_macro,
-    should_auto_restore,
+    RevertState, encode_string, encoded_len, find_macro, has_vietnamese_diacritics,
+    is_composed_vietnamese_word, match_macro, should_auto_restore,
 };
 use crate::tables::{Tone, VowelFamily, base_family, decode_vowel};
-use crate::transform::{KeyRole, classify_key, is_consonant_abbreviation, reanchor_tone};
+use crate::transform::{KeyRole, classify_key, reanchor_tone};
 
 const SENTENCE_TRAIL_LIMIT: usize = 64;
 
@@ -89,6 +89,7 @@ pub struct Engine {
     viqr_escape_pending: bool,
     word_bypassed: bool,
     last_delim: Option<char>,
+    leading_delim: Option<char>,
     clock_offset_secs: i64,
     clipboard_text: Option<String>,
     pending_cursor_left: usize,
@@ -120,6 +121,7 @@ impl Engine {
             viqr_escape_pending: false,
             word_bypassed: false,
             last_delim: None,
+            leading_delim: None,
             clock_offset_secs: 0,
             clipboard_text: None,
             pending_cursor_left: 0,
@@ -365,6 +367,18 @@ impl Engine {
         self.should_handle_as_delimiter(ch)
     }
 
+    fn macro_accepts_delimiter(&self, delimiter: char) -> bool {
+        self.config.macro_enabled && (!self.config.macro_trigger_tab_only || delimiter == '\t')
+    }
+
+    pub fn macro_needs_clipboard(&self, delimiter: char) -> bool {
+        self.macro_accepts_delimiter(delimiter)
+            && !self.display.is_empty()
+            && self.is_active_delimiter(delimiter)
+            && find_macro(&self.config, &self.current_word(), &self.raw_word())
+                .is_some_and(|(entry, _)| entry.expansion.contains("{clipboard}"))
+    }
+
     pub fn process_key(&mut self, ch: char) -> EngineAction {
         if self.should_handle_as_delimiter(ch) {
             return self.process_delimiter(ch);
@@ -375,6 +389,7 @@ impl Engine {
         self.sentence_seed = None;
         if self.display.is_empty() {
             self.last_esc_word = None;
+            self.leading_delim = prev_delim;
         }
         if std::mem::take(&mut self.viqr_escape_pending)
             && self.config.smart_code_bypass
@@ -392,6 +407,10 @@ impl Engine {
                 self.bypass_span += 1;
             }
             self.bracket_undo = None;
+            self.awaiting_sentence_space = false;
+            if ch.is_alphanumeric() {
+                self.sentence_cap_pending = false;
+            }
             let old_display = self.display.clone();
             self.raw.push(ch);
             self.display.push(ch);
@@ -637,12 +656,11 @@ impl Engine {
             .last()
             .copied()
             .filter(|c| matches!(c, '.' | '!' | '?'));
-        let tab_ok = !self.config.macro_trigger_tab_only || delimiter == '\t';
-        let allow_macro = self.config.macro_enabled
+        let allow_macro = self.macro_accepts_delimiter(delimiter)
             && (active_vietnamese || self.config.macro_when_english)
             && !self.bypass_until_whitespace
             && !triggers_code_bypass
-            && tab_ok;
+            && !self.leading_delim.is_some_and(Self::joins_code_token);
 
         if allow_macro
             && let Some(expanded) = match_macro(
@@ -771,6 +789,10 @@ impl Engine {
         norm_action
     }
 
+    fn joins_code_token(delimiter: char) -> bool {
+        matches!(delimiter, '.' | '/' | '\\' | '@' | '_' | ':')
+    }
+
     fn is_viqr_mark(ch: char) -> bool {
         matches!(ch, '\'' | '`' | '?' | '~' | '.' | '-' | '^' | '+' | '(')
     }
@@ -853,18 +875,7 @@ impl Engine {
     }
 
     fn keeps_composed_word_before_digit(&self) -> bool {
-        if self.display == self.raw || !has_vietnamese_diacritics(&self.display) {
-            return false;
-        }
-        let raw = self.raw_word();
-        if crate::dict::is_english_word(&raw) {
-            return false;
-        }
-        crate::dict::is_vietnamese_word_with_custom(
-            &self.current_word(),
-            self.config.allow_fjwz,
-            &self.config.user_dict_words,
-        ) || is_consonant_abbreviation(&self.display)
+        is_composed_vietnamese_word(&self.config, &self.display, &self.raw_word())
     }
 
     pub(crate) fn diff_action(&self, old_display: &[char]) -> EngineAction {
@@ -1014,6 +1025,7 @@ impl Engine {
         self.char_raw_starts.clear();
         self.had_transform = false;
         self.word_bypassed = false;
+        self.leading_delim = None;
         self.stashed_undo_display = None;
         self.escapes.clear();
         self.reset_pending_keys();

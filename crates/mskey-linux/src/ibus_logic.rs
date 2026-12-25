@@ -27,6 +27,7 @@ pub const IBUS_CAP_SURROUNDING_TEXT: u32 = 1 << 5;
 pub const SURROUNDING_SETTLE: Duration = Duration::from_millis(600);
 pub const RESET_ECHO: Duration = Duration::from_millis(250);
 pub const PASTE_ECHO: Duration = Duration::from_millis(1000);
+pub const PASTE_ECHO_AFTER_SEND: Duration = Duration::from_millis(300);
 pub const SELECTION_COPY_LIMIT: Duration = Duration::from_millis(800);
 const RECENT_WORD_LIMIT: usize = 16;
 const EVDEV_BACKSPACE: u32 = 14;
@@ -256,19 +257,15 @@ impl IbusSession {
         self.engine.set_clipboard_text(text);
     }
 
-    pub fn needs_clipboard_for_key(&self, keyval: u32, state: u32) -> bool {
+    pub fn needs_clipboard_for_key(&mut self, keyval: u32, state: u32) -> bool {
         if self.secure_input || (state & (IBUS_RELEASE_MASK | SHORTCUT_MASK)) != 0 {
             return false;
         }
         let Some(ch) = macro_delimiter_char(keyval) else {
             return false;
         };
-        let cfg = self.engine.config();
-        cfg.macro_enabled
-            && self.engine.is_active_delimiter(ch)
-            && (!cfg.macro_trigger_tab_only || ch == '\t')
-            && !self.engine.current_word().is_empty()
-            && cfg.macros.iter().any(|m| m.enabled && m.expansion.contains("{clipboard}"))
+        self.settle_surrounding();
+        self.engine.macro_needs_clipboard(ch)
     }
 
     pub fn set_surrounding_text(&mut self, text: String, cursor: u32) {
@@ -384,6 +381,13 @@ impl IbusSession {
             .is_some_and(|(_, at)| at.elapsed() >= SURROUNDING_SETTLE)
         {
             self.recent_words.pop_front();
+        }
+    }
+
+    fn settle_surrounding(&mut self) {
+        self.forget_old_words();
+        if self.surrounding_pending && self.recent_words.is_empty() && !self.typed_just_now() {
+            self.apply_pending_surrounding();
         }
     }
 
@@ -740,6 +744,22 @@ impl IbusSession {
         }
     }
 
+    pub fn paste_sent(&mut self, delay_ms: u32) {
+        if let Some(echo) = self.paste_echo.as_mut() {
+            echo.until =
+                Instant::now() + PASTE_ECHO_AFTER_SEND + Duration::from_millis(delay_ms.into());
+        }
+    }
+
+    pub fn cancel_paste_echo(&mut self) {
+        if let Some(echo) = self.paste_echo.as_mut() {
+            echo.presses_left = echo.presses_left.saturating_sub(1);
+            if echo.presses_left == 0 {
+                self.paste_echo = None;
+            }
+        }
+    }
+
     fn take_paste_echo(&mut self, keyval: u32, state: u32) -> bool {
         let Some(echo) = self.paste_echo.as_mut() else {
             return false;
@@ -759,8 +779,9 @@ impl IbusSession {
             )
         };
         if is_modifier {
-            if released && echo.presses_left == 0 {
+            if echo.presses_left == 0 {
                 self.paste_echo = None;
+                return false;
             }
             return true;
         }
@@ -788,10 +809,7 @@ impl IbusSession {
         }
         let shortcut = (state & SHORTCUT_MASK) != 0;
         let typing = !shortcut && (keyval == KEY_BACKSPACE || keyval_to_char(keyval).is_some());
-        self.forget_old_words();
-        if self.surrounding_pending && self.recent_words.is_empty() && !self.typed_just_now() {
-            self.apply_pending_surrounding();
-        }
+        self.settle_surrounding();
         if typing {
             if self.preedit.is_empty() {
                 if self.recent_words.len() == RECENT_WORD_LIMIT {
@@ -1059,7 +1077,7 @@ impl IbusSession {
                     let word = self.encoded_word();
                     self.expected_surrounding_tail = if word.is_empty() { None } else { Some(word) };
                 } else {
-                    self.engine.reset_word();
+                    self.engine.step_back_delimiter();
                 }
                 return IbusProcessResult { handled: false, ops };
             }

@@ -6,16 +6,16 @@ use mskey_core::{Config, Engine, EngineAction, InputMethod};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HFONT, InvalidateRect,
-    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow,
+    PAINTSTRUCT,
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_GETSEL, EM_REPLACESEL, EM_SETMARGINS, EM_SETSEL, EM_UNDO, ODT_BUTTON};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
     VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DLGC_WANTTAB, DefWindowProcW, DestroyWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, GetClientRect, GetNextDlgTabItem, GetParent, LB_ADDSTRING, LB_GETCURSEL,
+    DLGC_WANTTAB, DefWindowProcW, DestroyWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, GetClientRect, GetNextDlgTabItem, GetParent, IDOK, LB_ADDSTRING, LB_GETCURSEL,
     LB_RESETCONTENT, LBS_NOTIFY, GetDlgItem, SendMessageW, WM_CHAR, WM_CLEAR, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_CTLCOLOREDIT, WM_CUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_PASTE, WM_UNDO,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_GETDLGCODE, WM_PAINT, WM_SETTINGCHANGE, WS_BORDER,
@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::dialog_helpers::{
     combo_index, create_modal_window, current_palette, handle_ctl_color, handle_draw_combo_or_btn,
-    make_child, make_combo, make_edit, make_owner_button, read_window_text, register_tool_class, reset_combo_items,
+    make_child, make_combo, make_edit, make_owner_button, read_window_text, register_tool_class, repaint, reset_combo_items,
     run_modal_loop, run_modal_loop_with_focus, scale_px, set_cue_banner, window_dpi, write_window_text,
 };
 use crate::platform::to_wide;
@@ -128,14 +128,12 @@ pub(crate) fn swap_dialog_brushes(bg_br: &mut HBRUSH, in_br: &mut HBRUSH, pal: T
     }
 }
 
-pub(crate) fn redraw_with_palette(hwnd: HWND, combo: HWND, pal: ThemePalette) {
+pub(crate) fn redraw_with_palette(hwnd: HWND, combos: &[HWND], pal: ThemePalette) {
     apply_dwm_dark_titlebar(hwnd, pal.dark);
-    if !combo.is_null() {
-        apply_combo_theme(combo, pal.dark);
+    for combo in combos {
+        apply_combo_theme(*combo, pal.dark);
     }
-    unsafe {
-        RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-    }
+    repaint(hwnd);
 }
 
 fn retheme_extras(hwnd: HWND, pal: ThemePalette) {
@@ -146,7 +144,7 @@ fn retheme_extras(hwnd: HWND, pal: ThemePalette) {
         })
     });
     if let Some(combo) = combo {
-        redraw_with_palette(hwnd, combo, pal);
+        redraw_with_palette(hwnd, &[combo], pal);
     }
 }
 
@@ -518,7 +516,7 @@ unsafe extern "system" fn typing_preview_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 slot.borrow_mut().as_mut().map(|state| swap_dialog_brushes(&mut state.bg_br, &mut state.in_br, pal))
             });
             if open.is_some() {
-                redraw_with_palette(hwnd, unsafe { GetDlgItem(hwnd, ID_TRY_METHOD as i32) }, pal);
+                redraw_with_palette(hwnd, &[unsafe { GetDlgItem(hwnd, ID_TRY_METHOD as i32) }], pal);
             }
             0
         }
@@ -721,8 +719,12 @@ fn export_dict_txt(hwnd: HWND) {
     }
 }
 
+fn dict_command(id: usize, in_word_field: bool) -> usize {
+    if id == IDOK as usize && in_word_field { ID_DICT_ADD } else { id }
+}
+
 fn handle_dict_cmd(hwnd: HWND, id: usize, code: usize, st: DictDlg) {
-    match id {
+    match dict_command(id, unsafe { GetFocus() } == st.edit) {
         ID_DICT_SEARCH if code == DICT_EN_CHANGE_CODE => {
             reload_dict_list(st.list, st.search_edit);
         }
@@ -847,7 +849,7 @@ unsafe extern "system" fn dict_wnd_proc(
                 c.borrow_mut().as_mut().map(|st| swap_dialog_brushes(&mut st.bg_br, &mut st.in_br, pal))
             });
             if open.is_some() {
-                redraw_with_palette(hwnd, ptr::null_mut(), pal);
+                redraw_with_palette(hwnd, &[], pal);
             }
             0
         }
@@ -872,6 +874,7 @@ unsafe extern "system" fn dict_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog_helpers::tests::assert_follows_theme;
     use mskey_core::MacroEntry;
 
     #[test]
@@ -888,6 +891,20 @@ mod tests {
                 assert!(apart, "{:?} overlaps {:?}", (x, y, w, h), (ox, oy, ow, oh));
             }
         }
+    }
+
+    #[test]
+    fn enter_adds_the_word_only_from_the_word_field() {
+        assert_eq!(dict_command(IDOK as usize, true), ID_DICT_ADD);
+        assert_eq!(dict_command(IDOK as usize, false), IDOK as usize);
+        assert_eq!(dict_command(ID_DICT_DEL, true), ID_DICT_DEL);
+    }
+
+    #[test]
+    fn the_extras_preview_and_dictionary_follow_a_theme_change() {
+        assert_follows_theme("MSKeyTestThemeExtras", extras_wnd_proc);
+        assert_follows_theme("MSKeyTestThemePreview", typing_preview_proc);
+        assert_follows_theme("MSKeyTestThemeDict", dict_wnd_proc);
     }
 
     #[test]

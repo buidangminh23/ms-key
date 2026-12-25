@@ -238,6 +238,12 @@ enum HotkeyCapture {
     Accepted(HotkeyCombo),
 }
 
+impl HotkeyCapture {
+    fn consumes_key(&self) -> bool {
+        *self != HotkeyCapture::Waiting
+    }
+}
+
 fn hotkey_capture(keyval: u32, state: u32) -> HotkeyCapture {
     if is_modifier_keyval(keyval) {
         return HotkeyCapture::Waiting;
@@ -265,20 +271,22 @@ unsafe extern "C" fn on_cap_keypress(
     _: *mut c_void,
 ) -> c_int {
     let e = unsafe { &*ev };
-    match hotkey_capture(e.keyval, e.state) {
-        HotkeyCapture::Waiting => return 0,
+    let capture = hotkey_capture(e.keyval, e.state);
+    let consumed = c_int::from(capture.consumes_key());
+    match capture {
+        HotkeyCapture::Waiting => return consumed,
         HotkeyCapture::NeedsModifier => {
             let hint = CAP_HINT.with(|c| c.get());
             if !hint.is_null() {
                 set_label_text(hint, "Hãy giữ thêm Ctrl, Alt hoặc Super, hoặc dùng phím F1 đến F24.");
             }
-            return 0;
+            return consumed;
         }
         HotkeyCapture::Cancelled => {}
         HotkeyCapture::Accepted(combo) => CAP_OUT.with(|c| c.set(Some(combo))),
     }
     unsafe { gtk_widget_destroy(w) };
-    1
+    consumed
 }
 
 unsafe extern "C" fn on_cap_cancel(_: *mut GtkWidget, _: *mut c_void) {
@@ -418,6 +426,27 @@ mod tests {
         for key in [crate::keyval::KEY_ISO_LEVEL3_SHIFT, crate::keyval::KEY_NUM_LOCK] {
             assert_eq!(hotkey_capture(key, 0), HotkeyCapture::Waiting);
         }
+    }
+
+    #[test]
+    fn a_refused_key_does_not_reach_the_cancel_button() {
+        for key in [' ' as u32, crate::keyval::KEY_RETURN, 'a' as u32, KEY_ESCAPE] {
+            assert!(hotkey_capture(key, 0).consumes_key());
+        }
+        assert!(!hotkey_capture(crate::keyval::KEY_NUM_LOCK, 0).consumes_key());
+    }
+
+    #[test]
+    fn a_modifier_with_an_unknown_key_is_refused() {
+        const KEY_VOID_SYMBOL: u32 = 0x00ff_ffff;
+        assert_eq!(gdk_keyval_to_vk(KEY_VOID_SYMBOL), 0);
+        for state in [IBUS_CONTROL_MASK, IBUS_MOD1_MASK, IBUS_MOD4_MASK] {
+            assert_eq!(hotkey_capture(KEY_VOID_SYMBOL, state), HotkeyCapture::NeedsModifier);
+        }
+        assert_eq!(
+            hotkey_capture('k' as u32, IBUS_CONTROL_MASK),
+            HotkeyCapture::Accepted(combo(true, false, 'K' as u32))
+        );
     }
 
     #[test]

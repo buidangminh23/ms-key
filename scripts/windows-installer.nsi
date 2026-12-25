@@ -94,12 +94,37 @@ Function ${UN}WaitForRelease
   ${Next}
 FunctionEnd
 
+Function ${UN}FindAppProcess
+  nsExec::Exec /TIMEOUT=15000 '"$SYSDIR\cmd.exe" /D /C ""$SYSDIR\tasklist.exe" /NH /FI "IMAGENAME eq ${APP_EXE}" | "$SYSDIR\find.exe" /I "${APP_EXE}""'
+  Pop $1
+FunctionEnd
+
+Function ${UN}StartAppAgain
+  ${If} $AppWasRunning = 1
+    Call ${UN}FindAppProcess
+    ${GetParameters} $4
+    ClearErrors
+    ${GetOptions} $4 "/NOLAUNCH" $5
+    ${If} ${Errors}
+    ${AndIf} $1 == "1"
+    ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
+      UserInfo::GetAccountType
+      Pop $1
+      ${If} $1 == "Admin"
+        Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
+      ${Else}
+        Exec '"$INSTDIR\${APP_EXE}"'
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
+FunctionEnd
+
 Function ${UN}StopRunningApp
   StrCpy $AppWasRunning 0
   Call ${UN}AppIsLocked
   ${If} $0 = 1
-    nsExec::Exec /TIMEOUT=15000 '"$SYSDIR\cmd.exe" /D /C ""$SYSDIR\tasklist.exe" /NH /FI "IMAGENAME eq ${APP_EXE}" | "$SYSDIR\find.exe" /I "${APP_EXE}""'
-    Pop $1
+    Call ${UN}FindAppProcess
     ${If} $1 == "0"
       StrCpy $AppWasRunning 1
     ${EndIf}
@@ -125,7 +150,8 @@ Function un.TaskExists
   ${EndIf}
 FunctionEnd
 
-!macro StopWithError MESSAGE
+!macro StopWithError UN MESSAGE
+  Call ${UN}StartAppAgain
   SetErrorLevel 2
   MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}" /SD IDOK
   Abort "${MESSAGE}"
@@ -140,7 +166,7 @@ Section "MS Key" SecMain
     Call WaitForRelease
   ${EndIf}
   ${If} $0 = 1
-    !insertmacro StopWithError "Không thay được $INSTDIR\${APP_EXE} vì MS Key đang chạy hoặc tệp đang bị khoá, nên chưa cài đặt gì. Hãy thoát MS Key từ khay hệ thống rồi chạy lại trình cài đặt."
+    !insertmacro StopWithError "" "Không thay được $INSTDIR\${APP_EXE} vì MS Key đang chạy hoặc tệp đang bị khoá, nên chưa cài đặt gì. Hãy thoát MS Key từ khay hệ thống rồi chạy lại trình cài đặt."
   ${EndIf}
   ClearErrors
   SetOutPath "$INSTDIR"
@@ -149,7 +175,7 @@ Section "MS Key" SecMain
   File "/oname=THIRD-PARTY-NOTICES.txt" "${NOTICES_FILE}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   ${If} ${Errors}
-    !insertmacro StopWithError "Không ghi được tệp vào $INSTDIR nên việc cài đặt đã dừng."
+    !insertmacro StopWithError "" "Không ghi được tệp vào $INSTDIR nên việc cài đặt đã dừng."
   ${EndIf}
 
   CreateDirectory "$SMPROGRAMS\MS Key"
@@ -175,25 +201,27 @@ Section "MS Key" SecMain
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
 
-  ${GetParameters} $0
-  ClearErrors
-  ${GetOptions} $0 "/NOLAUNCH" $1
-  ${If} ${Errors}
-  ${AndIf} ${Silent}
-  ${AndIf} $AppWasRunning = 1
-    Exec '"$INSTDIR\${APP_EXE}"'
+  ${If} ${Silent}
+    Call StartAppAgain
   ${EndIf}
 SectionEnd
 
 Section "Uninstall"
-  Call un.StopRunningApp
-  StrCpy $3 $0
+  StrCpy $AppWasRunning 0
   Call un.TaskExists
   ${If} $0 = 1
     nsExec::Exec /TIMEOUT=15000 '"$SYSDIR\schtasks.exe" /Delete /TN ${AUTOSTART_TASK} /F'
     Pop $1
     Call un.TaskExists
   ${EndIf}
+  ${If} $0 = 1
+  ${AndIf} ${Silent}
+    !insertmacro StopWithError "un." "Không xoá được tác vụ tự khởi động ${AUTOSTART_TASK} nên chưa gỡ gì. Hãy gỡ lại và chọn Yes khi Windows hỏi quyền quản trị."
+  ${EndIf}
+  StrCpy $6 $0
+  Call un.StopRunningApp
+  StrCpy $3 $0
+  StrCpy $0 $6
   ${If} $3 = 1
   ${OrIf} $0 = 1
     ${IfNot} ${Silent}
@@ -204,14 +232,14 @@ Section "Uninstall"
     ${EndIf}
   ${EndIf}
   ${If} $3 = 1
-    !insertmacro StopWithError "Không xoá được $INSTDIR\${APP_EXE} vì MS Key đang chạy hoặc tệp đang bị khoá, nên chưa gỡ gì. Hãy thoát MS Key từ khay hệ thống rồi gỡ lại."
+    !insertmacro StopWithError "un." "Không xoá được $INSTDIR\${APP_EXE} vì MS Key đang chạy hoặc tệp đang bị khoá, nên chưa gỡ gì. Hãy thoát MS Key từ khay hệ thống rồi gỡ lại."
   ${EndIf}
   ${If} $0 = 1
-    !insertmacro StopWithError "Không xoá được tác vụ tự khởi động ${AUTOSTART_TASK} nên chưa gỡ gì. Hãy gỡ lại và chọn Yes khi Windows hỏi quyền quản trị."
+    !insertmacro StopWithError "un." "Không xoá được tác vụ tự khởi động ${AUTOSTART_TASK} nên chưa gỡ gì. Hãy gỡ lại và chọn Yes khi Windows hỏi quyền quản trị."
   ${EndIf}
   Delete "$INSTDIR\${APP_EXE}"
   ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-    !insertmacro StopWithError "Không xoá được $INSTDIR\${APP_EXE} nên việc gỡ cài đặt đã dừng. Hãy thử lại sau."
+    !insertmacro StopWithError "un." "Không xoá được $INSTDIR\${APP_EXE} nên việc gỡ cài đặt đã dừng. Hãy thử lại sau."
   ${EndIf}
   DeleteRegValue HKCU "${RUN_KEY}" "MSKey"
   Delete "$INSTDIR\LICENSE.txt"

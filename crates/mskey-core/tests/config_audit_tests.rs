@@ -139,6 +139,65 @@ fn a_stored_default_collision_is_repaired_only_while_unused() {
 }
 
 #[test]
+fn a_refused_hotkey_names_the_action_that_owns_it() {
+    let config = Config::default();
+    let taken = config.convert_selection_hotkey;
+    assert_eq!(
+        config.hotkey_refusal(HotkeyAction::UndoLastWord, taken, "Ctrl + Shift + F7").unwrap(),
+        "Tổ hợp Ctrl + Shift + F7 đang được dùng cho “Chuyển đổi vùng chọn”. Hãy chọn tổ hợp khác."
+    );
+    assert_eq!(config.hotkey_refusal(HotkeyAction::ConvertSelection, taken, ""), None);
+}
+
+#[test]
+fn stored_hotkeys_without_a_modifier_are_repaired() {
+    let bare = |shift, key_code| HotkeyCombo { ctrl: false, alt: false, shift, win_cmd: false, key_code };
+    let stored = Config {
+        switch_preset: SwitchPreset::Custom,
+        custom_switch_hotkey: bare(false, 0x41),
+        clipboard_convert_hotkey: bare(true, 0x42),
+        convert_selection_hotkey: bare(false, 0x71),
+        undo_last_word_hotkey: bare(false, 0),
+        ..Config::default()
+    };
+    let loaded = Config::from_json_str(&text(&stored)).unwrap();
+    assert_eq!(loaded.custom_switch_hotkey, HotkeyCombo::DEFAULT_CUSTOM_SWITCH);
+    assert_eq!(loaded.clipboard_convert_hotkey, HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT);
+    assert_eq!(loaded.convert_selection_hotkey, stored.convert_selection_hotkey);
+    assert_eq!(loaded.undo_last_word_hotkey, stored.undo_last_word_hotkey);
+
+    let default_is_taken = Config {
+        clipboard_convert_hotkey: bare(false, 0x42),
+        undo_last_word_hotkey: HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT,
+        ..Config::default()
+    };
+    let loaded = Config::from_json_str(&text(&default_is_taken)).unwrap();
+    assert_eq!(loaded.hotkey_for(HotkeyAction::ClipboardConvert), None);
+    assert_eq!(loaded.clipboard_convert_hotkey, bare(false, 0));
+    assert_eq!(loaded.undo_last_word_hotkey, HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT);
+}
+
+#[test]
+fn typed_shortcuts_prefer_the_exact_entry_and_stored_ones_keep_vietnamese_case() {
+    let macros = [entry("đn", "x", true), entry("Đn", "y", true), entry("Vn", "z", false)];
+    let find = |typed: &str| MacroEntry::find_typed(&macros, typed, |_| true);
+    assert_eq!((find("đn"), find("Đn"), find("ĐN")), (Some(0), Some(1), Some(0)));
+    assert_eq!(find("VN"), Some(2));
+    assert_eq!(MacroEntry::find_typed(&macros, "vn", |m| m.enabled), None);
+    assert_ne!(MacroEntry::key("đn"), MacroEntry::key("Đn"));
+    assert_eq!(MacroEntry::key(" VN "), MacroEntry::key("vn"));
+
+    let mut engine = mskey_core::Engine::new(with_macros(macros.to_vec()));
+    for (typed, expansion) in [("ddn", "x"), ("DDn", "y")] {
+        for ch in typed.chars() {
+            engine.process_key(ch);
+        }
+        let action = engine.process_delimiter(' ');
+        assert!(format!("{action:?}").contains(expansion), "{typed}: {action:?}");
+    }
+}
+
+#[test]
 fn dictionary_import_ignores_a_byte_order_mark() {
     assert_eq!(
         Config::parse_user_dict_text("\u{FEFF}# MS Key User Dictionary\r\ndeskflow\r\n"),
@@ -158,6 +217,33 @@ fn evkey_macros_split_at_the_first_separator() {
             entry("hn", "Hà Nội", true),
             entry("eq", "a=b", true),
             entry("url", "https://b.vn", true),
+        ]
+    );
+}
+
+#[test]
+fn evkey_shortcuts_may_contain_an_equals_sign() {
+    let import = |body: &str| Config::import_evkey_tree(&format!("[macro]\n{body}")).macros;
+    let colon_lines = [("=>:⇒", "=>", "⇒"), ("!=:≠", "!=", "≠"), (">=:≥", ">=", "≥")];
+    for (line, shortcut, expansion) in colon_lines {
+        assert_eq!(import(line), [entry(shortcut, expansion, true)], "{line}");
+    }
+    assert_eq!(
+        import("a=b:c\nvn:Việt Nam\nweb=https://a.vn\nl=k:https://b.vn"),
+        [
+            entry("a=b", "c", true),
+            entry("vn", "Việt Nam", true),
+            entry("web", "https://a.vn", true),
+            entry("l=k", "https://b.vn", true),
+        ]
+    );
+    assert_eq!(
+        import("gio=8:30\nweb=https://a.vn\nvui=:)\n:)=cười"),
+        [
+            entry("gio", "8:30", true),
+            entry("web", "https://a.vn", true),
+            entry("vui", ":)", true),
+            entry(":)", "cười", true),
         ]
     );
 }
@@ -325,6 +411,54 @@ fn changes_saved_while_the_sync_file_is_unreachable_arrive_later() {
 }
 
 #[test]
+fn changes_that_cannot_be_written_to_the_sync_file_arrive_later() {
+    let disk = Sandbox::new("readonly");
+    let mut config = disk.config();
+    config.user_dict_words = vec!["a".into(), "gone".into()];
+    disk.save(&config).unwrap();
+    let base_path = sync_base_path(&disk.local());
+    let base = fs::read_to_string(&base_path).unwrap();
+
+    let staged = disk.dir.join(format!("shared.json.{}.tmp", std::process::id()));
+    fs::create_dir(&staged).unwrap();
+    let writable = fs::metadata(disk.shared()).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(disk.shared(), read_only).unwrap();
+    if fs::OpenOptions::new().write(true).open(disk.shared()).is_ok() {
+        fs::set_permissions(disk.shared(), writable).unwrap();
+        fs::remove_dir(&staged).unwrap();
+        eprintln!("skipped: this user can write to read-only files");
+        return;
+    }
+    config.user_dict_words = vec!["a".into(), "b".into()];
+    let blocked = disk.save(&config);
+    fs::set_permissions(disk.shared(), writable).unwrap();
+    fs::remove_dir(&staged).unwrap();
+    assert!(blocked.is_err());
+    assert_eq!(fs::read_to_string(&base_path).unwrap(), base);
+    assert_eq!(read(&disk.shared()).user_dict_words, ["a", "gone"]);
+
+    disk.save(&config).unwrap();
+    assert_eq!(read(&disk.shared()).user_dict_words, ["a", "b"]);
+}
+
+#[test]
+fn an_item_received_from_the_sync_file_can_be_deleted_everywhere() {
+    let disk = Sandbox::new("pullbase");
+    disk.save(&Config { user_dict_words: vec!["a".into()], ..disk.config() }).unwrap();
+    let shared = Config { user_dict_words: vec!["a".into(), "b".into()], ..disk.config() };
+    fs::write(disk.shared(), text(&shared)).unwrap();
+
+    let mut config = disk.start();
+    assert_eq!(config.user_dict_words, ["a", "b"]);
+    config.user_dict_words.pop();
+    disk.save(&config).unwrap();
+    assert_eq!(read(&disk.shared()).user_dict_words, ["a"]);
+    assert_eq!(disk.start().user_dict_words, ["a"]);
+}
+
+#[test]
 fn a_first_push_that_fails_is_still_remembered() {
     let disk = Sandbox::new("first");
     let unsynced = Config { sync_config_path: String::new(), ..Config::default() };
@@ -338,6 +472,65 @@ fn a_first_push_that_fails_is_still_remembered() {
         .unwrap();
     disk.save(&config).unwrap();
     assert_eq!(read(&disk.shared()).user_dict_words, ["c", "a"]);
+}
+
+#[test]
+fn items_never_pushed_before_the_first_merge_base_reach_both_files() {
+    let disk = Sandbox::new("upgrade");
+    let shared = Config {
+        user_dict_words: vec!["a".into(), "theirs".into(), "old".into()],
+        ..disk.config()
+    };
+    fs::write(disk.shared(), text(&shared)).unwrap();
+    age(&disk.shared(), 60);
+    let mut config = disk.config();
+    config.user_dict_words = vec!["a".into(), "old".into(), "mine".into()];
+    config.macros = vec![entry("dc", "địa chỉ", true)];
+    config.save_current_as_profile("Riêng");
+    fs::write(disk.local(), text(&config)).unwrap();
+
+    let mut started = disk.start();
+    assert_eq!(started, config);
+    started.modern_tone = !started.modern_tone;
+    started.user_dict_words.remove(1);
+    disk.save(&started).unwrap();
+    let pushed = read(&disk.shared());
+    assert_eq!(pushed.user_dict_words, ["a", "theirs", "mine"]);
+    assert_eq!(pushed.macros, config.macros);
+    assert_eq!(pushed.profiles, config.profiles);
+    assert_eq!(pushed.modern_tone, started.modern_tone);
+
+    let restarted = disk.start();
+    assert_eq!(restarted.user_dict_words, ["a", "theirs", "mine"]);
+    assert_eq!(restarted.macros, config.macros);
+    assert_eq!(read(&disk.shared()), restarted);
+}
+
+#[test]
+fn a_first_push_to_an_unreachable_file_keeps_unsent_items_and_deletions() {
+    for restart_first in [false, true] {
+        let disk = Sandbox::new(&format!("firstaway{restart_first}"));
+        let mut config = disk.config();
+        config.user_dict_words = vec!["a".into(), "old".into(), "mine".into()];
+        fs::write(disk.local(), text(&config)).unwrap();
+        fs::create_dir(disk.shared()).unwrap();
+        config.user_dict_words.remove(1);
+        assert!(disk.save(&config).is_err());
+        fs::remove_dir(disk.shared()).unwrap();
+        let other = Config {
+            user_dict_words: vec!["a".into(), "old".into(), "theirs".into()],
+            ..disk.config()
+        };
+        fs::write(disk.shared(), text(&other)).unwrap();
+
+        if restart_first {
+            config = disk.start();
+            assert_eq!(config.user_dict_words, ["a", "theirs", "mine"]);
+        }
+        disk.save(&config).unwrap();
+        assert_eq!(read(&disk.shared()).user_dict_words, ["a", "theirs", "mine"]);
+        assert_eq!(disk.start().user_dict_words, ["a", "theirs", "mine"]);
+    }
 }
 
 #[test]

@@ -9,6 +9,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClientRect, IDOK, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_PAINT,
+    WM_SETTINGCHANGE,
 };
 
 use crate::dialog_helpers::{
@@ -19,6 +20,7 @@ use crate::dialog_helpers::{
 use crate::state::with_state;
 use crate::theme::{create_ui_font, fill_solid};
 use crate::ui_actions::edit_config;
+use crate::ui_extras::{redraw_with_palette, swap_dialog_brushes};
 
 const ID_CUST_SAVE: usize = 6501;
 const ID_CUST_RESET: usize = 6502;
@@ -167,6 +169,15 @@ unsafe extern "system" fn custom_wnd_proc(
             }
             0
         }
+        WM_SETTINGCHANGE => {
+            let open = CUSTOM_STATE.with(|c| {
+                c.borrow_mut().as_mut().map(|st| swap_dialog_brushes(&mut st.bg_br, &mut st.in_br, pal))
+            });
+            if open.is_some() {
+                redraw_with_palette(hwnd, &[], pal);
+            }
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(hwnd) };
             0
@@ -189,6 +200,12 @@ unsafe extern "system" fn custom_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog_helpers::tests::assert_follows_theme;
+
+    #[test]
+    fn the_custom_keymap_dialog_follows_a_theme_change() {
+        assert_follows_theme("MSKeyTestThemeCustom", custom_wnd_proc);
+    }
 
     #[test]
     fn every_key_of_the_map_can_be_seen_and_edited() {

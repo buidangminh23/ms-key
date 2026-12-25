@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClientRect, IDOK, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN,
-    WM_PAINT, WM_SYSKEYDOWN,
+    WM_PAINT, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
 };
 
 use crate::dialog_helpers::{
@@ -24,6 +24,7 @@ use crate::dialog_helpers::{
 use crate::platform::{read_clipboard_text, write_clipboard_text};
 use crate::state::with_state;
 use crate::theme::{create_ui_font, fill_solid};
+use crate::ui_extras::{redraw_with_palette, swap_dialog_brushes};
 use crate::trace_win::warn;
 
 const ID_CONV_FROM: usize = 6101;
@@ -33,6 +34,12 @@ const ID_CONV_INPUT: usize = 6104;
 const ID_CONV_READ: usize = 6105;
 const ID_CONV_RUN: usize = 6106;
 const ID_CONV_CLOSE: usize = 6107;
+
+const CONV_LABELS: [&str; 3] = ["Bảng mã nguồn", "Bảng mã đích", "Chuyển hoa/thường"];
+const CONV_LABEL_W: i32 = 128;
+const CAP_HINT_W: i32 = 332;
+const CAP_HINT: &str = "Nhấn phím tắt mới (vd Ctrl + Shift + F6)";
+const CAP_NEEDS_MODIFIER: &str = "Giữ thêm Ctrl, Alt hoặc Win, hoặc dùng F1 đến F24";
 
 const CONV_TARGETS: [(&str, ConvertEncoding); 5] = [
     ("Unicode", ConvertEncoding::Unicode),
@@ -83,6 +90,12 @@ thread_local! {
 pub fn show_converter_dialog(parent: HWND) {
     register_tool_class("MSKeyConvDlg", conv_wnd_proc);
     let modal = create_modal_window(parent, "MSKeyConvDlg", "Chuyển mã Clipboard & Văn bản", 464, 324);
+    if modal.is_null() {
+        return;
+    }
+    if let (Some(st), Some(text)) = (CONV_STATE.with(|c| *c.borrow()), read_clipboard_text()) {
+        write_window_text(st.edit, &text);
+    }
     run_modal_loop(parent, modal);
 }
 
@@ -109,14 +122,13 @@ unsafe extern "system" fn conv_wnd_proc(
                 "Chuẩn hóa dấu mới (hoà)",
                 "Chuẩn hóa dấu cũ (hòa)",
             ];
-            make_child(hwnd, "STATIC", "Bảng mã nguồn", 0, 16, 16, 120, 24, 0, font, dpi);
-            let from_cb = make_combo(hwnd, 140, 12, 228, 28, ID_CONV_FROM, &source_labels(), 0, font, dpi);
-            make_child(hwnd, "STATIC", "Bảng mã đích", 0, 16, 52, 120, 24, 0, font, dpi);
-            let to_cb = make_combo(hwnd, 140, 48, 228, 28, ID_CONV_TO, &target_labels(), 0, font, dpi);
-            make_child(hwnd, "STATIC", "Chuyển hoa/thường", 0, 16, 88, 120, 24, 0, font, dpi);
-            let case_cb = make_combo(hwnd, 140, 84, 228, 28, ID_CONV_CASE, cases, 0, font, dpi);
-            let initial = read_clipboard_text().unwrap_or_default();
-            let edit = make_edit(hwnd, &initial, 16, 124, 432, 140, ID_CONV_INPUT, true, font, dpi);
+            for (row, label) in (0..).zip(CONV_LABELS) {
+                make_child(hwnd, "STATIC", label, 0, 16, 16 + row * 36, CONV_LABEL_W, 24, 0, font, dpi);
+            }
+            let from_cb = make_combo(hwnd, 148, 12, 220, 28, ID_CONV_FROM, &source_labels(), 0, font, dpi);
+            let to_cb = make_combo(hwnd, 148, 48, 220, 28, ID_CONV_TO, &target_labels(), 0, font, dpi);
+            let case_cb = make_combo(hwnd, 148, 84, 220, 28, ID_CONV_CASE, cases, 0, font, dpi);
+            let edit = make_edit(hwnd, "", 16, 124, 432, 140, ID_CONV_INPUT, true, font, dpi);
             make_owner_button(hwnd, "Đọc Clipboard", 16, 276, 128, 32, ID_CONV_READ, font, dpi);
             make_owner_button(hwnd, "Chuyển & Chép", 156, 276, 152, 32, ID_CONV_RUN, font, dpi);
             make_owner_button(hwnd, "Đóng", 364, 276, 84, 32, ID_CONV_CLOSE, font, dpi);
@@ -192,6 +204,18 @@ unsafe extern "system" fn conv_wnd_proc(
                     },
                     _ => {}
                 }
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            let open = CONV_STATE.with(|c| {
+                c.borrow_mut().as_mut().map(|st| {
+                    swap_dialog_brushes(&mut st.bg_br, &mut st.in_br, pal);
+                    [st.from_cb, st.to_cb, st.case_cb]
+                })
+            });
+            if let Some(combos) = open {
+                redraw_with_palette(hwnd, &combos, pal);
             }
             0
         }
@@ -283,11 +307,11 @@ unsafe extern "system" fn cap_wnd_proc(
             let hint = make_child(
                 hwnd,
                 "STATIC",
-                "Nhấn phím tắt mới (vd Ctrl + Shift + F6)",
+                CAP_HINT,
                 0,
                 16,
                 16,
-                332,
+                CAP_HINT_W,
                 24,
                 0,
                 font,
@@ -314,7 +338,7 @@ unsafe extern "system" fn cap_wnd_proc(
                 }
                 HotkeyCapture::NeedsModifier => {
                     if let Some(st) = CAP_STATE.get() {
-                        write_window_text(st.hint, "Hãy giữ thêm Ctrl, Alt hoặc Win, hoặc dùng F1 đến F24");
+                        write_window_text(st.hint, CAP_NEEDS_MODIFIER);
                     }
                 }
                 HotkeyCapture::Cancelled => unsafe {
@@ -351,6 +375,14 @@ unsafe extern "system" fn cap_wnd_proc(
             unsafe { DestroyWindow(hwnd) };
             0
         }
+        WM_SETTINGCHANGE => {
+            if let Some(mut st) = CAP_STATE.get() {
+                unsafe { DeleteObject(std::mem::replace(&mut st.bg_br, CreateSolidBrush(pal.card_bg))) };
+                CAP_STATE.set(Some(st));
+                redraw_with_palette(hwnd, &[], pal);
+            }
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(hwnd) };
             0
@@ -371,6 +403,7 @@ unsafe extern "system" fn cap_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog_helpers::tests::{assert_follows_theme, text_width};
 
     fn combo(modifiers: &str, key_code: u32) -> HotkeyCombo {
         HotkeyCombo {
@@ -380,6 +413,24 @@ mod tests {
             win_cmd: modifiers.contains('w'),
             key_code,
         }
+    }
+
+    #[test]
+    fn labels_and_hints_fit_on_their_single_line() {
+        for dpi in [96, 120, 144, 168, 192] {
+            for (texts, width) in [(&CONV_LABELS[..], CONV_LABEL_W), (&[CAP_HINT, CAP_NEEDS_MODIFIER][..], CAP_HINT_W)] {
+                for text in texts {
+                    let needed = text_width(text, dpi);
+                    assert!(needed > 0 && needed <= scale_px(width, dpi), "{text}: {needed} at {dpi}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_converter_and_hotkey_dialogs_follow_a_theme_change() {
+        assert_follows_theme("MSKeyTestThemeConv", conv_wnd_proc);
+        assert_follows_theme("MSKeyTestThemeCap", cap_wnd_proc);
     }
 
     #[test]

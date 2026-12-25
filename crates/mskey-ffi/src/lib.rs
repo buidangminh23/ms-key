@@ -7,7 +7,6 @@ use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 use mskey_core::{
     CaseTransform, Charset, Config, ConvertEncoding, Engine, EngineAction,
@@ -88,8 +87,10 @@ fn read_config_object(path: &Path) -> io::Result<Option<Map<String, Value>>> {
     Ok(Some(serde_json::from_str(raw)?))
 }
 
-fn modified_at(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|meta| meta.modified()).ok()
+fn config_from(fields: &Map<String, Value>) -> io::Result<Config> {
+    Config::load_json(&serde_json::to_string(fields)?)
+        .map(|(config, _)| config)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 fn replace_file(path: &Path, body: &str) -> io::Result<()> {
@@ -114,25 +115,93 @@ fn replace_file(path: &Path, body: &str) -> io::Result<()> {
     replaced
 }
 
-fn store_vietnamese_enabled(path: &Path, sync_path: Option<&Path>, enabled: bool) -> io::Result<()> {
-    let local = read_config_object(path)?;
-    let newer_shared = sync_path
-        .filter(|sync| *sync != path && modified_at(sync) > modified_at(path))
-        .and_then(|sync| read_config_object(sync).ok().flatten());
-    let mut fields = match (newer_shared, local) {
-        (Some(mut shared), local) => {
-            let own_sync_path = local.and_then(|mut fields| fields.remove("sync_config_path"));
-            shared.insert(
-                "sync_config_path".to_string(),
-                own_sync_path.unwrap_or_else(|| Value::String(String::new())),
-            );
-            shared
-        }
-        (None, Some(local)) => local,
-        (None, None) => serde_json::from_str(&Config::default().to_json_pretty()?)?,
+const MIGRATED_FIELDS: [&str; 3] = ["config_version", "show_switch_osd", "show_caret_osd"];
+
+fn adopt_shared_changes(
+    path: &Path,
+    sync_path: &Path,
+    fields: &mut Map<String, Value>,
+) -> io::Result<()> {
+    let local = config_from(fields)?;
+    if local.sync_config_path.trim().is_empty() {
+        return Ok(());
+    }
+    let Some(merged) = local.pull_from_sync_file(path, sync_path)? else {
+        return Ok(());
     };
+    let (before, after) = (serde_json::to_value(&local)?, serde_json::to_value(&merged)?);
+    let stored_version = fields.get("config_version").and_then(Value::as_u64).unwrap_or(0);
+    let is_migrated = stored_version < u64::from(local.config_version);
+    for (name, value) in after.as_object().into_iter().flatten() {
+        if before[name] != *value || (is_migrated && MIGRATED_FIELDS.contains(&name.as_str())) {
+            fields.insert(name.clone(), value.clone());
+        }
+    }
+    replace_file(path, &serde_json::to_string_pretty(fields)?)
+}
+
+fn share_changes(
+    path: &Path,
+    sync_path: &Path,
+    previous: Option<&str>,
+    current: &Config,
+) -> io::Result<()> {
+    if current.sync_config_path.trim().is_empty() {
+        return Ok(());
+    }
+    current.push_to_sync_file(path, previous, sync_path)
+}
+
+fn report_sync_failure(sync_path: &Path, result: io::Result<()>) {
+    if let Err(err) = result {
+        eprintln!("mskey: cannot sync {}: {err}", sync_path.display());
+    }
+}
+
+fn store_vietnamese_enabled(path: &Path, sync_path: Option<&Path>, enabled: bool) -> io::Result<()> {
+    let mut fields = match read_config_object(path)? {
+        Some(fields) => fields,
+        None => serde_json::from_str(&Config::default().to_json_pretty()?)?,
+    };
+    if let Some(sync_path) = sync_path {
+        report_sync_failure(sync_path, adopt_shared_changes(path, sync_path, &mut fields));
+    }
+    let previous = config_from(&fields)?.to_json_pretty()?;
     fields.insert("vietnamese_enabled".to_string(), Value::Bool(enabled));
-    replace_file(path, &serde_json::to_string_pretty(&fields)?)
+    replace_file(path, &serde_json::to_string_pretty(&fields)?)?;
+    if let Some(sync_path) = sync_path {
+        let shared = share_changes(path, sync_path, Some(&previous), &config_from(&fields)?);
+        report_sync_failure(sync_path, shared);
+    }
+    Ok(())
+}
+
+fn load_synced_config(path: &Path, sync_path: &Path) -> io::Result<Config> {
+    let mut fields = read_config_object(path)?.ok_or(io::ErrorKind::NotFound)?;
+    adopt_shared_changes(path, sync_path, &mut fields)?;
+    config_from(&fields)
+}
+
+fn store_synced_config(path: &Path, sync_path: Option<&Path>, config: &Config) -> io::Result<()> {
+    let previous = match fs::read(path) {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let mut fields = match read_config_object(path) {
+        Ok(stored) => stored.unwrap_or_default(),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Map::new(),
+        Err(err) => return Err(err),
+    };
+    if let Value::Object(current) = serde_json::to_value(config)? {
+        fields.extend(current);
+    }
+    replace_file(path, &serde_json::to_string_pretty(&fields)?)?;
+    if let Some(sync_path) = sync_path {
+        let shared = share_changes(path, sync_path, previous.as_deref(), config);
+        report_sync_failure(sync_path, shared);
+    }
+    Ok(())
 }
 
 fn trace_kind(kind: Option<&str>) -> &'static str {
@@ -283,6 +352,41 @@ pub unsafe extern "C" fn mskey_load_config_json(raw_json: *const c_char) -> *mut
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_load_synced_config_json(
+    config_path: *const c_char,
+    sync_path: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let path = |raw| from_c_str(raw).filter(|path| !path.is_empty()).map(PathBuf::from);
+        let (Some(config_path), Some(sync_path)) = (path(config_path), path(sync_path)) else {
+            return ptr::null_mut();
+        };
+        load_synced_config(&config_path, &sync_path)
+            .and_then(|config| Ok(config.to_json_pretty()?))
+            .map(|json| to_c_string(&json))
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_save_synced_config_json(
+    config_path: *const c_char,
+    sync_path: *const c_char,
+    config_json: *const c_char,
+) -> bool {
+    catch_unwind(|| {
+        let path = |raw| from_c_str(raw).filter(|path| !path.is_empty()).map(PathBuf::from);
+        let config = from_c_str(config_json).and_then(|raw| Config::from_json_str(&raw).ok());
+        let (Some(config_path), Some(config)) = (path(config_path), config) else {
+            return false;
+        };
+        store_synced_config(&config_path, path(sync_path).as_deref(), &config).is_ok()
+    })
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mskey_keep_user_data(
     config_json: *const c_char,
     previous_json: *const c_char,
@@ -364,6 +468,16 @@ pub unsafe extern "C" fn mskey_reset_word(handle: *mut MsKeyHandle) {
         if let Some(h) = unsafe { handle.as_ref() } {
             let mut guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
             guard.reset_word();
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_step_back_delimiter(handle: *mut MsKeyHandle) {
+    let _ = catch_unwind(|| {
+        if let Some(h) = unsafe { handle.as_ref() } {
+            let mut guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+            guard.step_back_delimiter();
         }
     });
 }
@@ -673,17 +787,7 @@ pub unsafe extern "C" fn mskey_needs_clipboard(handle: *mut MsKeyHandle, codepoi
             return false;
         };
         let guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
-        let cfg = guard.config();
-        let typed = [guard.current_word(), guard.raw_word()].map(|word| word.to_lowercase());
-        cfg.macro_enabled
-            && (!cfg.macro_trigger_tab_only || ch == '\t')
-            && guard.is_active_delimiter(ch)
-            && !typed[0].is_empty()
-            && cfg.macros.iter().any(|m| {
-                m.enabled
-                    && m.expansion.contains("{clipboard}")
-                    && typed.contains(&m.shortcut.to_lowercase())
-            })
+        guard.macro_needs_clipboard(ch)
     })
     .unwrap_or(false)
 }

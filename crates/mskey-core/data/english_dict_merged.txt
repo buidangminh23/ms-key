@@ -4766,6 +4766,7 @@ dod
 dodd
 doddridge
 dodds
+dodder
 dodge
 doe
 does
@@ -16727,7 +16728,6 @@ usa
 usaaf
 usage
 usb
-usc
 usd
 usda
 use
@@ -17579,8 +17579,6 @@ wt
 wto
 wu
 wv
-ww
-www
 www.bibliobazaar.com
 wx
 wy

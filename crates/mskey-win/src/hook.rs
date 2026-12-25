@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use mskey_core::{EngineAction, HoldEnglishKey, SwitchPreset};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::Accessibility::{
+    HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent, WINEVENTPROC,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, GetKeyboardState, GetLastInputInfo, LASTINPUTINFO, ToUnicodeEx, VK_APPS,
     VK_BACK, VK_CAPITAL,
@@ -17,7 +19,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EVENT_OBJECT_FOCUS, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
+    CallNextHookEx, EVENT_OBJECT_FOCUS, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, LLKHF_INJECTED, KillTimer, PostMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
@@ -97,6 +99,7 @@ thread_local! {
     static WATCH: Cell<Option<HookWatch>> = const { Cell::new(None) };
     static LAST_SEEN_INPUT: Cell<u32> = const { Cell::new(0) };
     static READING_CLIPBOARD: Cell<bool> = const { Cell::new(false) };
+    static KEY_OVERTOOK_MACRO: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct HookGuard(PhantomData<HHOOK>);
@@ -111,42 +114,77 @@ impl Drop for HookGuard {
             }
             for hook in [hooks.keyboard, hooks.mouse] {
                 if !hook.is_null() {
-                    UnhookWindowsHookEx(hook);
+                    remove_input_hook(hook);
                 }
             }
             for hook in [hooks.foreground, hooks.focus] {
                 if !hook.is_null() {
-                    UnhookWinEvent(hook);
+                    stop_watching(hook);
                 }
             }
         }
     }
 }
 
+fn add_input_hook(kind: i32, callback: HOOKPROC) -> HHOOK {
+    #[cfg(test)]
+    if crate::state::test_keys::simulated() {
+        return test_io::add_input_hook(kind);
+    }
+    unsafe { SetWindowsHookExW(kind, callback, ptr::null_mut(), 0) }
+}
+
+fn remove_input_hook(hook: HHOOK) {
+    #[cfg(test)]
+    if crate::state::test_keys::simulated() {
+        return test_io::remove_input_hook(hook);
+    }
+    unsafe { UnhookWindowsHookEx(hook) };
+}
+
+fn replace_input_hook(slot: &mut HHOOK, kind: i32, callback: HOOKPROC) -> u32 {
+    let fresh = add_input_hook(kind, callback);
+    if fresh.is_null() {
+        return unsafe { GetLastError() };
+    }
+    let stale = std::mem::replace(slot, fresh);
+    if !stale.is_null() {
+        remove_input_hook(stale);
+    }
+    0
+}
+
 fn install_input_hooks(reason: &str) {
     let mut hooks = HOOKS.get();
-    let keyboard =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), ptr::null_mut(), 0) };
-    let keyboard_error = if keyboard.is_null() { unsafe { GetLastError() } } else { 0 };
-    let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), ptr::null_mut(), 0) };
-    let mouse_error = if mouse.is_null() { unsafe { GetLastError() } } else { 0 };
-    for (slot, fresh) in [(&mut hooks.keyboard, keyboard), (&mut hooks.mouse, mouse)] {
-        if !fresh.is_null() {
-            let stale = std::mem::replace(slot, fresh);
-            if !stale.is_null() {
-                unsafe { UnhookWindowsHookEx(stale) };
-            }
-        }
+    let only_missing = reason == "missing";
+    let (mut keyboard_error, mut mouse_error) = (0, 0);
+    if !only_missing || hooks.keyboard.is_null() {
+        keyboard_error = replace_input_hook(&mut hooks.keyboard, WH_KEYBOARD_LL, Some(keyboard_proc));
+        LAST_SEEN_INPUT.set(unsafe { GetTickCount() });
+    }
+    if !only_missing || hooks.mouse.is_null() {
+        mouse_error = replace_input_hook(&mut hooks.mouse, WH_MOUSE_LL, Some(mouse_proc));
     }
     HOOKS.set(hooks);
-    LAST_SEEN_INPUT.set(unsafe { GetTickCount() });
     mskey_core::trace_event!(
         "hooks",
         "install={reason} kb_err={keyboard_error} mouse_err={mouse_error}"
     );
 }
 
-fn watch_event(event: u32, callback: windows_sys::Win32::UI::Accessibility::WINEVENTPROC) -> HWINEVENTHOOK {
+fn stop_watching(hook: HWINEVENTHOOK) {
+    #[cfg(test)]
+    if crate::state::test_keys::simulated() {
+        return;
+    }
+    unsafe { UnhookWinEvent(hook) };
+}
+
+fn watch_event(event: u32, callback: WINEVENTPROC) -> HWINEVENTHOOK {
+    #[cfg(test)]
+    if crate::state::test_keys::simulated() {
+        return test_io::watch_event(event, callback);
+    }
     unsafe {
         SetWinEventHook(
             event,
@@ -178,12 +216,12 @@ fn reinstall_reason(
     unseen_ms: i32,
     since_silent_reinstall: Option<Duration>,
 ) -> Option<&'static str> {
-    if missing {
-        Some("missing")
-    } else if since_last_check >= Duration::from_millis(u64::from(WATCHDOG_PERIOD_MS) + STALL_MS) {
+    if since_last_check >= Duration::from_millis(u64::from(WATCHDOG_PERIOD_MS) + STALL_MS) {
         Some("stalled")
     } else if unseen_ms >= SILENT_MS && since_silent_reinstall.is_none_or(|age| age >= SILENT_RETRY) {
         Some("silent")
+    } else if missing {
+        Some("missing")
     } else {
         None
     }
@@ -201,15 +239,18 @@ fn unseen_input_ms() -> i32 {
 }
 
 unsafe extern "system" fn watchdog_proc(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+    check_hooks(Instant::now(), unseen_input_ms());
+}
+
+fn check_hooks(now: Instant, unseen_ms: i32) {
     let Some(mut watch) = WATCH.get() else {
         return;
     };
-    let now = Instant::now();
     let hooks = HOOKS.get();
     let reason = reinstall_reason(
         hooks.keyboard.is_null() || hooks.mouse.is_null(),
         now.duration_since(watch.last_check),
-        unseen_input_ms(),
+        unseen_ms,
         watch.last_silent_reinstall.map(|at| now.duration_since(at)),
     );
     watch.last_check = now;
@@ -259,22 +300,24 @@ unsafe extern "system" fn focus_event_proc(
     crate::uia::notify_focus_moved();
 }
 
-fn post_sync_ui(hwnd: HWND) {
-    if !hwnd.is_null() {
-        unsafe { PostMessageW(hwnd, WM_APP_SYNC_UI, 0, 0) };
+fn post(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    if hwnd.is_null() {
+        return;
     }
+    #[cfg(test)]
+    if crate::state::test_keys::simulated() {
+        return test_io::post(msg);
+    }
+    unsafe { PostMessageW(hwnd, msg, wparam, lparam) };
+}
+
+fn post_sync_ui(hwnd: HWND) {
+    post(hwnd, WM_APP_SYNC_UI, 0, 0);
 }
 
 fn post_caret_osd_if_enabled(hwnd: HWND, is_vi: bool, force_show: bool, caret_enabled: bool) {
-    if !hwnd.is_null() && (caret_enabled || force_show) {
-        unsafe {
-            PostMessageW(
-                hwnd,
-                WM_APP_UPDATE_CARET_OSD,
-                if is_vi { 1 } else { 0 },
-                if force_show { 1 } else { 0 },
-            );
-        }
+    if caret_enabled || force_show {
+        post(hwnd, WM_APP_UPDATE_CARET_OSD, usize::from(is_vi), isize::from(force_show));
     }
 }
 
@@ -382,9 +425,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code < 0 || lparam == 0 {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
-    let _call = HookCall::enter();
-    LAST_SEEN_INPUT.set(unsafe { GetTickCount() });
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+    let now = unsafe { GetTickCount() };
+    let _call = HookCall::for_event(kb.time, now, kb.flags & LLKHF_INJECTED != 0);
+    LAST_SEEN_INPUT.set(now);
     #[cfg(test)]
     let simulated_hardware = {
         let tag = e2e_gate::TAG.load(std::sync::atomic::Ordering::Relaxed);
@@ -412,7 +456,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let msg = wparam as u32;
     let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
     let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-    if crate::state::state_is_held_here() || READING_CLIPBOARD.get() {
+    if crate::state::state_is_held_here() || overtakes_a_macro(kb.vkCode as u16, is_down) {
         if tracing && (is_down || is_up) {
             trace_key(kb, is_down, crate::uia::is_password_focused(), "pass(busy)");
         }
@@ -543,6 +587,67 @@ pub(crate) mod e2e_gate {
     pub static TAG: AtomicUsize = AtomicUsize::new(0);
     pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
     pub static INJECTED: AtomicU64 = AtomicU64::new(0);
+}
+
+#[cfg(test)]
+mod test_io {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static NEXT: Cell<usize> = const { Cell::new(0) };
+        static REFUSED: Cell<i32> = const { Cell::new(0) };
+        static ADDED: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+        static REMOVED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static WATCHED: RefCell<Vec<(u32, WINEVENTPROC)>> = const { RefCell::new(Vec::new()) };
+        static POSTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn next_handle() -> usize {
+        NEXT.set(NEXT.get() + 1);
+        NEXT.get()
+    }
+
+    pub fn refuse(kind: i32) {
+        REFUSED.set(kind);
+    }
+
+    pub fn add_input_hook(kind: i32) -> HHOOK {
+        if REFUSED.get() == kind {
+            return ptr::null_mut();
+        }
+        ADDED.with_borrow_mut(|added| added.push(kind));
+        next_handle() as HHOOK
+    }
+
+    pub fn remove_input_hook(hook: HHOOK) {
+        REMOVED.with_borrow_mut(|removed| removed.push(hook as usize));
+    }
+
+    pub fn watch_event(event: u32, callback: WINEVENTPROC) -> HWINEVENTHOOK {
+        WATCHED.with_borrow_mut(|watched| watched.push((event, callback)));
+        next_handle() as HWINEVENTHOOK
+    }
+
+    pub fn post(msg: u32) {
+        POSTED.with_borrow_mut(|posted| posted.push(msg));
+    }
+
+    pub fn take_added() -> Vec<i32> {
+        ADDED.take()
+    }
+
+    pub fn take_removed() -> Vec<usize> {
+        REMOVED.take()
+    }
+
+    pub fn take_watched() -> Vec<(u32, WINEVENTPROC)> {
+        WATCHED.take()
+    }
+
+    pub fn take_posted() -> Vec<u32> {
+        POSTED.take()
+    }
 }
 
 enum KeyDecision {
@@ -1024,32 +1129,23 @@ fn check_hotkey_decision(
     None
 }
 
-fn macro_needs_clipboard(st: &AppState, delimiter: char) -> bool {
-    let cfg = st.engine.config();
-    if !cfg.macro_enabled || (cfg.macro_trigger_tab_only && delimiter != '\t') {
-        return false;
+fn overtakes_a_macro(vk: u16, is_down: bool) -> bool {
+    let reading = READING_CLIPBOARD.get();
+    if reading && is_down && !is_modifier_vk(vk) {
+        KEY_OVERTOOK_MACRO.set(true);
     }
-    let raw = st.engine.raw_word().to_lowercase();
-    if raw.is_empty() {
-        return false;
-    }
-    let shown = st.engine.current_word().to_lowercase();
-    cfg.macros.iter().any(|m| {
-        m.enabled && m.expansion.contains("{clipboard}") && {
-            let shortcut = m.shortcut.to_lowercase();
-            shortcut == raw || shortcut == shown
-        }
-    })
+    reading
 }
 
-fn read_clipboard_for_macro() -> (Option<String>, bool) {
+fn read_clipboard_for_macro(read: impl FnOnce() -> Option<String>) -> (Option<String>, bool) {
     if !within_hook_budget() {
         return (None, false);
     }
+    KEY_OVERTOOK_MACRO.set(false);
     READING_CLIPBOARD.set(true);
-    let text = crate::platform_extra::read_clipboard_text();
+    let text = read();
     READING_CLIPBOARD.set(false);
-    (text, within_hook_budget())
+    (text, within_hook_budget() && !KEY_OVERTOOK_MACRO.get())
 }
 
 fn finish_with_clipboard(
@@ -1152,7 +1248,7 @@ fn dispatch_typing_key_untraced(
         return KeyDecision::Pass;
     }
     if vk == VK_RETURN {
-        if !clipboard_ready && macro_needs_clipboard(st, '\n') {
+        if !clipboard_ready && st.engine.macro_needs_clipboard('\n') {
             return KeyDecision::NeedsClipboard;
         }
         return map_action(
@@ -1164,7 +1260,7 @@ fn dispatch_typing_key_untraced(
         );
     }
     if vk == VK_TAB {
-        if !clipboard_ready && macro_needs_clipboard(st, '\t') {
+        if !clipboard_ready && st.engine.macro_needs_clipboard('\t') {
             return KeyDecision::NeedsClipboard;
         }
         return map_action(
@@ -1175,7 +1271,18 @@ fn dispatch_typing_key_untraced(
             st,
         );
     }
-    let ch = match translate_vk_to_char(vk, scan, st.shift_down, st.caps_lock_on) {
+    let text = translate_vk_to_char(vk, scan, st.shift_down, st.caps_lock_on);
+    dispatch_key_text(st, vk, text, &cfg, clipboard_ready)
+}
+
+fn dispatch_key_text(
+    st: &mut AppState,
+    vk: u16,
+    text: KeyText,
+    cfg: &mskey_core::Config,
+    clipboard_ready: bool,
+) -> KeyDecision {
+    let ch = match text {
         KeyText::Char(ch) => ch,
         KeyText::Untracked => {
             st.engine.reset_word();
@@ -1188,7 +1295,7 @@ fn dispatch_typing_key_untraced(
             return KeyDecision::Pass;
         }
     };
-    if !clipboard_ready && st.engine.is_active_delimiter(ch) && macro_needs_clipboard(st, ch) {
+    if !clipboard_ready && st.engine.macro_needs_clipboard(ch) {
         return KeyDecision::NeedsClipboard;
     }
     let trailing = if ch == ' ' { Some(VK_SPACE) } else { None };
@@ -1196,7 +1303,7 @@ fn dispatch_typing_key_untraced(
         st.engine.process_key(ch),
         trailing,
         trailing.is_none().then_some(ch),
-        &cfg,
+        cfg,
         st,
     )
 }
@@ -1283,7 +1390,8 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
         dispatch_typing_key(st, vk, scan, focus, false)
     });
     if matches!(decision, KeyDecision::NeedsClipboard) {
-        let (clipboard, in_time) = read_clipboard_for_macro();
+        let (clipboard, in_time) =
+            read_clipboard_for_macro(crate::platform_extra::read_clipboard_text);
         decision = with_state(|st| {
             finish_with_clipboard(st, vk, scan, typing_focus, clipboard, in_time)
         });
@@ -1309,40 +1417,23 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
             crate::hook_send::convert_clipboard_now(charset);
         }
     } else {
-        unsafe {
-            if fx.should_save {
-                PostMessageW(fx.notify_hwnd, WM_APP_SAVE_CONFIG, 0, 0);
-            }
-            if fx.post_convert_clipboard {
-                PostMessageW(fx.notify_hwnd, WM_APP_CONVERT_CLIPBOARD, 0, 0);
-            }
-            if fx.sync_ui {
-                PostMessageW(fx.notify_hwnd, WM_APP_SYNC_UI, 0, 0);
-            }
-            if let Some(is_vi) = fx.osd_next {
-                PostMessageW(
-                    fx.notify_hwnd,
-                    crate::state::WM_APP_SHOW_OSD,
-                    if is_vi { 1 } else { 0 },
-                    0,
-                );
-            }
-            if let Some((is_vi, force_show)) = fx.caret_osd {
-                PostMessageW(
-                    fx.notify_hwnd,
-                    WM_APP_UPDATE_CARET_OSD,
-                    if is_vi { 1 } else { 0 },
-                    if force_show { 1 } else { 0 },
-                );
-            }
-            if let Some(target_fg) = fx.post_convert_selection {
-                PostMessageW(
-                    fx.notify_hwnd,
-                    WM_APP_CONVERT_SELECTION,
-                    target_fg,
-                    0,
-                );
-            }
+        if fx.should_save {
+            post(fx.notify_hwnd, WM_APP_SAVE_CONFIG, 0, 0);
+        }
+        if fx.post_convert_clipboard {
+            post(fx.notify_hwnd, WM_APP_CONVERT_CLIPBOARD, 0, 0);
+        }
+        if fx.sync_ui {
+            post_sync_ui(fx.notify_hwnd);
+        }
+        if let Some(is_vi) = fx.osd_next {
+            post(fx.notify_hwnd, crate::state::WM_APP_SHOW_OSD, usize::from(is_vi), 0);
+        }
+        if let Some((is_vi, force_show)) = fx.caret_osd {
+            post_caret_osd_if_enabled(fx.notify_hwnd, is_vi, force_show, true);
+        }
+        if let Some(target_fg) = fx.post_convert_selection {
+            post(fx.notify_hwnd, WM_APP_CONVERT_SELECTION, target_fg, 0);
         }
     }
     decision
@@ -1449,7 +1540,7 @@ fn translate_vk_to_char(vk: u16, scan: u32, shift_down: bool, caps_on: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hook_send::{dispatch_payload_with, forward_typing_key_with};
+    use crate::hook_send::{dispatch_payload_with, forward_typing_key_with, test_output};
     use mskey_core::{Config, Mechanism};
     use std::collections::VecDeque;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -1484,7 +1575,7 @@ mod tests {
 
     #[test]
     fn sharing_app_that_cannot_take_the_foreground_still_gets_every_key() {
-        crate::state::init_state(Config {
+        let _state = crate::state::lock_test_state(Config {
             mechanism: Mechanism::CompatibleHook,
             ..Config::default()
         });
@@ -1563,8 +1654,131 @@ mod tests {
         });
         track_modifiers(&mut st, VK_RCONTROL, true);
         assert!(!st.ctrl_down);
+        crate::state::test_keys::hold(&[VK_LSHIFT]);
         track_modifiers(&mut st, b'A'.into(), true);
+        crate::state::test_keys::hold(&[]);
+        assert!(st.shift_down);
         assert!(!st.ctrl_down);
+    }
+
+    const TEST_WINDOW: usize = 1;
+
+    fn state_with_window(cfg: Config) -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::state::lock_test_state(Config { beep_on_switch: false, ..cfg });
+        with_state(|st| st.main_hwnd = TEST_WINDOW);
+        guard
+    }
+
+    fn leave_a_key_pending() {
+        let sent = forward_typing_key_with(b'A'.into(), None, |events| events.len());
+        assert_eq!(sent, Delivery::Complete);
+        assert!(own_keys_in_flight());
+    }
+
+    #[test]
+    fn a_new_foreground_window_reads_caps_lock_and_ends_hold_english() {
+        let _state = state_with_window(Config::default());
+        crate::state::test_keys::set_caps_lock(true);
+        with_state(|st| {
+            st.caps_lock_on = false;
+            st.engine.set_temporary_english(true);
+        });
+        leave_a_key_pending();
+        refresh_foreground();
+        assert!(!with_state(|st| st.caps_lock_on));
+        assert!(test_io::take_posted().contains(&WM_APP_SYNC_UI));
+
+        test_output::acknowledge_all();
+        refresh_foreground();
+        assert!(with_state(|st| st.caps_lock_on));
+        assert!(!test_io::take_posted().contains(&WM_APP_SYNC_UI));
+        crate::state::test_keys::set_caps_lock(false);
+    }
+
+    #[test]
+    fn a_hotkey_with_alt_sends_one_mask_key() {
+        let _state = state_with_window(Config {
+            switch_preset: SwitchPreset::AltZ,
+            ..Config::default()
+        });
+        assert!(matches!(handle_key_event(VK_LMENU, 0, true, false), KeyDecision::Pass));
+        assert!(test_output::take().is_empty());
+        crate::state::test_keys::hold(&[VK_LMENU]);
+        assert!(matches!(handle_key_event(b'Z'.into(), 0, true, false), KeyDecision::Consume));
+        crate::state::test_keys::hold(&[]);
+        let sent: Vec<_> = test_output::take().iter().map(|key| (key.wVk, key.dwFlags)).collect();
+        assert_eq!(sent, [(VK_MASK, 0), (VK_MASK, KEYEVENTF_KEYUP)]);
+        assert!(test_io::take_posted().contains(&WM_APP_SAVE_CONFIG));
+        test_output::acknowledge_all();
+    }
+
+    #[test]
+    fn moving_the_focus_and_typing_ask_for_a_password_check() {
+        let _state = state_with_window(Config::default());
+        let hooks = install_hooks();
+        assert_eq!(test_io::take_added(), [WH_KEYBOARD_LL, WH_MOUSE_LL]);
+        let watched = test_io::take_watched();
+        let (_, focus_moved) = watched
+            .iter()
+            .find(|(event, _)| *event == EVENT_OBJECT_FOCUS)
+            .expect("focus changes are watched");
+        crate::uia::test_requests::take();
+        unsafe { focus_moved.unwrap()(ptr::null_mut(), EVENT_OBJECT_FOCUS, ptr::null_mut(), 0, 0, 0, 0) };
+        assert_eq!(crate::uia::test_requests::take(), [false]);
+        drop(hooks);
+        assert_eq!(test_io::take_removed().len(), 2);
+
+        press(&mut typing_state(Config::default()), b'A'.into());
+        assert_eq!(crate::uia::test_requests::take(), [false]);
+    }
+
+    #[test]
+    fn the_watchdog_replaces_only_the_hooks_that_need_it() {
+        let _state = state_with_window(Config::default());
+        test_io::refuse(WH_MOUSE_LL);
+        let _hooks = install_hooks();
+        let keyboard = HOOKS.get().keyboard;
+        assert!(!keyboard.is_null() && HOOKS.get().mouse.is_null());
+        test_io::take_added();
+        let started = WATCH.get().unwrap().last_check;
+        let at = |secs| started + Duration::from_secs(secs);
+
+        with_state(|st| st.engine.process_key('t'));
+        test_io::refuse(0);
+        check_hooks(at(5), 0);
+        assert_eq!(test_io::take_added(), [WH_MOUSE_LL]);
+        assert_eq!(HOOKS.get().keyboard, keyboard);
+        assert!(test_io::take_removed().is_empty());
+        assert_eq!(with_state(|st| st.engine.current_word()), "t");
+
+        check_hooks(at(10), 0);
+        assert!(test_io::take_added().is_empty());
+
+        crate::state::test_keys::set_caps_lock(true);
+        leave_a_key_pending();
+        with_state(|st| st.engine.set_temporary_english(true));
+        test_io::take_posted();
+        check_hooks(at(20), 0);
+        assert_eq!(test_io::take_added(), [WH_KEYBOARD_LL, WH_MOUSE_LL]);
+        assert_eq!(test_io::take_removed().len(), 2);
+        assert_eq!(test_io::take_posted(), [WM_APP_SYNC_UI]);
+        assert_eq!(with_state(|st| st.engine.current_word()), "");
+        assert!(!with_state(|st| st.caps_lock_on));
+
+        check_hooks(at(25), SILENT_MS);
+        assert_eq!(test_io::take_added().len(), 2);
+        assert!(with_state(|st| st.caps_lock_on));
+        check_hooks(at(30), SILENT_MS);
+        assert!(test_io::take_added().is_empty());
+
+        crate::state::test_keys::set_caps_lock(false);
+        with_state(|st| st.engine.process_key('t'));
+        HOOKS.set(HookHandles { keyboard: ptr::null_mut(), ..HOOKS.get() });
+        check_hooks(at(35), 0);
+        assert_eq!(test_io::take_added(), [WH_KEYBOARD_LL]);
+        assert_eq!(with_state(|st| st.engine.current_word()), "");
+        assert!(!with_state(|st| st.caps_lock_on));
+        test_output::acknowledge_all();
     }
 
     #[test]
@@ -1686,6 +1900,14 @@ mod tests {
         assert_eq!(key_text(1, 0xD800), KeyText::Untracked);
 
         let mut st = typing_state(Config::default());
+        let cfg = st.engine.config().clone();
+        for (text, word) in [(KeyText::None, "to"), (KeyText::Untracked, "")] {
+            st.engine.reset_all();
+            press_letters(&mut st, "to");
+            let decision = dispatch_key_text(&mut st, 0xDE, text, &cfg, false);
+            assert!(matches!(decision, KeyDecision::Pass));
+            assert_eq!(st.engine.current_word(), word);
+        }
         press_letters(&mut st, "to");
         press(&mut st, VK_APPS);
         assert_eq!(st.engine.current_word(), "");
@@ -1713,6 +1935,7 @@ mod tests {
         assert_eq!(reinstall_reason(false, on_time, 0, None), None);
         assert_eq!(reinstall_reason(false, on_time, -40, None), None);
         assert_eq!(reinstall_reason(true, on_time, 0, None), Some("missing"));
+        assert_eq!(reinstall_reason(true, on_time, 2500, None), Some("silent"));
         assert_eq!(reinstall_reason(false, Duration::from_secs(9), 0, None), Some("stalled"));
         assert_eq!(reinstall_reason(false, on_time, 2500, None), Some("silent"));
         let recent = Some(Duration::from_secs(5));
@@ -1723,20 +1946,24 @@ mod tests {
     #[test]
     fn a_macro_does_not_wait_for_the_clipboard_after_the_hook_ran_out_of_time() {
         let _call = HookCall::entered_at(Instant::now() - crate::hook_send::hook_budget());
-        assert_eq!(read_clipboard_for_macro(), (None, false));
+        let result = read_clipboard_for_macro(|| panic!("clipboard read without time for it"));
+        assert_eq!(result, (None, false));
     }
 
     #[test]
-    fn only_a_dead_keyboard_hook_makes_the_typing_state_stale() {
-        assert!(keys_went_unseen("missing", true));
-        assert!(!keys_went_unseen("missing", false));
-        assert!(keys_went_unseen("stalled", false));
-        assert!(keys_went_unseen("silent", false));
-        for pending in [false, true] {
-            assert!(caps_lock_is_settled("missing", pending));
-            assert!(caps_lock_is_settled("silent", pending));
-            assert_eq!(caps_lock_is_settled("stalled", pending), !pending);
-        }
+    fn a_key_that_overtakes_a_macro_cancels_the_replacement() {
+        let read = |keys: &[(u16, bool)]| {
+            read_clipboard_for_macro(|| {
+                for &(vk, down) in keys {
+                    assert!(overtakes_a_macro(vk, down));
+                }
+                Some("abc".into())
+            })
+            .1
+        };
+        assert!(!read(&[(b'X'.into(), true)]));
+        assert!(read(&[(b'N'.into(), false), (VK_LSHIFT, true)]));
+        assert!(!overtakes_a_macro(b'X'.into(), true));
     }
 
     #[test]

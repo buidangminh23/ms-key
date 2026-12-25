@@ -122,6 +122,34 @@ fn macros_import_keeps_fields_from_newer_versions() {
 }
 
 #[test]
+fn a_config_with_an_unknown_value_is_read_with_a_warning() {
+    let dir = TempDir::new();
+    let config = dir.write(
+        "config.json",
+        r#"{"theme":"Sepia","macros":[{"shortcut":"hn","expansion":"Hà Nội"}]}"#,
+    );
+    let out = run(&["macros", "export", "--config", &config]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("hn:Hà Nội"), "{}", text(&out.stdout));
+    let warning = text(&out.stderr);
+    assert!(warning.starts_with("warning: some values in config"), "{warning}");
+    assert_eq!(warning.lines().count(), 1);
+
+    let file = dir.write("macros.txt", "sg:Sài Gòn\n");
+    let out = run(&["macros", "import", "--config", &config, "--file", &file]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(read_json(&config)["theme"], "Sepia");
+    assert_eq!(read_json(&config)["macros"].as_array().map(Vec::len), Some(2));
+
+    for broken in ["{\"theme\":", "[]"] {
+        let config = dir.write("broken.json", broken);
+        let out = run(&["macros", "export", "--config", &config]);
+        assert_eq!(out.status.code(), Some(1), "{broken}");
+        assert!(text(&out.stderr).contains("failed to parse config"), "{}", text(&out.stderr));
+    }
+}
+
+#[test]
 fn check_accepts_decomposed_words() {
     let nfd = run_with_stdin(&["convert", "--to", "nfd"], "tiếng việt Đường".as_bytes());
     assert_ne!(text(&nfd.stdout), "tiếng việt Đường");
@@ -162,6 +190,14 @@ fn legacy_smart_punctuation_becomes_unicode_punctuation() {
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert_eq!(text(&out.stdout), "“Tiếng Việt” – xong…");
     }
+}
+
+#[test]
+fn detection_ignores_letters_that_only_exist_in_windows_1252() {
+    let input = b"\x8A Ti\xD5ng Vi\xD6t r\xCAt \xAE\xD1p \x9C";
+    let out = run_with_stdin(&["detect"], input);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), "tcvn3");
 }
 
 #[test]
@@ -318,6 +354,13 @@ fn apply_installs_only_newer_releases_unless_forced() {
         assert!(text(&update(&release, &["--apply"]).stdout).contains("already up to date"));
         assert_eq!(fs::read(&exe).expect("read installed cli"), before);
     }
+
+    let mislabelled = write_release(&dir, "v9.9.9", &asset, &archive, &digest);
+    let refused = update(&mislabelled, &["--apply"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("instead of 9.9.9"), "{}", text(&refused.stderr));
+    assert_eq!(fs::read(&exe).expect("read installed cli"), before);
+    assert_eq!(install.names().len(), 1, "{:?}", install.names());
 
     let release = write_release(&dir, "v0.0.1", &asset, &archive, &digest);
     assert_eq!(update(&release, &["--force"]).status.code(), Some(1));

@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, IDOK, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
     LBS_NOTIFY, SendMessageW, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_PAINT, WS_BORDER,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_PAINT, WM_SETTINGCHANGE, WS_BORDER,
     WS_TABSTOP, WS_VSCROLL,
 };
 
@@ -27,6 +27,7 @@ use crate::state::with_state;
 use crate::theme::{create_ui_font, fill_solid};
 use crate::trace_win::warn;
 use crate::ui_actions::{edit_config, read_text_file, warn_about_file};
+use crate::ui_extras::{redraw_with_palette, swap_dialog_brushes};
 
 const ID_MAC_LIST: usize = 6301;
 const ID_MAC_KEY: usize = 6302;
@@ -172,8 +173,7 @@ fn expansion_from_field(text: &str) -> String {
 }
 
 fn find_macro<'a>(macros: &'a mut [MacroEntry], shortcut: &str) -> Option<&'a mut MacroEntry> {
-    let folded = shortcut.to_lowercase();
-    macros.iter_mut().find(|m| m.shortcut.to_lowercase() == folded)
+    MacroEntry::find_typed(macros, shortcut, |_| true).map(|idx| &mut macros[idx])
 }
 
 fn word_break_in(shortcut: &str) -> Option<char> {
@@ -196,7 +196,8 @@ fn store_macro(macros: &mut Vec<MacroEntry>, shortcut: &str, expansion: String) 
 fn merge_imported_macros(macros: &mut Vec<MacroEntry>, imported: Vec<MacroEntry>) -> Vec<String> {
     let mut refused = Vec::new();
     for entry in imported {
-        if let Some(existing) = find_macro(macros, &entry.shortcut) {
+        let key = MacroEntry::key(&entry.shortcut);
+        if let Some(existing) = macros.iter_mut().find(|m| MacroEntry::key(&m.shortcut) == key) {
             existing.expansion = entry.expansion;
             existing.enabled &= entry.enabled;
         } else if word_break_in(&entry.shortcut).is_some() {
@@ -402,6 +403,15 @@ unsafe extern "system" fn macro_wnd_proc(
             }
             0
         }
+        WM_SETTINGCHANGE => {
+            let open = MACRO_STATE.with(|c| {
+                c.borrow_mut().as_mut().map(|st| swap_dialog_brushes(&mut st.bg_br, &mut st.in_br, pal))
+            });
+            if open.is_some() {
+                redraw_with_palette(hwnd, &[], pal);
+            }
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(hwnd) };
             0
@@ -514,6 +524,15 @@ unsafe extern "system" fn profile_wnd_proc(
             }
             0
         }
+        WM_SETTINGCHANGE => {
+            let open = PROF_STATE.with(|c| {
+                c.borrow_mut().as_mut().map(|st| swap_dialog_brushes(&mut st.bg_br, &mut st.in_br, pal))
+            });
+            if open.is_some() {
+                redraw_with_palette(hwnd, &[], pal);
+            }
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(hwnd) };
             0
@@ -535,9 +554,16 @@ unsafe extern "system" fn profile_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog_helpers::tests::assert_follows_theme;
 
     fn entry(shortcut: &str, expansion: &str, enabled: bool) -> MacroEntry {
         MacroEntry { shortcut: shortcut.into(), expansion: expansion.into(), enabled }
+    }
+
+    #[test]
+    fn the_macro_and_profile_dialogs_follow_a_theme_change() {
+        assert_follows_theme("MSKeyTestThemeMacro", macro_wnd_proc);
+        assert_follows_theme("MSKeyTestThemeProfile", profile_wnd_proc);
     }
 
     #[test]
@@ -593,6 +619,16 @@ mod tests {
                 entry("thêm", "mới", true),
             ]
         );
+    }
+
+    #[test]
+    fn shortcuts_that_differ_in_vietnamese_case_stay_separate() {
+        let pair = [entry("đn", "x", true), entry("Đn", "y", true)];
+        let mut macros = Vec::new();
+        assert!(merge_imported_macros(&mut macros, pair.to_vec()).is_empty());
+        assert_eq!(macros, pair);
+        assert_eq!(store_macro(&mut macros, "Đn", "z".into()), Ok(()));
+        assert_eq!(macros, [entry("đn", "x", true), entry("Đn", "z", true)]);
     }
 
     #[test]

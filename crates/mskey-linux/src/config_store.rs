@@ -36,13 +36,12 @@ pub fn resolve_sync_config_path(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-fn read_valid_config(path: &Path) -> Option<Config> {
-    let bytes = fs::read(path).ok()?;
-    Config::load_json(&String::from_utf8_lossy(&bytes)).map(|(config, _)| config)
-}
-
-fn read_config_or_set_aside(path: &Path) -> Option<Config> {
-    let bytes = fs::read(path).ok()?;
+fn read_config_or_set_aside(path: &Path) -> io::Result<Option<Config>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
     let loaded = Config::load_json(&String::from_utf8_lossy(&bytes));
     if !bytes.is_empty() && !matches!(loaded, Some((_, false))) {
         let copy = format!(
@@ -52,7 +51,7 @@ fn read_config_or_set_aside(path: &Path) -> Option<Config> {
         );
         let _ = fs::write(copy, &bytes);
     }
-    loaded.map(|(config, _)| config)
+    Ok(loaded.map(|(config, _)| config))
 }
 
 pub fn adopt_sync_file(current: &Config, path: &str) -> Result<Config, String> {
@@ -85,13 +84,41 @@ pub fn file_mtime_nanos(path: &Path) -> u128 {
         .unwrap_or(0)
 }
 
+pub const NEVER_READ: u128 = 0;
+
 pub fn load_config_at(primary: &Path) -> Config {
-    load_with_sync(primary, read_config_or_set_aside(primary))
+    load_config_and_mtime_at(primary).0
+}
+
+pub fn load_config_and_mtime_at(primary: &Path) -> (Config, u128) {
+    match read_config_or_set_aside(primary) {
+        Ok(local) => {
+            let config = load_with_sync(primary, local);
+            let mtime = effective_mtime_at(primary, &config);
+            (config, mtime)
+        }
+        Err(err) => {
+            report_unreadable(primary, &err);
+            (Config::default(), NEVER_READ)
+        }
+    }
+}
+
+pub fn load_config_and_mtime() -> (Config, u128) {
+    load_config_and_mtime_at(&config_file_path())
+}
+
+pub fn read_saved_config_at(primary: &Path) -> io::Result<Option<Config>> {
+    let local = read_config_or_set_aside(primary)?;
+    Ok(local.map(|local| load_with_sync(primary, Some(local))))
+}
+
+pub fn read_saved_config() -> io::Result<Option<Config>> {
+    read_saved_config_at(&config_file_path())
 }
 
 pub fn load_readable_config_at(primary: &Path) -> Option<Config> {
-    let local = read_config_or_set_aside(primary)?;
-    Some(load_with_sync(primary, Some(local)))
+    read_saved_config_at(primary).ok().flatten()
 }
 
 pub fn load_readable_config() -> Option<Config> {
@@ -99,22 +126,17 @@ pub fn load_readable_config() -> Option<Config> {
 }
 
 fn load_with_sync(primary: &Path, primary_cfg: Option<Config>) -> Config {
-    let mut cfg = primary_cfg.clone().unwrap_or_default();
-    if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
-        && sync_path != primary
-        && let Some(mut synced) = read_valid_config(&sync_path)
-    {
-        let sync_mtime = file_mtime_nanos(&sync_path);
-        let primary_mtime = file_mtime_nanos(primary);
-        if primary_cfg.is_none() || sync_mtime > primary_mtime {
-            synced.sync_config_path = cfg.sync_config_path.clone();
-            if let Ok(json) = synced.to_json_pretty() {
-                report_write(primary, write_atomic(primary, &json, false));
-            }
-            cfg = synced;
+    let cfg = primary_cfg.unwrap_or_default();
+    let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path) else {
+        return cfg;
+    };
+    match cfg.pull_from_sync_file(primary, &sync_path) {
+        Ok(merged) => merged.unwrap_or(cfg),
+        Err(err) => {
+            report_sync_failure(&sync_path, &err);
+            cfg
         }
     }
-    cfg
 }
 
 pub fn load_config() -> Config {
@@ -166,21 +188,25 @@ fn report_write(path: &Path, result: io::Result<()>) {
     }
 }
 
+fn report_unreadable(path: &Path, err: &io::Error) {
+    eprintln!("mskey-linux: cannot read {}: {err}", path.display());
+}
+
+fn report_sync_failure(path: &Path, err: &io::Error) {
+    eprintln!("mskey-linux: cannot sync {}: {err}", path.display());
+}
+
 pub fn save_config_at(primary: &Path, cfg: &Config) {
     if let Ok(json) = cfg.to_json_pretty() {
         let previous_local = fs::read_to_string(primary).ok();
-        report_write(primary, write_atomic(primary, &json, false));
-        if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
-            && sync_path != primary
+        let written = write_atomic(primary, &json, false);
+        let is_stored = written.is_ok();
+        report_write(primary, written);
+        if is_stored
+            && let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
+            && let Err(err) = cfg.push_to_sync_file(primary, previous_local.as_deref(), &sync_path)
         {
-            let shared = match fs::read(&sync_path) {
-                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return,
-            };
-            if let Some(update) = cfg.sync_file_update(previous_local.as_deref(), shared.as_deref()) {
-                report_write(&sync_path, write_atomic(&sync_path, &update, false));
-            }
+            report_sync_failure(&sync_path, &err);
         }
     }
 }
@@ -189,23 +215,37 @@ pub fn save_config(cfg: &Config) {
     save_config_at(&config_file_path(), cfg);
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedChange {
+    pub config: Config,
+    pub seen_mtime: u128,
+}
+
 pub fn save_change_at(
     primary: &Path,
     seen_mtime: u128,
     in_memory: &Config,
     change: impl Fn(&mut Config),
-) -> Config {
-    let mut next = if effective_mtime_at(primary, in_memory) == seen_mtime {
-        in_memory.clone()
-    } else {
-        load_readable_config_at(primary).unwrap_or_else(|| in_memory.clone())
-    };
-    change(&mut next);
-    save_config_at(primary, &next);
-    next
+) -> SavedChange {
+    let is_current =
+        seen_mtime != NEVER_READ && effective_mtime_at(primary, in_memory) == seen_mtime;
+    let saved = if is_current { Ok(None) } else { read_saved_config_at(primary) };
+    let unread = saved.as_ref().err().map(|err| report_unreadable(primary, err)).is_some();
+    let mut config = saved.ok().flatten().unwrap_or_else(|| in_memory.clone());
+    change(&mut config);
+    if unread {
+        return SavedChange { config, seen_mtime: NEVER_READ };
+    }
+    save_config_at(primary, &config);
+    let seen_mtime = effective_mtime_at(primary, &config);
+    SavedChange { config, seen_mtime }
 }
 
-pub fn save_change(seen_mtime: u128, in_memory: &Config, change: impl Fn(&mut Config)) -> Config {
+pub fn save_change(
+    seen_mtime: u128,
+    in_memory: &Config,
+    change: impl Fn(&mut Config),
+) -> SavedChange {
     save_change_at(&config_file_path(), seen_mtime, in_memory, change)
 }
 
@@ -214,12 +254,15 @@ pub fn last_esc_word_file_path() -> PathBuf {
 }
 
 pub fn save_last_esc_word(word: Option<&str>) {
-    if let Some(w) = word {
-        let trimmed = w.trim();
-        if !trimmed.is_empty() {
-            let path = last_esc_word_file_path();
-            report_write(&path, write_atomic(&path, trimmed, true));
-        }
+    if let Some(word) = word {
+        save_last_esc_word_at(&last_esc_word_file_path(), word);
+    }
+}
+
+fn save_last_esc_word_at(path: &Path, word: &str) {
+    let trimmed = word.trim();
+    if !trimmed.is_empty() {
+        report_write(path, write_atomic(path, trimmed, true));
     }
 }
 
@@ -233,11 +276,6 @@ pub fn load_last_esc_word() -> Option<String> {
 pub fn export_config_json(path: &Path, cfg: &Config) -> Result<(), String> {
     let json = cfg.to_json_pretty().map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())
-}
-
-pub fn import_config_json(path: &Path) -> Result<Config, String> {
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    Config::from_json_str(&raw).map_err(|e| e.to_string())
 }
 
 pub fn parse_tz_offset(raw: &str) -> Option<i32> {
@@ -369,7 +407,27 @@ pub fn sync_linux_autostart(enable: bool) {
 /// Called on every launch so a fresh install or an upgrade does not wait for
 /// the user to press Save before the login entry exists.
 pub fn sync_autostart_from_config() {
-    sync_linux_autostart(load_config().auto_start);
+    match read_saved_config() {
+        Ok(saved) => sync_linux_autostart(saved.unwrap_or_default().auto_start),
+        Err(err) => report_unreadable(&config_file_path(), &err),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginTask {
+    OpenSettings,
+    AnnounceUpdate,
+    Nothing,
+}
+
+pub fn login_task(config: &Config) -> LoginTask {
+    if config.show_on_startup {
+        LoginTask::OpenSettings
+    } else if config.check_updates_on_start {
+        LoginTask::AnnounceUpdate
+    } else {
+        LoginTask::Nothing
+    }
 }
 
 /// Starts ibus-daemon for this session when nothing answers on the IBus bus,
@@ -520,4 +578,27 @@ pub fn render_ibus_component_xml(exec_path: &str, setup_path: &str) -> String {
          </component>\n",
         version = env!("CARGO_PKG_VERSION")
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn the_saved_escape_word_is_private_even_over_an_older_file() {
+        let dir = env::temp_dir().join(format!("mskey-esc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("last_esc_word.txt");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        save_last_esc_word_at(&path, " vieejt ");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "vieejt");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        save_last_esc_word_at(&path, "  ");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "vieejt");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 }

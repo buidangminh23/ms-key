@@ -94,8 +94,7 @@ fn config_with_fields(
 }
 
 fn overlay_backup(current: &Config, loaded: &Config, raw: &str) -> Result<Config, String> {
-    let body = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let Ok(Value::Object(present)) = serde_json::from_str::<Value>(body) else {
+    let Ok(Value::Object(present)) = serde_json::from_str::<Value>(raw) else {
         return Err(NOT_A_CONFIG.to_string());
     };
     let readable = |name: &str| {
@@ -118,9 +117,8 @@ fn overlay_backup(current: &Config, loaded: &Config, raw: &str) -> Result<Config
 }
 
 fn import_json_over(current: &Config, path: &Path) -> Result<Config, String> {
-    let loaded = import_config_json(path)?;
-    let bytes = fs::read(path).map_err(|err| err.to_string())?;
-    overlay_backup(current, &loaded, &String::from_utf8_lossy(&bytes))
+    let (loaded, raw) = import_config_json(path)?;
+    overlay_backup(current, &loaded, &raw)
 }
 
 fn evkey_setting_keys(content: &str) -> Vec<&str> {
@@ -326,6 +324,21 @@ mod tests {
 
         let partial = import_bytes("partial", br#"{"beep_on_switch":true}"#).unwrap();
         assert_eq!(partial, Config { beep_on_switch: true, ..current });
+    }
+
+    #[test]
+    fn a_json_backup_is_decoded_or_refused_but_never_garbled() {
+        let raw = r#"{"macros":[{"shortcut":"hn","expansion":"Hà Nội","enabled":true}]}"#;
+        for (name, bom, unit) in [
+            ("utf16-le", [0xFF, 0xFE], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ("utf16-be", [0xFE, 0xFF], u16::to_be_bytes),
+        ] {
+            let bytes: Vec<u8> = bom.into_iter().chain(raw.encode_utf16().flat_map(unit)).collect();
+            let next = import_bytes(name, &bytes).unwrap();
+            assert_eq!(next.macros, [entry("hn", "Hà Nội"), entry("vn", "Việt Nam")], "{name}");
+        }
+        let latin1 = b"{\"macros\":[{\"shortcut\":\"hn\",\"expansion\":\"H\xE0 N\xF4i\"}]}";
+        assert_eq!(import_bytes("latin1", latin1), Err(NOT_UTF8.to_string()));
     }
 
     #[test]

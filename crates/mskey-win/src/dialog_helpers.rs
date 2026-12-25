@@ -4,7 +4,7 @@ use mskey_core::HotkeyCombo;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HBRUSH, HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
@@ -18,8 +18,8 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_OWNERDRAW, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING, CB_GETCURSEL,
     CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETITEMHEIGHT, CreateWindowExW,
-    DLGC_BUTTON, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, GetDlgCtrlID,
-    GetLastActivePopup, GetMessageW, GetNextDlgTabItem, GetWindowRect, GetWindowTextLengthW,
+    DLGC_BUTTON, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, GW_OWNER, GetDlgCtrlID,
+    GetLastActivePopup, GetMessageW, GetNextDlgTabItem, GetWindow, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, HMENU, IDCANCEL, IDOK, IsChild, IsDialogMessageW, IsIconic, IsWindow,
     IsWindowVisible, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_HIDEWINDOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::platform::to_wide;
 use crate::state::with_state;
 use crate::theme::{
-    ThemePalette, apply_combo_theme, apply_dwm_dark_titlebar, accent_ink, draw_item_focus, draw_owner_button, fill_solid,
+    ThemePalette, apply_combo_theme, apply_dwm_dark_titlebar, accent_ink, arrow_cursor, draw_item_focus, draw_owner_button, fill_solid,
     palette_for,
 };
 
@@ -60,7 +60,7 @@ pub fn register_tool_class(
         cbWndExtra: 0,
         hInstance: hinst,
         hIcon: crate::tray::app_icon(32),
-        hCursor: ptr::null_mut(),
+        hCursor: arrow_cursor(),
         hbrBackground: ptr::null_mut(),
         lpszMenuName: ptr::null(),
         lpszClassName: cname.as_ptr(),
@@ -119,6 +119,20 @@ fn show_open_modal(parent: HWND) -> bool {
         }
     }
     blocked
+}
+
+pub fn repaint(hwnd: HWND) {
+    unsafe {
+        RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+}
+
+pub fn repaint_open_dialogs(owner: HWND) {
+    let mut dialog = unsafe { GetLastActivePopup(owner) };
+    while !dialog.is_null() && dialog != owner {
+        repaint(dialog);
+        dialog = unsafe { GetWindow(dialog, GW_OWNER) };
+    }
 }
 
 pub fn create_modal_window(
@@ -526,6 +540,9 @@ pub fn handle_draw_combo_or_btn(
 }
 
 pub fn format_hotkey(c: HotkeyCombo) -> String {
+    if c.key_code == 0 {
+        return "(Chưa đặt)".into();
+    }
     let mut parts = Vec::new();
     if c.ctrl {
         parts.push("Ctrl".to_string());
@@ -539,31 +556,29 @@ pub fn format_hotkey(c: HotkeyCombo) -> String {
     if c.win_cmd {
         parts.push("Win".to_string());
     }
-    if c.key_code != 0 {
-        let key_name = match c.key_code {
-            0x70..=0x87 => format!("F{}", c.key_code - 0x6F),
-            0x41..=0x5A | 0x30..=0x39 => ((c.key_code as u8) as char).to_string(),
-            0x20 => "Space".into(),
-            k => format!("VK_{k:02X}"),
-        };
-        parts.push(key_name);
-    }
-    if parts.is_empty() {
-        "(Chưa đặt)".into()
-    } else {
-        parts.join(" + ")
-    }
+    parts.push(match c.key_code {
+        0x70..=0x87 => format!("F{}", c.key_code - 0x6F),
+        0x41..=0x5A | 0x30..=0x39 => ((c.key_code as u8) as char).to_string(),
+        0x20 => "Space".into(),
+        k => format!("VK_{k:02X}"),
+    });
+    parts.join(" + ")
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
 
+    use mskey_core::{Config, ThemeMode};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DT_CALCRECT, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, GetObjectW, GetUpdateRect,
+        LOGBRUSH, SelectObject, ValidateRect,
+    };
     use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, VK_ESCAPE, VK_RETURN};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, DestroyWindow, GW_OWNER, GetWindow, PostMessageW, SW_MINIMIZE, SW_RESTORE,
-        WM_APP, WM_KEYDOWN, WS_OVERLAPPEDWINDOW,
+        DefWindowProcW, DestroyWindow, PostMessageW, SW_MINIMIZE, SW_RESTORE,
+        GetClassInfoExW, WM_APP, WM_KEYDOWN, WM_SETTINGCHANGE, WS_OVERLAPPEDWINDOW,
     };
 
     use super::*;
@@ -642,7 +657,7 @@ mod tests {
         clicks: Vec<usize>,
     }
 
-    fn on_hidden_desktop<T: Send + 'static>(
+    pub(crate) fn on_hidden_desktop<T: Send + 'static>(
         name: &'static str,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> T {
@@ -659,6 +674,79 @@ mod tests {
         })
         .join()
         .unwrap()
+    }
+
+    pub(crate) fn text_width(text: &str, dpi: i32) -> i32 {
+        let mut wide = to_wide(text);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            let hdc = CreateCompatibleDC(ptr::null_mut());
+            let font = crate::theme::create_ui_font(scale_px(14, dpi), false);
+            let old = SelectObject(hdc, font);
+            DrawTextW(hdc, wide.as_mut_ptr(), -1, &mut rc, DT_CALCRECT | DT_SINGLELINE);
+            SelectObject(hdc, old);
+            DeleteObject(font);
+            DeleteDC(hdc);
+        }
+        rc.right
+    }
+
+    pub(crate) fn assert_follows_theme(
+        class: &'static str,
+        wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    ) {
+        on_hidden_desktop(class, move || {
+            let _state = crate::state::lock_test_state(Config { theme: ThemeMode::Light, ..Config::default() });
+            register_tool_class(class, wnd_proc);
+            let dialog = create_modal_window(ptr::null_mut(), class, "", 100, 100);
+            assert!(!dialog.is_null(), "{class}");
+            let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+            for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light] {
+                with_state(|st| st.engine.update_config(Config { theme, ..Config::default() }));
+                unsafe { SendMessageW(dialog, WM_SETTINGCHANGE, 0, 0) };
+                let brush = unsafe { SendMessageW(dialog, WM_CTLCOLORSTATIC, hdc as WPARAM, 0) } as HBRUSH;
+                let mut seen: LOGBRUSH = unsafe { std::mem::zeroed() };
+                let size = std::mem::size_of::<LOGBRUSH>() as i32;
+                assert_eq!(unsafe { GetObjectW(brush, size, &mut seen as *mut LOGBRUSH as *mut _) }, size, "{class}");
+                assert_eq!(seen.lbColor, palette_for(theme).card_bg, "{class} {theme:?}");
+            }
+            unsafe {
+                DeleteDC(hdc);
+                DestroyWindow(dialog);
+            }
+        });
+    }
+
+    #[test]
+    fn dialogs_put_the_arrow_back_over_their_background() {
+        const NAME: &str = "MSKeyTestCursor";
+        register_tool_class(NAME, recording_proc);
+        let mut class: WNDCLASSEXW = unsafe { std::mem::zeroed() };
+        class.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        let found = unsafe { GetClassInfoExW(GetModuleHandleW(ptr::null()), to_wide(NAME).as_ptr(), &mut class) };
+        assert_ne!(found, 0);
+        assert_eq!(class.hCursor, arrow_cursor());
+        assert!(!class.hCursor.is_null());
+    }
+
+    #[test]
+    fn a_change_from_the_tray_repaints_every_open_dialog() {
+        const NAME: &str = "MSKeyTestRepaint";
+        on_hidden_desktop(NAME, || {
+            register_tool_class(NAME, recording_proc);
+            let owner = window(NAME, WS_OVERLAPPEDWINDOW | WS_VISIBLE, ptr::null_mut());
+            let dialog = window(NAME, MODAL_STYLE | WS_VISIBLE, owner);
+            let nested = window(NAME, MODAL_STYLE | WS_VISIBLE, dialog);
+            let stale = |hwnd| unsafe { GetUpdateRect(hwnd, ptr::null_mut(), 0) } != 0;
+            for hwnd in [owner, dialog, nested] {
+                unsafe { ValidateRect(hwnd, ptr::null()) };
+                assert!(!stale(hwnd));
+            }
+            unsafe { SetForegroundWindow(nested) };
+            repaint_open_dialogs(owner);
+            assert_eq!([owner, dialog, nested].map(stale), [false, true, true]);
+            unsafe { DestroyWindow(owner) };
+        });
     }
 
     fn close_modal_with_key(name: &'static str, multiline: bool, focus: usize, key: u16) -> Closed {
@@ -769,5 +857,13 @@ mod tests {
         let combo = |key_code| HotkeyCombo { ctrl: false, alt: false, shift: false, win_cmd: false, key_code };
         assert_eq!(format_hotkey(combo(0x70)), "F1");
         assert_eq!(format_hotkey(combo(0x87)), "F24");
+    }
+
+    #[test]
+    fn a_hotkey_without_a_key_is_shown_as_unset() {
+        let combo = |ctrl, key_code| HotkeyCombo { ctrl, alt: false, shift: ctrl, win_cmd: false, key_code };
+        assert_eq!(format_hotkey(combo(false, 0)), "(Chưa đặt)");
+        assert_eq!(format_hotkey(combo(true, 0)), "(Chưa đặt)");
+        assert_eq!(format_hotkey(combo(true, 0x5A)), "Ctrl + Shift + Z");
     }
 }

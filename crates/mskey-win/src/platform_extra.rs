@@ -50,10 +50,11 @@ struct BorrowedClipboard {
 struct ClipboardLoan {
     current: Option<BorrowedClipboard>,
     generation: u64,
+    refused: Option<u32>,
 }
 
 static CLIPBOARD_LOAN: Mutex<ClipboardLoan> =
-    Mutex::new(ClipboardLoan { current: None, generation: 0 });
+    Mutex::new(ClipboardLoan { current: None, generation: 0, refused: None });
 
 const CLIPBOARD_ATTEMPTS: u32 = 4;
 const CLIPBOARD_PAUSE: Duration = Duration::from_millis(3);
@@ -167,11 +168,12 @@ pub fn export_config_json(cfg: &Config, path: &Path) -> Result<(), String> {
     std::fs::write(path, json).map_err(|e| e.to_string())
 }
 
-pub fn import_config_json(path: &Path) -> Result<Config, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    Config::load_json(&String::from_utf8_lossy(&bytes))
-        .map(|(config, _)| config)
-        .ok_or_else(|| "Tệp này không phải cấu hình MS Key.".to_string())
+pub fn import_config_json(path: &Path) -> Result<(Config, String), String> {
+    let raw = crate::ui_actions::read_text_file(path)?;
+    match Config::load_json(&raw) {
+        Some((config, _)) => Ok((config, raw)),
+        None => Err("Tệp này không phải cấu hình MS Key.".to_string()),
+    }
 }
 
 struct WorkingDirGuard(Option<PathBuf>);
@@ -262,7 +264,7 @@ fn is_safe_clipboard_format(fmt: u32) -> bool {
         && !(0x0200..=0x03FF).contains(&fmt)
 }
 
-const CLIPBOARD_PASTE_SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
+const CLIPBOARD_PASTE_SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
 const CLIPBOARD_BACKUP_LIMIT: usize = 256 * 1024 * 1024;
 
 fn snapshot_current_clipboard_locked(limit: usize, all_or_nothing: bool) -> Option<ClipboardSnapshot> {
@@ -374,6 +376,10 @@ pub fn restore_clipboard_now(items: ClipboardSnapshot) {
 }
 
 impl ClipboardLoan {
+    fn refuses_current_content(&self) -> bool {
+        self.refused.is_some_and(|sequence| sequence == clipboard_sequence())
+    }
+
     fn owner_items(&self) -> Option<&ClipboardSnapshot> {
         self.current
             .as_ref()
@@ -497,11 +503,18 @@ fn return_clipboard_after_paste(generation: u64, target: usize) {
 }
 
 fn lend_clipboard_to(text: &str) -> Option<u64> {
+    if clipboard_loan(1).is_some_and(|loan| loan.refuses_current_content()) {
+        return None;
+    }
     let mut session = ClipboardSession::open(CLIPBOARD_ATTEMPTS)?;
     let still_lent = session.loan.owner_items().is_some();
-    let owner_items = match session.loan.current.take() {
-        Some(borrowed) if still_lent => borrowed.owner_items,
-        _ => snapshot_current_clipboard_locked(CLIPBOARD_PASTE_SNAPSHOT_LIMIT, true)?,
+    let snapshot = match session.loan.current.take() {
+        Some(borrowed) if still_lent => Some(borrowed.owner_items),
+        _ => snapshot_current_clipboard_locked(CLIPBOARD_PASTE_SNAPSHOT_LIMIT, true),
+    };
+    let Some(owner_items) = snapshot else {
+        session.close().refused = Some(clipboard_sequence());
+        return None;
     };
     if !write_unicode_clipboard_locked(text) {
         write_snapshot_locked(&owner_items);
@@ -766,6 +779,21 @@ mod tests {
         assert!(matches!(return_clipboard(generation), LoanStep::Done));
         assert_eq!(clipboard_text_on_screen().as_deref(), Some("mới chép"));
 
+        let too_long = vec![0x0061; CLIPBOARD_PASTE_SNAPSHOT_LIMIT / 2 + 1];
+        put_raw_text(&too_long);
+        assert!(!clipboard_loan(1).unwrap().refuses_current_content());
+        assert!(!write_clipboard_for_paste_with_restore("ả"));
+        assert!(clipboard_loan(1).unwrap().refuses_current_content());
+        {
+            let _reader = ClipboardSession::open(50).unwrap();
+            assert_eq!(unsafe { GlobalSize(GetClipboardData(CF_UNICODETEXT)) }, too_long.len() * 2);
+        }
+        assert!(lend_clipboard_to("ả").is_none());
+        put_raw_text(&to_wide("ngắn"));
+        let generation = lend_clipboard_to("ả").unwrap();
+        assert!(matches!(return_clipboard(generation), LoanStep::Done));
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("ngắn"));
+
         put_raw_text(&[0x0061; 64]);
         let text = read_clipboard_text().unwrap();
         assert!(text.len() < 4096 && text.starts_with(&"a".repeat(63)), "{}", text.len());
@@ -836,7 +864,7 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         let rejected = import_config_json(&path);
         std::fs::remove_file(&path).unwrap();
-        let imported = imported.unwrap();
+        let (imported, _) = imported.unwrap();
         assert!(!imported.show_switch_osd);
         assert_eq!(imported.config_version, Config::default().config_version);
         assert_eq!(imported.macros.len(), 1);

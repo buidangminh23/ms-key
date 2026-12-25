@@ -10,7 +10,7 @@ use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mskey_core::Config;
 use windows_sys::Win32::Foundation::{
@@ -23,8 +23,8 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
-    RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
@@ -46,6 +46,8 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const RELAUNCH_WAIT_ATTEMPTS: u32 = 160;
 const CONFIG_READ_ATTEMPTS: u32 = 10;
 const CONFIG_READ_PAUSE: Duration = Duration::from_millis(100);
+const LAST_SAVE_WAIT: Duration = Duration::from_secs(3);
+const LAST_SYNC_WAIT: Duration = Duration::from_millis(1500);
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -174,12 +176,19 @@ pub fn config_file_path() -> PathBuf {
     base.join("MSKey").join("config.json")
 }
 
-fn read_stored_config(path: &Path, attempts: u32, pause: Duration) -> io::Result<Option<Config>> {
+struct StoredConfig {
+    config: Option<Config>,
+    bytes: Option<Vec<u8>>,
+}
+
+fn read_stored_config(path: &Path, attempts: u32, pause: Duration) -> io::Result<StoredConfig> {
     let mut attempt = 1;
     let bytes = loop {
         match fs::read(path) {
             Ok(bytes) => break bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(StoredConfig { config: None, bytes: None });
+            }
             Err(err) if attempt >= attempts => return Err(err),
             Err(_) => {
                 attempt += 1;
@@ -191,7 +200,7 @@ fn read_stored_config(path: &Path, attempts: u32, pause: Duration) -> io::Result
     if !bytes.is_empty() && !matches!(loaded, Some((_, false))) {
         set_aside(path, &bytes);
     }
-    Ok(loaded.map(|(config, _)| config))
+    Ok(StoredConfig { config: loaded.map(|(config, _)| config), bytes: Some(bytes) })
 }
 
 fn set_aside(path: &Path, bytes: &[u8]) {
@@ -227,9 +236,23 @@ pub fn adopt_sync_file(current: &Config, path: &str) -> Result<Config, String> {
     Ok(next)
 }
 
-static DETACHED_BASE: Mutex<Option<String>> = Mutex::new(None);
+struct LastKnown {
+    settings: Option<String>,
+    file: Option<Vec<u8>>,
+    detached: bool,
+}
+
+impl LastKnown {
+    const fn nothing() -> Self {
+        Self { settings: None, file: None, detached: false }
+    }
+}
+
+static LAST_KNOWN: Mutex<LastKnown> = Mutex::new(LastKnown::nothing());
 static SAVE_FAILURE_SHOWN: AtomicBool = AtomicBool::new(false);
-static SYNC_QUEUE: SyncQueue = SyncQueue::new();
+static SAVE_QUEUE: JobQueue<Config> =
+    JobQueue::new("mskey-config-save", store_config, |_, _| {});
+static SYNC_QUEUE: SyncQueue = new_sync_queue();
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -249,7 +272,7 @@ fn warn_in_background(body: String) {
 
 pub fn load_config() -> Config {
     let path = config_file_path();
-    match load_config_at(&path, &mut locked(&DETACHED_BASE), CONFIG_READ_ATTEMPTS, CONFIG_READ_PAUSE) {
+    match load_config_at(&path, &mut locked(&LAST_KNOWN), CONFIG_READ_ATTEMPTS, CONFIG_READ_PAUSE) {
         (config, None) => config,
         (config, Some(err)) => {
             crate::crash::log_error(&format!("cannot read {}: {err}", path.display()));
@@ -264,36 +287,45 @@ pub fn load_config() -> Config {
 
 fn load_config_at(
     path: &Path,
-    detached: &mut Option<String>,
+    known: &mut LastKnown,
     attempts: u32,
     pause: Duration,
 ) -> (Config, Option<io::Error>) {
-    let local = match read_stored_config(path, attempts, pause) {
-        Ok(stored) => stored.unwrap_or_default(),
+    let stored = match read_stored_config(path, attempts, pause) {
+        Ok(stored) => stored,
         Err(err) => {
             let fallback = Config::default();
-            *detached = Some(fallback.to_json_pretty().unwrap_or_default());
+            *known = LastKnown { settings: fallback.to_json_pretty().ok(), file: None, detached: true };
             return (fallback, Some(err));
         }
     };
-    *detached = None;
-    let sync_path = PathBuf::from(local.sync_config_path.trim());
-    if sync_path.as_os_str().is_empty() {
-        return (local, None);
-    }
-    match local.pull_from_sync_file(path, &sync_path) {
-        Ok(Some(merged)) => (merged, None),
-        Ok(None) => (local, None),
-        Err(err) => {
-            crate::crash::log_error(&format!("cannot read {}: {err}", sync_path.display()));
-            (local, None)
+    let mut config = stored.config.unwrap_or_default();
+    let mut file = stored.bytes;
+    let sync_path = PathBuf::from(config.sync_config_path.trim());
+    if !sync_path.as_os_str().is_empty() {
+        match config.pull_from_sync_file(path, &sync_path) {
+            Ok(Some(merged)) => {
+                file = merged.to_json_pretty().ok().map(String::into_bytes);
+                config = merged;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                crate::crash::log_error(&format!("cannot read {}: {err}", sync_path.display()));
+            }
         }
     }
+    *known = LastKnown { settings: config.to_json_pretty().ok(), file, detached: false };
+    (config, None)
 }
 
 pub fn save_config(cfg: &Config) {
+    SAVE_QUEUE.push(cfg.clone());
+}
+
+fn store_config(cfg: Config) {
     let path = config_file_path();
-    match save_config_at(&path, cfg, &mut locked(&DETACHED_BASE)) {
+    let stored = save_config_at(&path, &cfg, &mut locked(&LAST_KNOWN));
+    match stored {
         Ok(push) => {
             SAVE_FAILURE_SHOWN.store(false, Ordering::Release);
             if let Some(push) = push {
@@ -302,7 +334,7 @@ pub fn save_config(cfg: &Config) {
         }
         Err(err) => {
             crate::crash::log_error(&format!("cannot write {}: {err}", path.display()));
-            if !SAVE_FAILURE_SHOWN.swap(true, Ordering::AcqRel) {
+            if first_failure(&SAVE_FAILURE_SHOWN) {
                 warn_in_background(format!(
                     "Không lưu được cấu hình. Thay đổi vừa rồi sẽ mất khi MS Key đóng.\n\n{}\n{err}",
                     path.display()
@@ -312,34 +344,44 @@ pub fn save_config(cfg: &Config) {
     }
 }
 
+fn first_failure(shown: &AtomicBool) -> bool {
+    !shown.swap(true, Ordering::AcqRel)
+}
+
 fn save_config_at(
     path: &Path,
     cfg: &Config,
-    detached: &mut Option<String>,
+    known: &mut LastKnown,
 ) -> io::Result<Option<SyncPush>> {
     let json = cfg.to_json_pretty()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if let Some(base) = detached.as_deref() {
-        let body = match fs::read(path) {
-            Ok(stored) => merge_into_unseen_config(cfg, base, &String::from_utf8_lossy(&stored))
-                .unwrap_or_else(|| {
-                    set_aside(path, &stored);
-                    json.clone()
-                }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => json.clone(),
-            Err(err) => return Err(err),
-        };
-        write_file_atomically(path, body.as_bytes())?;
-        *detached = Some(json);
-        return Ok(None);
-    }
-    let previous_local = fs::read_to_string(path).ok();
-    write_file_atomically(path, json.as_bytes())?;
+    let stored = match fs::read(path) {
+        Ok(stored) => Some(stored),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let previous_local = stored.as_deref().map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let body = match (&known.settings, &stored, &previous_local) {
+        (Some(settings), Some(bytes), Some(text))
+            if !bytes.is_empty() && known.file.as_ref() != Some(bytes) =>
+        {
+            merge_into_unseen_config(cfg, settings, text).unwrap_or_else(|| {
+                set_aside(path, bytes);
+                json.clone()
+            })
+        }
+        _ => json.clone(),
+    };
+    write_file_atomically(path, body.as_bytes())?;
+    let file_is_ours = body == json
+        || Config::load_json(&body).is_some_and(|(config, lossy)| !lossy && config == *cfg);
+    known.settings = Some(json);
+    known.file = file_is_ours.then(|| body.into_bytes());
 
     let sync_path = PathBuf::from(cfg.sync_config_path.trim());
-    if sync_path.as_os_str().is_empty() || sync_path == path {
+    if known.detached || sync_path.as_os_str().is_empty() || sync_path == path {
         return Ok(None);
     }
     Ok(Some(SyncPush { config: cfg.clone(), local_path: path.to_path_buf(), previous_local, sync_path }))
@@ -347,13 +389,16 @@ fn save_config_at(
 
 fn merge_into_unseen_config(cfg: &Config, base: &str, stored: &str) -> Option<String> {
     let (before, _) = Config::load_json(stored)?;
-    let mut merged = cfg.sync_file_update(Some(base), Some(stored))?;
-    if cfg.sync_config_path.trim().is_empty() && !before.sync_config_path.trim().is_empty() {
-        let mut value: serde_json::Value = serde_json::from_str(&merged).ok()?;
-        value["sync_config_path"] = before.sync_config_path.into();
-        merged = serde_json::to_string_pretty(&value).ok()?;
+    let (mut base, _) = Config::load_json(base)?;
+    let path_changed = base.sync_config_path.trim() != cfg.sync_config_path.trim();
+    base.sync_config_path.clone_from(&cfg.sync_config_path);
+    let merged = cfg.sync_file_update(Some(&base.to_json_pretty().ok()?), Some(stored))?;
+    if path_changed || before.sync_config_path == cfg.sync_config_path {
+        return Some(merged);
     }
-    Some(merged)
+    let mut value: serde_json::Value = serde_json::from_str(&merged).ok()?;
+    value["sync_config_path"] = before.sync_config_path.into();
+    serde_json::to_string_pretty(&value).ok()
 }
 
 struct SyncPush {
@@ -376,41 +421,55 @@ impl SyncPush {
     }
 }
 
-struct SyncQueue {
-    state: Mutex<SyncQueueState>,
+type SyncQueue = JobQueue<SyncPush>;
+
+const fn new_sync_queue() -> SyncQueue {
+    JobQueue::new("mskey-config-sync", SyncPush::run, |replaced, next| {
+        if replaced.sync_path == next.sync_path {
+            next.previous_local = replaced.previous_local;
+        }
+    })
+}
+
+struct JobQueue<T: 'static> {
+    name: &'static str,
+    run: fn(T),
+    absorb: fn(T, &mut T),
+    state: Mutex<JobQueueState<T>>,
     idle: Condvar,
 }
 
-struct SyncQueueState {
-    waiting: Option<SyncPush>,
+struct JobQueueState<T> {
+    waiting: Option<T>,
     running: bool,
 }
 
-impl SyncQueue {
-    const fn new() -> Self {
+impl<T: Send> JobQueue<T> {
+    const fn new(name: &'static str, run: fn(T), absorb: fn(T, &mut T)) -> Self {
         Self {
-            state: Mutex::new(SyncQueueState { waiting: None, running: false }),
+            name,
+            run,
+            absorb,
+            state: Mutex::new(JobQueueState { waiting: None, running: false }),
             idle: Condvar::new(),
         }
     }
 
-    fn push(&'static self, mut next: SyncPush) {
+    fn push(&'static self, mut next: T) {
         let mut state = locked(&self.state);
-        if let Some(replaced) = state.waiting.take()
-            && replaced.sync_path == next.sync_path
-        {
-            next.previous_local = replaced.previous_local;
+        if let Some(replaced) = state.waiting.take() {
+            (self.absorb)(replaced, &mut next);
         }
         state.waiting = Some(next);
         if state.running {
             return;
         }
-        let worker = std::thread::Builder::new()
-            .name("mskey-config-sync".into())
-            .spawn(|| self.drain());
-        match worker {
-            Ok(_) => state.running = true,
-            Err(err) => crate::crash::log_error(&format!("cannot start the sync worker: {err}")),
+        state.running = true;
+        drop(state);
+        let worker = std::thread::Builder::new().name(self.name.into()).spawn(|| self.drain());
+        if let Err(err) = worker {
+            crate::crash::log_error(&format!("cannot start {}: {err}", self.name));
+            self.drain();
         }
     }
 
@@ -428,7 +487,7 @@ impl SyncQueue {
             let Some(next) = next else {
                 return;
             };
-            next.run();
+            (self.run)(next);
         }
     }
 
@@ -442,8 +501,13 @@ impl SyncQueue {
     }
 }
 
-pub fn finish_config_sync(timeout: Duration) {
-    if !SYNC_QUEUE.wait_idle(timeout) {
+pub fn finish_config_writes() {
+    let until = Instant::now() + LAST_SAVE_WAIT;
+    if !SAVE_QUEUE.wait_idle(LAST_SAVE_WAIT) {
+        crate::crash::log_error("closed before the last setting change was written");
+    }
+    let left = until.saturating_duration_since(Instant::now()).min(LAST_SYNC_WAIT);
+    if !SYNC_QUEUE.wait_idle(left) {
         crate::crash::log_error("closed before the sync file was updated; the next save retries it");
     }
 }
@@ -534,7 +598,7 @@ fn queue_startup_sync(auto_start: bool, run_as_admin: bool, policy: TaskPolicy) 
 pub fn sync_startup_at_launch(auto_start: bool, run_as_admin: bool) {
     let development_build = env::current_exe()
         .is_ok_and(|exe| exe.components().any(|part| part.as_os_str() == "target"));
-    let config_unreadable = locked(&DETACHED_BASE).is_some();
+    let config_unreadable = locked(&LAST_KNOWN).detached;
     if !development_build && !config_unreadable {
         queue_startup_sync(auto_start, run_as_admin, TaskPolicy::RefreshOnly);
     }
@@ -551,6 +615,82 @@ enum StartupEntry {
     Nothing,
     RunValue,
     ElevatedTask,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartupTarget {
+    Missing,
+    Unreadable,
+    Disabled,
+    Exe(PathBuf),
+}
+
+fn launch_keeps_startup_entries(
+    entries: &[StartupTarget],
+    current: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> bool {
+    let current = current.to_string_lossy().to_lowercase();
+    entries.iter().any(|entry| match entry {
+        StartupTarget::Missing => false,
+        StartupTarget::Unreadable | StartupTarget::Disabled => true,
+        StartupTarget::Exe(exe) => exe.to_string_lossy().to_lowercase() != current && exists(exe),
+    })
+}
+
+fn command_exe(command: &str) -> PathBuf {
+    let command = command.trim();
+    if let Some(quoted) = command.strip_prefix('"') {
+        return PathBuf::from(quoted.split('"').next().unwrap_or_default());
+    }
+    let end = command.to_ascii_lowercase().find(".exe").map_or(command.len(), |at| at + 4);
+    PathBuf::from(&command[..end])
+}
+
+fn run_value_target() -> StartupTarget {
+    let run_key = to_wide(RUN_KEY);
+    let value_name = to_wide(RUN_VALUE);
+    let mut text = vec![0u16; 4096];
+    let mut size = (text.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            run_key.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            text.as_mut_ptr() as *mut _,
+            &mut size,
+        )
+    };
+    match status {
+        0 => StartupTarget::Exe(command_exe(&from_wide_slice(&text))),
+        ERROR_FILE_NOT_FOUND => StartupTarget::Missing,
+        _ => StartupTarget::Unreadable,
+    }
+}
+
+fn task_target(stored: io::Result<Vec<u8>>) -> StartupTarget {
+    let bytes = match stored {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return StartupTarget::Missing,
+        Err(_) => return StartupTarget::Unreadable,
+    };
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    let xml = String::from_utf16_lossy(&units);
+    if xml.contains("<Enabled>false</Enabled>") {
+        return StartupTarget::Disabled;
+    }
+    xml.split_once("<Command>")
+        .and_then(|(_, rest)| rest.split_once("</Command>"))
+        .map_or(StartupTarget::Unreadable, |(command, _)| {
+            StartupTarget::Exe(command_exe(&xml_unescape(command)))
+        })
+}
+
+fn autostart_task_target() -> StartupTarget {
+    let windows = env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    task_target(fs::read(windows.join(r"System32\Tasks").join(AUTOSTART_TASK)))
 }
 
 fn choose_startup_entry(
@@ -579,6 +719,14 @@ fn choose_startup_entry(
 fn sync_startup_setting(auto_start: bool, run_as_admin: bool, policy: TaskPolicy) {
     static SERIAL: Mutex<()> = Mutex::new(());
     let _serial = locked(&SERIAL);
+    if policy == TaskPolicy::RefreshOnly
+        && env::current_exe().is_ok_and(|exe| {
+            let entries = [run_value_target(), autostart_task_target()];
+            launch_keeps_startup_entries(&entries, &exe, Path::is_file)
+        })
+    {
+        return;
+    }
     let entry = choose_startup_entry(
         auto_start,
         run_as_admin,
@@ -601,8 +749,8 @@ fn sync_startup_setting(auto_start: bool, run_as_admin: bool, policy: TaskPolicy
 }
 
 fn set_run_value(command: Option<&str>) {
-    let run_key = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = to_wide("MSKey");
+    let run_key = to_wide(RUN_KEY);
+    let value_name = to_wide(RUN_VALUE);
     let mut hkey: HKEY = ptr::null_mut();
     let opened = unsafe {
         RegOpenKeyExW(HKEY_CURRENT_USER, run_key.as_ptr(), 0, KEY_WRITE | KEY_READ, &mut hkey)
@@ -635,6 +783,8 @@ fn set_run_value(command: Option<&str>) {
     }
 }
 
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "MSKey";
 const AUTOSTART_TASK: &str = "MSKeyAutoStart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -714,6 +864,15 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn autostart_task_xml(exe: &Path, user_sid: &str) -> String {
@@ -919,12 +1078,12 @@ mod tests {
         config.macros.into_iter().map(|entry| entry.shortcut).collect()
     }
 
-    fn load(path: &Path, detached: &mut Option<String>) -> (Config, Option<io::Error>) {
-        load_config_at(path, detached, 2, Duration::from_millis(1))
+    fn load(path: &Path, known: &mut LastKnown) -> (Config, Option<io::Error>) {
+        load_config_at(path, known, 2, Duration::from_millis(1))
     }
 
     fn save(path: &Path, config: &Config) {
-        if let Some(push) = save_config_at(path, config, &mut None).unwrap() {
+        if let Some(push) = save_config_at(path, config, &mut LastKnown::nothing()).unwrap() {
             push.run();
         }
     }
@@ -938,17 +1097,17 @@ mod tests {
         stored.modern_tone = !Config::default().modern_tone;
         write_config(&path, &stored);
 
-        let mut detached = None;
+        let mut known = LastKnown::nothing();
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let (mut config, err) = load(&path, &mut detached);
+        let (mut config, err) = load(&path, &mut known);
         assert!(err.is_some());
         assert!(config.macros.is_empty());
         config.vietnamese_enabled = !config.vietnamese_enabled;
-        assert!(save_config_at(&path, &config, &mut detached).is_err());
+        assert!(save_config_at(&path, &config, &mut known).is_err());
         drop(lock);
 
-        assert!(save_config_at(&path, &config, &mut detached).unwrap().is_none());
-        let (restored, err) = load(&path, &mut None);
+        assert!(save_config_at(&path, &config, &mut known).unwrap().is_none());
+        let (restored, err) = load(&path, &mut LastKnown::nothing());
         assert!(err.is_none());
         assert_eq!(restored.macros, stored.macros);
         assert_eq!(restored.modern_tone, stored.modern_tone);
@@ -956,8 +1115,8 @@ mod tests {
         assert_eq!(restored.vietnamese_enabled, config.vietnamese_enabled);
 
         config.vietnamese_enabled = !config.vietnamese_enabled;
-        save_config_at(&path, &config, &mut detached).unwrap();
-        assert_eq!(load(&path, &mut None).0.vietnamese_enabled, config.vietnamese_enabled);
+        save_config_at(&path, &config, &mut known).unwrap();
+        assert_eq!(load(&path, &mut LastKnown::nothing()).0.vietnamese_enabled, config.vietnamese_enabled);
         assert!(!sync.exists());
     }
 
@@ -971,7 +1130,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(60));
             drop(lock);
         });
-        let (config, err) = load_config_at(&path, &mut None, 200, Duration::from_millis(10));
+        let (config, err) = load_config_at(&path, &mut LastKnown::nothing(), 200, Duration::from_millis(10));
         release.join().unwrap();
         assert!(err.is_none());
         assert_eq!(config.macros.len(), 1);
@@ -981,11 +1140,11 @@ mod tests {
     fn a_missing_config_starts_from_defaults_and_can_be_saved() {
         let dir = Scratch::new("missing");
         let path = dir.file("MSKey").join("config.json");
-        let mut detached = None;
-        let (config, err) = load(&path, &mut detached);
-        assert!(err.is_none() && detached.is_none());
+        let mut known = LastKnown::nothing();
+        let (config, err) = load(&path, &mut known);
+        assert!(err.is_none() && !known.detached);
         assert_eq!(config, Config::default());
-        save_config_at(&path, &config, &mut detached).unwrap();
+        save_config_at(&path, &config, &mut known).unwrap();
         assert!(path.is_file());
     }
 
@@ -994,12 +1153,136 @@ mod tests {
         let dir = Scratch::new("save-error");
         let path = dir.file("config.json");
         fs::create_dir(&path).unwrap();
-        assert!(save_config_at(&path, &Config::default(), &mut None).is_err());
+        assert!(save_config_at(&path, &Config::default(), &mut LastKnown::nothing()).is_err());
         assert!(!dir.file("config.json.tmp").exists());
+
+        let locked_path = dir.file("locked.json");
+        write_config(&locked_path, &config_with(&["vn"], Path::new("")));
+        let bytes = fs::read(&locked_path).unwrap();
+        for known in [LastKnown::nothing(), LastKnown { detached: true, ..LastKnown::nothing() }] {
+            let mut known = known;
+            let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&locked_path).unwrap();
+            assert!(save_config_at(&locked_path, &Config::default(), &mut known).is_err());
+            drop(lock);
+            assert_eq!(fs::read(&locked_path).unwrap(), bytes);
+        }
+        let read_only = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&locked_path)
+            .unwrap();
+        assert!(save_config_at(&locked_path, &Config::default(), &mut LastKnown::nothing()).is_err());
+        drop(read_only);
+        assert_eq!(fs::read(&locked_path).unwrap(), bytes);
+        assert!(!dir.file("locked.json.tmp").exists());
+
+        let shown = AtomicBool::new(false);
+        assert!(first_failure(&shown));
+        assert!(!first_failure(&shown));
 
         let blocked = dir.file("plain");
         fs::write(&blocked, b"x").unwrap();
-        assert!(save_config_at(&blocked.join("config.json"), &Config::default(), &mut None).is_err());
+        assert!(save_config_at(&blocked.join("config.json"), &Config::default(), &mut LastKnown::nothing()).is_err());
+    }
+
+    #[test]
+    fn a_macro_never_synced_before_an_upgrade_reaches_both_files() {
+        let dir = Scratch::new("sync-upgrade");
+        let path = dir.file("config.json");
+        let sync = dir.file("shared.json");
+        write_config(&sync, &config_with(&["vn"], &sync));
+        std::thread::sleep(Duration::from_millis(30));
+        write_config(&path, &config_with(&["vn", "dc"], &sync));
+
+        let mut known = LastKnown::nothing();
+        let (mut config, _) = load(&path, &mut known);
+        assert_eq!(config.macros.len(), 2);
+        config.vietnamese_enabled = !config.vietnamese_enabled;
+        save_config_at(&path, &config, &mut known).unwrap().unwrap().run();
+        assert_eq!(shortcuts_in(&sync), ["vn", "dc"]);
+        assert_eq!(load(&path, &mut LastKnown::nothing()).0, config);
+        assert_eq!(shortcuts_in(&path), ["vn", "dc"]);
+        assert_eq!(shortcuts_in(&sync), ["vn", "dc"]);
+    }
+
+    #[test]
+    fn edits_made_to_the_file_while_the_app_runs_are_kept() {
+        let dir = Scratch::new("external-edit");
+        let path = dir.file("config.json");
+        write_config(&path, &config_with(&["vn", "old"], Path::new("")));
+        let mut known = LastKnown::nothing();
+        let (mut config, _) = load(&path, &mut known);
+
+        let mut edited = config_with(&["vn", "cli"], Path::new(""));
+        edited.modern_tone = !config.modern_tone;
+        write_config(&path, &edited);
+        for _ in 0..2 {
+            config.vietnamese_enabled = !config.vietnamese_enabled;
+            save_config_at(&path, &config, &mut known).unwrap();
+            let stored = load(&path, &mut LastKnown::nothing()).0;
+            assert_eq!(stored.macros, edited.macros);
+            assert_eq!(stored.modern_tone, edited.modern_tone);
+            assert_eq!(stored.vietnamese_enabled, config.vietnamese_enabled);
+        }
+
+        let sync = dir.file("shared.json");
+        config.sync_config_path = sync.to_string_lossy().into_owned();
+        config.beep_on_switch = !config.beep_on_switch;
+        save_config_at(&path, &config, &mut known).unwrap();
+        let stored = load(&path, &mut LastKnown::nothing()).0;
+        assert_eq!(stored.macros, edited.macros);
+        assert_eq!(stored.beep_on_switch, config.beep_on_switch);
+        assert_eq!(stored.sync_config_path, config.sync_config_path);
+
+        config.sync_config_path.clear();
+        save_config_at(&path, &config, &mut known).unwrap();
+        assert_eq!(load(&path, &mut LastKnown::nothing()).0.sync_config_path, "");
+    }
+
+    #[test]
+    fn an_untouched_file_is_rewritten_exactly_and_a_broken_edit_is_set_aside() {
+        let dir = Scratch::new("own-file");
+        let path = dir.file("config.json");
+        fs::write(&path, r#"{"macros":[{"shortcut":"vn","expansion":"x"}],"future_option":7}"#).unwrap();
+        let mut known = LastKnown::nothing();
+        let (mut config, _) = load(&path, &mut known);
+        for _ in 0..2 {
+            config.macros.clear();
+            config.vietnamese_enabled = !config.vietnamese_enabled;
+            save_config_at(&path, &config, &mut known).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), config.to_json_pretty().unwrap());
+        }
+        fs::write(&path, "half a file").unwrap();
+        save_config_at(&path, &config, &mut known).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), config.to_json_pretty().unwrap());
+        let copies = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .filter(|file| fs::read(file.path()).is_ok_and(|bytes| bytes == b"half a file"))
+            .count();
+        assert_eq!(copies, 1);
+    }
+
+    #[test]
+    fn only_the_newest_waiting_save_is_written() {
+        static WRITTEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+        static CALLER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+        fn record(value: u32) {
+            let elsewhere = *locked(&CALLER) != Some(std::thread::current().id());
+            locked(&WRITTEN).push((value, elsewhere));
+        }
+        static QUEUE: JobQueue<u32> = JobQueue::new("mskey-test-queue", record, |_, _| {});
+        *locked(&CALLER) = Some(std::thread::current().id());
+        locked(&QUEUE.state).running = true;
+        for value in 1..=3 {
+            QUEUE.push(value);
+        }
+        assert!(locked(&WRITTEN).is_empty());
+        QUEUE.drain();
+        assert_eq!(*locked(&WRITTEN), [(3, false)]);
+        QUEUE.push(4);
+        assert!(QUEUE.wait_idle(Duration::from_secs(20)));
+        assert_eq!(*locked(&WRITTEN), [(3, false), (4, true)]);
     }
 
     #[test]
@@ -1024,7 +1307,7 @@ mod tests {
         config.vietnamese_enabled = !config.vietnamese_enabled;
         save(&path, &config);
         assert_eq!(shortcuts_in(&sync), ["vn", "dc"]);
-        assert_eq!(load(&path, &mut None).0.macros.len(), 2);
+        assert_eq!(load(&path, &mut LastKnown::nothing()).0.macros.len(), 2);
         assert_eq!(shortcuts_in(&path), ["vn", "dc"]);
     }
 
@@ -1034,11 +1317,11 @@ mod tests {
         let path = dir.file("config.json");
         let sync = dir.file("shared.json");
         save(&path, &config_with(&["vn"], &sync));
-        save_config_at(&path, &config_with(&["vn", "dc"], &sync), &mut None).unwrap();
+        save_config_at(&path, &config_with(&["vn", "dc"], &sync), &mut LastKnown::nothing()).unwrap();
         std::thread::sleep(Duration::from_millis(30));
         write_config(&sync, &config_with(&["vn", "other-pc"], &sync));
 
-        let (merged, _) = load(&path, &mut None);
+        let (merged, _) = load(&path, &mut LastKnown::nothing());
         let mut names: Vec<_> = merged.macros.iter().map(|entry| entry.shortcut.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["dc", "other-pc", "vn"]);
@@ -1047,7 +1330,7 @@ mod tests {
 
     #[test]
     fn sync_pushes_run_off_thread_and_keep_the_oldest_unsent_base() {
-        static QUEUE: SyncQueue = SyncQueue::new();
+        static QUEUE: SyncQueue = new_sync_queue();
         let dir = Scratch::new("sync-queue");
         let path = dir.file("config.json");
         let sync = dir.file("shared.json");
@@ -1056,7 +1339,7 @@ mod tests {
         locked(&QUEUE.state).running = true;
         for shortcuts in [&["dc"][..], &["dc", "vn"][..]] {
             let config = config_with(shortcuts, &sync);
-            let push = save_config_at(&path, &config, &mut None).unwrap().unwrap();
+            let push = save_config_at(&path, &config, &mut LastKnown::nothing()).unwrap().unwrap();
             QUEUE.push(push);
         }
         assert!(!QUEUE.wait_idle(Duration::from_millis(5)));
@@ -1066,7 +1349,7 @@ mod tests {
         assert_eq!(shortcuts_in(&sync), ["other-pc", "dc", "vn"]);
 
         let config = config_with(&["dc"], &sync);
-        QUEUE.push(save_config_at(&path, &config, &mut None).unwrap().unwrap());
+        QUEUE.push(save_config_at(&path, &config, &mut LastKnown::nothing()).unwrap().unwrap());
         assert!(QUEUE.wait_idle(Duration::from_secs(20)));
         assert_eq!(shortcuts_in(&sync), ["other-pc", "dc"]);
     }
@@ -1100,6 +1383,42 @@ mod tests {
         assert!(refreshed);
         assert_eq!(choose_startup_entry(true, true, false, launch, || true, never), StartupEntry::ElevatedTask);
         assert_eq!(choose_startup_entry(true, true, false, launch, || false, never), StartupEntry::RunValue);
+    }
+
+    #[test]
+    fn launching_another_copy_never_moves_a_working_startup_entry() {
+        let installed = Path::new(r"C:\Programs\MS Key\MSKey.exe");
+        let portable = Path::new(r"D:\Tải về\MSKey.exe");
+        let entry = || StartupTarget::Exe(installed.to_path_buf());
+        let keeps = |entries: [StartupTarget; 2], current: &Path, exists: bool| {
+            launch_keeps_startup_entries(&entries, current, |_| exists)
+        };
+        assert!(keeps([entry(), StartupTarget::Missing], portable, true));
+        assert!(keeps([StartupTarget::Missing, entry()], portable, true));
+        assert!(!keeps([entry(), StartupTarget::Missing], portable, false));
+        assert!(!keeps([entry(), entry()], Path::new(r"c:\programs\ms key\mskey.exe"), true));
+        assert!(!keeps([StartupTarget::Missing, StartupTarget::Missing], portable, true));
+        assert!(keeps([StartupTarget::Missing, StartupTarget::Disabled], installed, true));
+        assert!(keeps([entry(), StartupTarget::Unreadable], installed, true));
+    }
+
+    #[test]
+    fn startup_entries_are_read_back_as_they_were_written() {
+        let exe = Path::new(r"C:\Người dùng\A&B 'x'\MSKey.exe");
+        let stored = |xml: &str| -> Vec<u8> {
+            std::iter::once(0xFEFF).chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+        };
+        let xml = autostart_task_xml(exe, "S-1-5-21-1");
+        assert_eq!(task_target(Ok(stored(&xml))), StartupTarget::Exe(exe.to_path_buf()));
+        let disabled = xml.replace("<Priority>", "<Enabled>false</Enabled><Priority>");
+        assert_eq!(task_target(Ok(stored(&disabled))), StartupTarget::Disabled);
+        assert_eq!(task_target(Ok(Vec::new())), StartupTarget::Unreadable);
+        assert_eq!(task_target(Err(io::ErrorKind::NotFound.into())), StartupTarget::Missing);
+        assert_eq!(task_target(Err(io::ErrorKind::PermissionDenied.into())), StartupTarget::Unreadable);
+
+        for command in [r#""C:\A b\MSKey.exe" --tray"#, r"C:\A b\MSKey.exe --tray", r"C:\A b\MSKey.exe"] {
+            assert_eq!(command_exe(command), Path::new(r"C:\A b\MSKey.exe"), "{command}");
+        }
     }
 
     #[test]

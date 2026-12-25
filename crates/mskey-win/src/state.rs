@@ -83,7 +83,7 @@ pub mod test_keys {
         static CAPS: Cell<bool> = const { Cell::new(false) };
     }
 
-    fn simulated() -> bool {
+    pub fn simulated() -> bool {
         crate::hook::e2e_gate::TAG.load(Ordering::Relaxed) == 0
     }
 
@@ -105,6 +105,15 @@ pub mod test_keys {
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
+
+#[cfg(test)]
+pub fn lock_test_state(config: Config) -> std::sync::MutexGuard<'static, ()> {
+    static USER: Mutex<()> = Mutex::new(());
+    let user = USER.lock().unwrap_or_else(|e| e.into_inner());
+    init_state(config.clone());
+    with_state(|st| *st = AppState::new(config));
+    user
+}
 
 pub fn init_state(config: Config) {
     let mut state = AppState::new(config);

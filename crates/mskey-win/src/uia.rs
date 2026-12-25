@@ -37,14 +37,52 @@ const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
 
 static IS_PASSWORD: AtomicBool = AtomicBool::new(false);
 static IS_BROWSER_OMNIBOX: AtomicBool = AtomicBool::new(false);
-static PENDING: AtomicBool = AtomicBool::new(false);
-static FOLLOW_UP: AtomicBool = AtomicBool::new(false);
+static REQUESTS: CheckRequests = CheckRequests::new();
 const RECHECK_AFTER: [Duration; 3] = [
     Duration::from_millis(100),
     Duration::from_millis(400),
     Duration::from_millis(1000),
 ];
 const TYPING_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const PASSIVE_CHECK_INTERVAL: Duration = Duration::from_millis(150);
+
+struct CheckRequests {
+    pending: AtomicBool,
+    follow_up: AtomicBool,
+}
+
+impl CheckRequests {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            follow_up: AtomicBool::new(false),
+        }
+    }
+
+    fn ask(&self, follow_up: bool) {
+        if follow_up {
+            self.follow_up.store(true, Ordering::Release);
+        }
+        self.pending.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub mod test_requests {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ASKED: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn note(follow_up: bool) {
+        ASKED.with_borrow_mut(|asked| asked.push(follow_up));
+    }
+
+    pub fn take() -> Vec<bool> {
+        ASKED.take()
+    }
+}
 
 thread_local! {
     static LAST_TYPING_CHECK: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -60,19 +98,18 @@ pub fn start() {
 }
 
 pub fn notify_focus_check() {
-    FOLLOW_UP.store(true, Ordering::Release);
-    request_check();
+    request_check(true);
 }
 
 pub fn notify_focus_moved() {
-    request_check();
+    request_check(false);
 }
 
 pub fn notify_typing() {
     let now = Instant::now();
     if typing_check_due(LAST_TYPING_CHECK.get(), now) {
         LAST_TYPING_CHECK.set(Some(now));
-        request_check();
+        request_check(false);
     }
 }
 
@@ -80,8 +117,10 @@ fn typing_check_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|at| now.saturating_duration_since(at) >= TYPING_CHECK_INTERVAL)
 }
 
-fn request_check() {
-    PENDING.store(true, Ordering::Release);
+fn request_check(follow_up: bool) {
+    #[cfg(test)]
+    test_requests::note(follow_up);
+    REQUESTS.ask(follow_up);
     if let Some(worker) = WORKER.get() {
         worker.unpark();
     }
@@ -128,24 +167,41 @@ impl RecheckPlan {
     }
 }
 
-fn wait_for_check(plan: &mut RecheckPlan) -> bool {
+fn passive_check_wait(last_query: Option<Instant>, now: Instant) -> Duration {
+    last_query.map_or(Duration::ZERO, |at| {
+        PASSIVE_CHECK_INTERVAL.saturating_sub(now.saturating_duration_since(at))
+    })
+}
+
+fn wait_for_check(
+    requests: &CheckRequests,
+    plan: &mut RecheckPlan,
+    last_query: Option<Instant>,
+) -> bool {
     loop {
-        if PENDING.swap(false, Ordering::AcqRel) {
+        let now = Instant::now();
+        let passive_wait = requests
+            .pending
+            .load(Ordering::Acquire)
+            .then(|| passive_check_wait(last_query, now));
+        if passive_wait
+            .is_some_and(|wait| wait.is_zero() || requests.follow_up.load(Ordering::Acquire))
+        {
+            requests.pending.store(false, Ordering::Release);
             thread::sleep(Duration::from_millis(8));
-            while PENDING.swap(false, Ordering::AcqRel) {
+            while requests.pending.swap(false, Ordering::AcqRel) {
                 thread::sleep(Duration::from_millis(10));
             }
-            let requested = FOLLOW_UP.swap(false, Ordering::AcqRel);
+            let requested = requests.follow_up.swap(false, Ordering::AcqRel);
             if requested {
                 plan.restart(Instant::now());
             }
             return requested;
         }
-        let now = Instant::now();
         if plan.take_due(now) {
             return false;
         }
-        match plan.time_left(now) {
+        match plan.time_left(now).into_iter().chain(passive_wait).min() {
             Some(left) => thread::park_timeout(left),
             None => thread::park(),
         }
@@ -164,9 +220,10 @@ fn worker_loop() {
 
     let mut automation: *mut c_void = null_mut();
     let mut plan = RecheckPlan::default();
+    let mut last_query = None;
 
     loop {
-        let requested = wait_for_check(&mut plan);
+        let requested = wait_for_check(&REQUESTS, &mut plan, last_query);
 
         if automation.is_null() {
             automation = create_automation();
@@ -177,6 +234,7 @@ fn worker_loop() {
                 IS_PASSWORD.store(is_pw, Ordering::Release);
                 IS_BROWSER_OMNIBOX.store(is_omni, Ordering::Release);
             }
+            last_query = Some(Instant::now());
         }
     }
 }
@@ -312,6 +370,57 @@ mod tests {
         plan.restart(start);
         assert!(plan.take_due(at(5000)));
         assert!(!plan.take_due(at(5001)));
+    }
+
+    #[test]
+    fn a_requested_check_is_repeated_three_times_and_then_stops() {
+        let requests = CheckRequests::new();
+        let mut plan = RecheckPlan::default();
+        requests.ask(true);
+        assert!(wait_for_check(&requests, &mut plan, Some(Instant::now())));
+        let start = plan.started.expect("the plan runs after a requested check");
+        assert!(plan.time_left(start).is_some_and(|left| left == RECHECK_AFTER[0]));
+        while plan.time_left(Instant::now()).is_some() {
+            assert!(!wait_for_check(&requests, &mut plan, None));
+            assert!(start.elapsed() >= RECHECK_AFTER[plan.done - 1]);
+        }
+        assert_eq!(plan.done, RECHECK_AFTER.len());
+    }
+
+    #[test]
+    fn focus_and_typing_checks_leave_the_running_plan_alone() {
+        let requests = CheckRequests::new();
+        let mut plan = RecheckPlan::default();
+        requests.ask(false);
+        assert!(!wait_for_check(&requests, &mut plan, None));
+        assert_eq!(plan.started, None);
+
+        let start = Instant::now() - Duration::from_millis(1100);
+        plan.restart(start);
+        plan.done = 2;
+        requests.ask(false);
+        assert!(!wait_for_check(&requests, &mut plan, None));
+        assert_eq!((plan.started, plan.done), (Some(start), 2));
+    }
+
+    #[test]
+    fn a_stream_of_focus_events_is_checked_at_a_limited_rate() {
+        let last = Instant::now();
+        assert_eq!(passive_check_wait(None, last), Duration::ZERO);
+        assert_eq!(passive_check_wait(Some(last), last), PASSIVE_CHECK_INTERVAL);
+        assert_eq!(passive_check_wait(Some(last), last + PASSIVE_CHECK_INTERVAL), Duration::ZERO);
+
+        let requests = CheckRequests::new();
+        let mut plan = RecheckPlan::default();
+        requests.ask(false);
+        assert!(!wait_for_check(&requests, &mut plan, Some(last)));
+        assert!(last.elapsed() >= PASSIVE_CHECK_INTERVAL);
+
+        let recent = Instant::now() + Duration::from_secs(60);
+        requests.ask(false);
+        requests.ask(true);
+        assert!(wait_for_check(&requests, &mut plan, Some(recent)));
+        assert!(recent > Instant::now());
     }
 
     #[test]

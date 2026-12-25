@@ -1,6 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+const RUNNING_APP_WARNING: &str = "MS Key is running: these macros are saved but become active only after MS Key restarts. MS Key 0.2.24 and older can also erase them on the next setting change, so quit it and run this command again if you use one of those versions";
+
+#[cfg(not(windows))]
 const RUNNING_APP_WARNING: &str = "MS Key is running and keeps its settings in memory: these macros are not active yet, and the next setting changed in the app can erase them. Quit MS Key, run this command again, then start MS Key";
 
 pub fn running_app_warning(config_path: &Path) -> Option<&'static str> {
@@ -73,7 +77,10 @@ mod tests {
         fs::write(&other, "{}").expect("write other config");
         let indirect = dir.join(".").join("config.json");
 
-        assert!(stale_config_warning(&indirect, Some(&live), || true).is_some());
+        assert_eq!(
+            stale_config_warning(&indirect, Some(&live), || true),
+            Some(RUNNING_APP_WARNING)
+        );
         assert!(stale_config_warning(&live, Some(&live), || false).is_none());
         assert!(stale_config_warning(&other, Some(&live), || true).is_none());
         assert!(stale_config_warning(&other, Some(&dir.join("missing.json")), || true).is_none());

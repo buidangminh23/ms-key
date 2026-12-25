@@ -27,6 +27,7 @@ const DEFAULT_HOOK_TIMEOUT_MS: u32 = 300;
 const MAX_HOOK_TIMEOUT_MS: u32 = 1000;
 const HOOK_REPLY_MARGIN_MS: u32 = 50;
 const PACING_BUDGET_MS: usize = 100;
+const MAX_EVENT_AGE_MS: u32 = 5000;
 
 static SHORTCUTS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
@@ -54,8 +55,10 @@ thread_local! {
 pub struct HookCall(Option<Instant>);
 
 impl HookCall {
-    pub fn enter() -> Self {
-        Self::entered_at(Instant::now())
+    pub fn for_event(event_tick: u32, now_tick: u32, injected: bool) -> Self {
+        let now = Instant::now();
+        let waited = if injected { Duration::ZERO } else { time_waited(event_tick, now_tick) };
+        Self::entered_at(now.checked_sub(waited).unwrap_or(now))
     }
 
     pub(super) fn entered_at(at: Instant) -> Self {
@@ -67,6 +70,11 @@ impl Drop for HookCall {
     fn drop(&mut self) {
         HOOK_ENTERED.set(self.0);
     }
+}
+
+fn time_waited(event_tick: u32, now_tick: u32) -> Duration {
+    let age = now_tick.wrapping_sub(event_tick);
+    if age < MAX_EVENT_AGE_MS { Duration::from_millis(age.into()) } else { Duration::ZERO }
 }
 
 fn configured_hook_timeout_ms() -> Option<u32> {
@@ -296,9 +304,9 @@ fn write_payload(
             mskey_core::trace_event!("send", "clipboard stalled, key left to Windows");
             return false;
         }
-        if !hook_budget_allows(Duration::from_millis(PACING_BUDGET_MS as u64)) {
-            pause = 0;
-        }
+    }
+    if !hook_budget_allows(Duration::from_millis(PACING_BUDGET_MS as u64 + u64::from(pause))) {
+        pause = 0;
     }
     if did_clip_paste {
         if !send(&mut pre) {
@@ -492,12 +500,42 @@ fn send_slice(inputs: &[INPUT]) -> usize {
     if inputs.is_empty() {
         return 0;
     }
+    #[cfg(test)]
+    if crate::state::test_keys::simulated() {
+        return test_output::record(inputs);
+    }
     unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         ) as usize
+    }
+}
+
+#[cfg(test)]
+pub mod test_output {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SENT: RefCell<Vec<KEYBDINPUT>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn record(inputs: &[INPUT]) -> usize {
+        SENT.with_borrow_mut(|sent| {
+            sent.extend(inputs.iter().map(|event| unsafe { event.Anonymous.ki }));
+        });
+        inputs.len()
+    }
+
+    pub fn take() -> Vec<KEYBDINPUT> {
+        SENT.take()
+    }
+
+    pub fn acknowledge_all() {
+        let progress = OUTPUT.get();
+        OUTPUT.set(OutputProgress { observed: progress.accepted, ..progress });
     }
 }
 
@@ -914,7 +952,7 @@ mod tests {
         let outer = HookCall::entered_at(Instant::now() - hook_budget());
         assert!(!within_hook_budget());
         {
-            let _nested = HookCall::enter();
+            let _nested = HookCall::for_event(0, 0, false);
             assert!(within_hook_budget());
         }
         assert!(!within_hook_budget());
@@ -926,7 +964,7 @@ mod tests {
     fn a_clipboard_that_outlasts_the_hook_sends_nothing() {
         let cfg = Config { use_clipboard_send: true, ..Config::default() };
         for put_ok in [true, false] {
-            let _call = HookCall::enter();
+            let _call = HookCall::for_event(0, 0, false);
             let delivery = dispatch_payload_via(
                 payload_for(&cfg, "ào"),
                 0,
@@ -990,6 +1028,32 @@ mod tests {
 
         assert_eq!(paced_chunk_len(10, 10), 1);
         assert_eq!(paced_chunk_len(500, 10), 50);
+    }
+
+    #[test]
+    fn a_send_delay_is_dropped_when_the_hook_has_no_time_left_for_it() {
+        let cfg = Config { send_delay_ms: 10, standard_key_send: true, ..Config::default() };
+        let spent = hook_budget().saturating_sub(Duration::from_millis(10));
+        let call = HookCall::entered_at(Instant::now() - spent);
+        assert_eq!(sent_batches(payload_for(&cfg, "ào"), 0, &[]).len(), 1);
+        drop(call);
+        assert_eq!(sent_batches(payload_for(&cfg, "ào"), 0, &[]).len(), 3);
+    }
+
+    #[test]
+    fn time_a_key_waited_for_the_hook_counts_against_the_budget() {
+        assert_eq!(time_waited(1000, 1200), Duration::from_millis(200));
+        assert_eq!(time_waited(u32::MAX - 9, 90), Duration::from_millis(100));
+        assert_eq!(time_waited(1000, 990), Duration::ZERO);
+        assert_eq!(time_waited(0, MAX_EVENT_AGE_MS), Duration::ZERO);
+
+        let budget = hook_budget().as_millis() as u32;
+        assert!(budget < MAX_EVENT_AGE_MS);
+        let waited = HookCall::for_event(0, budget, false);
+        assert!(!within_hook_budget());
+        drop(waited);
+        let _injected = HookCall::for_event(0, budget, true);
+        assert!(within_hook_budget());
     }
 
     #[test]

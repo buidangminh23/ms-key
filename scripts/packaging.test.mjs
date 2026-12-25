@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -121,6 +121,41 @@ test('the tarball installer copies single files into this system\'s addon folder
   assert.doesNotMatch(calls(dir), /^sudo cp /m);
   assert.equal(bash(dir, [path.join(unpacked, 'uninstall.sh')], { ...env, HOME: dir }).status, 0);
   assert.ok(!existsSync(path.join(dir, 'addons', 'mskey.so')));
+});
+
+test('the tarball installer finds the addon folder by itself and leaves it as it was', linuxOnly, (t) => {
+  const { dir, unpacked } = packageLinux(t, { fcitx5: true });
+  stub(dir, 'sudo', '"$@"');
+  stub(dir, 'fcitx5', 'exit 0');
+  stub(dir, 'gtk-update-icon-cache', 'exit 0');
+  stub(dir, 'uname', 'echo fakearch');
+  const run = (name, root) => bash(dir, [path.join(unpacked, name)], {
+    HOME: dir,
+    PREFIX: path.join(dir, 'prefix'),
+    IBUS_COMPONENT_DIR: path.join(dir, 'ibus'),
+    APP_DIR: path.join(dir, 'apps'),
+    FCITX5_ADDON_DIR: '',
+    FCITX5_DATA_DIR: path.join(dir, 'data'),
+    FCITX5_SYSTEM_ROOT: root,
+  });
+  for (const layout of ['lib/fakearch-linux-gnu', 'lib64', 'lib']) {
+    const root = path.join(dir, 'roots', layout.replaceAll('/', '-'));
+    const addons = path.join(root, layout, 'fcitx5');
+    mkdirSync(addons, { recursive: true });
+    chmodSync(addons, 0o750);
+    const installed = run('install.sh', root);
+    assert.equal(installed.status, 0, installed.stderr);
+    assert.ok(existsSync(path.join(addons, 'mskey.so')), layout);
+    assert.equal(statSync(addons).mode & 0o777, 0o750);
+    assert.equal(run('uninstall.sh', root).status, 0);
+    assert.ok(!existsSync(path.join(addons, 'mskey.so')), layout);
+  }
+  const empty = path.join(dir, 'roots', 'empty');
+  mkdirSync(empty, { recursive: true });
+  const missing = run('install.sh', empty);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /Fcitx5 addon was NOT installed/);
+  assert.deepEqual(readdirSync(empty), []);
 });
 
 test('install-linux.sh needs no sudo for a private prefix and points the menu entry at it', linuxOnly, (t) => {

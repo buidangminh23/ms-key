@@ -7,8 +7,9 @@ use crate::tables::{
     BaseVowel, Tone, VowelFamily, base_family, decode_vowel, is_vietnamese_vowel,
 };
 use crate::transform::{
-    KeyRole, TransformOutcome, classify_key, reanchor_tone, try_apply_breve, try_apply_circumflex,
-    try_apply_d_stroke, try_apply_horn_family, try_apply_tone,
+    KeyRole, TransformOutcome, classify_key, is_consonant_abbreviation, reanchor_tone,
+    try_apply_breve, try_apply_circumflex, try_apply_d_stroke, try_apply_horn_family,
+    try_apply_tone,
 };
 
 impl Engine {
@@ -208,12 +209,7 @@ impl Engine {
                 if self.has_escape(EscapedKey::DStroke) {
                     return false;
                 }
-                try_apply_d_stroke(
-                    &mut probe,
-                    config.free_tone,
-                    config.spelling_check,
-                    config.allow_fjwz,
-                )
+                self.d_stroke_outcome(&mut probe, self.raw.len())
             }
         };
         !matches!(outcome, TransformOutcome::Ignored)
@@ -310,16 +306,42 @@ impl Engine {
         }
     }
 
+    fn distant_stroke_is_fresh(&self, chars: &[char], typed: usize) -> bool {
+        let Some(previous) = typed.checked_sub(1) else {
+            return false;
+        };
+        chars.len() > 1
+            && matches!(chars[0], 'đ' | 'Đ')
+            && !matches!(chars[chars.len() - 1], 'd' | 'D' | 'đ' | 'Đ')
+            && is_consonant_abbreviation(chars)
+            && self.char_raw_starts.last().is_some_and(|&start| start < previous)
+            && self
+                .raw
+                .get(previous)
+                .is_some_and(|&key| classify_key(key, &self.config) == KeyRole::DStroke)
+    }
+
+    fn d_stroke_outcome(&self, chars: &mut [char], typed: usize) -> TransformOutcome {
+        if self.distant_stroke_is_fresh(chars, typed) {
+            chars[0] = if chars[0] == 'Đ' { 'D' } else { 'd' };
+            return TransformOutcome::Reverted;
+        }
+        try_apply_d_stroke(
+            chars,
+            self.config.free_tone,
+            self.config.spelling_check,
+            self.config.allow_fjwz,
+        )
+    }
+
     fn apply_d_stroke(&mut self, ch: char) -> bool {
         if self.has_escape(EscapedKey::DStroke) {
             return false;
         }
-        match try_apply_d_stroke(
-            &mut self.display,
-            self.config.free_tone,
-            self.config.spelling_check,
-            self.config.allow_fjwz,
-        ) {
+        let mut chars = std::mem::take(&mut self.display);
+        let outcome = self.d_stroke_outcome(&mut chars, self.raw.len().saturating_sub(1));
+        self.display = chars;
+        match outcome {
             TransformOutcome::Applied => {
                 self.had_transform = true;
                 true

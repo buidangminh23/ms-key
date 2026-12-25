@@ -40,6 +40,7 @@ namespace {
 constexpr auto kSurroundingSettle = std::chrono::milliseconds(600);
 constexpr auto kResetEcho = std::chrono::milliseconds(250);
 constexpr auto kHotkeyRepeatWindow = std::chrono::milliseconds(1100);
+constexpr auto kCtrlShiftTap = std::chrono::milliseconds(500);
 constexpr auto kConfigCheckInterval = std::chrono::milliseconds(200);
 constexpr auto kConfigRetryInterval = std::chrono::seconds(2);
 constexpr auto kClipboardDeadline = std::chrono::milliseconds(300);
@@ -522,6 +523,20 @@ bool isUsLayoutName(const std::string &layout) {
     return base.empty() || base == "us" || base == "en";
 }
 
+bool isForeignModifierSym(fcitx::KeySym sym) {
+    switch (sym) {
+    case FcitxKey_Alt_L:
+    case FcitxKey_Alt_R:
+    case FcitxKey_Meta_L:
+    case FcitxKey_Meta_R:
+    case FcitxKey_Super_L:
+    case FcitxKey_Super_R:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool matchesHoldEnglishSym(HoldEnglishKeyMode mode, fcitx::KeySym sym) {
     switch (mode) {
     case HoldEnglishKeyMode::RightShift: return sym == FcitxKey_Shift_R;
@@ -531,6 +546,103 @@ bool matchesHoldEnglishSym(HoldEnglishKeyMode mode, fcitx::KeySym sym) {
     case HoldEnglishKeyMode::CapsLock: return sym == FcitxKey_Caps_Lock;
     case HoldEnglishKeyMode::None: default: return false;
     }
+}
+
+constexpr uint32_t kMaxVirtualKey = 0xFF;
+constexpr uint32_t kUnicodeKeySym = 0x01000000;
+
+uint32_t printedVirtualKey(uint32_t sym) {
+    struct PrintedKey {
+        uint32_t vk;
+        uint32_t unshifted;
+        uint32_t shifted;
+    };
+    static const PrintedKey kPrintedKeys[] = {
+        {0xBA, ';', ':'},
+        {0xBB, '=', '+'},
+        {0xBC, ',', '<'},
+        {0xBD, '-', '_'},
+        {0xBE, '.', '>'},
+        {0xBF, '/', '?'},
+        {0xC0, '`', '~'},
+        {0xDB, '[', '{'},
+        {0xDC, '\\', '|'},
+        {0xDD, ']', '}'},
+        {0xDE, '\'', '"'},
+        {'0', '0', ')'},
+        {'1', '1', '!'},
+        {'2', '2', '@'},
+        {'3', '3', '#'},
+        {'4', '4', '$'},
+        {'5', '5', '%'},
+        {'6', '6', '^'},
+        {'7', '7', '&'},
+        {'8', '8', '*'},
+        {'9', '9', '('},
+    };
+    for (const auto &key : kPrintedKeys) {
+        if (sym == key.unshifted || sym == key.shifted) {
+            return key.vk;
+        }
+    }
+    return 0;
+}
+
+uint32_t namedVirtualKey(uint32_t sym) {
+    switch (sym) {
+    case FcitxKey_space: case FcitxKey_KP_Space: return 0x20;
+    case FcitxKey_Return: case FcitxKey_KP_Enter: return 0x0D;
+    case FcitxKey_Tab: case FcitxKey_KP_Tab: case FcitxKey_ISO_Left_Tab: return 0x09;
+    case FcitxKey_BackSpace: return 0x08;
+    case FcitxKey_KP_Begin: return 0x0C;
+    case FcitxKey_Pause: return 0x13;
+    case FcitxKey_Escape: return 0x1B;
+    case FcitxKey_Page_Up: case FcitxKey_KP_Page_Up: return 0x21;
+    case FcitxKey_Page_Down: case FcitxKey_KP_Page_Down: return 0x22;
+    case FcitxKey_End: case FcitxKey_KP_End: return 0x23;
+    case FcitxKey_Home: case FcitxKey_KP_Home: return 0x24;
+    case FcitxKey_Left: case FcitxKey_KP_Left: return 0x25;
+    case FcitxKey_Up: case FcitxKey_KP_Up: return 0x26;
+    case FcitxKey_Right: case FcitxKey_KP_Right: return 0x27;
+    case FcitxKey_Down: case FcitxKey_KP_Down: return 0x28;
+    case FcitxKey_Print: return 0x2C;
+    case FcitxKey_Insert: case FcitxKey_KP_Insert: return 0x2D;
+    case FcitxKey_Delete: case FcitxKey_KP_Delete: return 0x2E;
+    case FcitxKey_Menu: return 0x5D;
+    case FcitxKey_KP_Multiply: return 0x6A;
+    case FcitxKey_KP_Add: return 0x6B;
+    case FcitxKey_KP_Separator: return 0x6C;
+    case FcitxKey_KP_Subtract: return 0x6D;
+    case FcitxKey_KP_Decimal: return 0x6E;
+    case FcitxKey_KP_Divide: return 0x6F;
+    default: return 0;
+    }
+}
+
+uint32_t hotkeyCode(uint32_t sym) {
+    if (sym >= 'a' && sym <= 'z') {
+        return sym - 32;
+    }
+    if (sym >= 'A' && sym <= 'Z') {
+        return sym;
+    }
+    if (sym >= FcitxKey_KP_0 && sym <= FcitxKey_KP_9) {
+        return 0x60 + (sym - FcitxKey_KP_0);
+    }
+    if (sym >= FcitxKey_F1 && sym <= FcitxKey_F24) {
+        return 0x70 + (sym - FcitxKey_F1);
+    }
+    if (const uint32_t vk = printedVirtualKey(sym)) {
+        return vk;
+    }
+    if (const uint32_t vk = namedVirtualKey(sym)) {
+        return vk;
+    }
+    if (sym < 0xA0 || sym == FcitxKey_VoidSymbol) {
+        return 0;
+    }
+    const bool isPunctuationCode = (sym >= 0xBA && sym <= 0xC0) || (sym >= 0xDB && sym <= 0xDE);
+    return isPunctuationCode ? kUnicodeKeySym | sym : sym;
 }
 
 bool matchesKeyCombo(const KeyCombo &combo, fcitx::KeySym sym, fcitx::KeyStates states) {
@@ -543,51 +655,8 @@ bool matchesKeyCombo(const KeyCombo &combo, fcitx::KeySym sym, fcitx::KeyStates 
         || states.test(fcitx::KeyState::Super) != combo.winCmd) {
         return false;
     }
-    uint32_t vk = combo.keyCode;
-    if (vk >= 0x30 && vk <= 0x39) {
-        static const char kShiftedDigits[] = ")!@#$%^&*(";
-        return sym == vk
-            || (combo.shift && sym == static_cast<uint32_t>(static_cast<unsigned char>(kShiftedDigits[vk - 0x30])));
-    }
-    if (vk >= 0x41 && vk <= 0x5A) {
-        return sym == vk || sym == (vk + 32);
-    }
-    if (vk >= 0x70 && vk <= 0x7B) {
-        return sym == static_cast<fcitx::KeySym>(FcitxKey_F1 + (vk - 0x70));
-    }
-    if (vk == 0x20) {
-        return sym == FcitxKey_space || sym == FcitxKey_KP_Space;
-    }
-    if (vk == 0x0D) {
-        return sym == FcitxKey_Return || sym == FcitxKey_KP_Enter;
-    }
-    if (vk == 0x09) {
-        return sym == FcitxKey_Tab || sym == FcitxKey_KP_Tab || sym == FcitxKey_ISO_Left_Tab;
-    }
-    struct PunctPair {
-        uint32_t vk;
-        uint32_t unshifted;
-        uint32_t shifted;
-    };
-    static const PunctPair kPuncts[] = {
-        {0xBA, ';', ':'},
-        {0xBB, '=', '+'},
-        {0xBC, ',', '<'},
-        {0xBD, '-', '_'},
-        {0xBE, '.', '>'},
-        {0xBF, '/', '?'},
-        {0xC0, '`', '~'},
-        {0xDB, '[', '{'},
-        {0xDC, '\\', '|'},
-        {0xDD, ']', '}'},
-        {0xDE, '\'', '"'},
-    };
-    for (const auto &p : kPuncts) {
-        if (p.vk == vk) {
-            return sym == p.unshifted || sym == p.shifted;
-        }
-    }
-    return sym == vk;
+    const uint32_t raw = static_cast<uint32_t>(sym);
+    return hotkeyCode(raw) == combo.keyCode || (combo.keyCode > kMaxVirtualKey && raw == combo.keyCode);
 }
 
 void trimPartialUtf8(std::string &text) {
@@ -723,9 +792,17 @@ std::string readClipboardText() {
     if (wayland && wayland[0] != '\0' && readCliOutput({"wl-paste", "--no-newline"}, deadline, txt)) {
         return txt;
     }
-    if (readCliOutput({"xclip", "-o", "-selection", "clipboard"}, deadline, txt)
-        || readCliOutput({"xsel", "--clipboard", "--output"}, deadline, txt)) {
-        return txt;
+    const std::vector<std::vector<const char *>> tools {
+        {"xclip", "-o", "-selection", "clipboard"},
+        {"xsel", "--clipboard", "--output"},
+    };
+    for (const auto &tool : tools) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        if (readCliOutput(tool, deadline, txt)) {
+            return txt;
+        }
     }
     return "";
 }
@@ -736,6 +813,16 @@ std::string normalizeConfig(const std::string &path) {
         return "";
     }
     char *json = mskey_load_config_json(raw.c_str());
+    if (!json) {
+        return "";
+    }
+    std::string out(json);
+    mskey_free_string(json);
+    return out;
+}
+
+std::string loadSyncedConfig(const std::string &path, const std::string &syncPath) {
+    char *json = mskey_load_synced_config_json(path.c_str(), syncPath.c_str());
     if (!json) {
         return "";
     }
@@ -799,8 +886,12 @@ MsKeyEngine::MsKeyEngine(fcitx::Instance *instance)
                 if (sur.isValid() && !state->expectedTail.empty()
                     && endsWith(utf8PrefixByCodepoints(sur.text(), sur.cursor()), state->expectedTail)) {
                     forgetEchoes(state);
+                    return;
                 }
-                return;
+                if (state->suppressSurroundingCount > 0 || !sur.isValid() || state->expectedTail.empty()) {
+                    return;
+                }
+                forgetEchoes(state);
             }
             if (!state->preedit.empty() || !settings_.reeditSurroundingWord) {
                 state->surroundingPending = false;
@@ -924,8 +1015,8 @@ void MsKeyEngine::refreshConfig(bool force) {
     }
     const int64_t syncMtime = fileMtimeNanos(syncPath_);
     std::string chosen;
-    if (syncMtime >= 0 && (local.empty() || syncMtime > primaryMtime)) {
-        chosen = normalizeConfig(syncPath_);
+    if (syncMtime >= 0) {
+        chosen = local.empty() ? normalizeConfig(syncPath_) : loadSyncedConfig(primary, syncPath_);
         rejected = rejected || chosen.empty();
     }
     if (chosen.empty()) {
@@ -940,12 +1031,14 @@ void MsKeyEngine::refreshConfig(bool force) {
     configRetryAt_ = now + kConfigRetryInterval;
     primaryMtimeNs_ = primaryMtime;
     syncMtimeNs_ = syncMtime;
-    if (chosen.empty() || chosen == configJson_) {
+    if (chosen.empty()) {
         return;
     }
-    configJson_ = std::move(chosen);
-    settings_ = parseSettingsFromJson(configJson_);
-    configGeneration_++;
+    if (chosen != configJson_) {
+        configJson_ = std::move(chosen);
+        settings_ = parseSettingsFromJson(configJson_);
+        configGeneration_++;
+    }
     if (settings_.vietnameseEnabled != savedVietnamese_) {
         savedVietnamese_ = settings_.vietnameseEnabled;
         vietnamese_ = savedVietnamese_;
@@ -1128,6 +1221,7 @@ void MsKeyEngine::forwardPendingCursorLeft(fcitx::InputContext *ic, MsKeyHandle 
 
 void MsKeyEngine::resetHotkeyTracker(MsKeyState *state) {
     state->ctrlShiftPrimed = false;
+    state->ctrlShiftTainted = false;
     state->shiftTainted = false;
     state->shiftHeldForTap = false;
     state->hasLastShiftTap = false;
@@ -1355,17 +1449,35 @@ void MsKeyEngine::handleKeyEvent(const fcitx::InputMethodEntry &entry, fcitx::Ke
     if (key.isModifier() || isGroupShift || isLockKeySym(sym)) {
         if (isRelease) {
             releaseHotkey(keyEvent, state);
+        } else {
+            state->hasHeldHotkey = false;
         }
         if (settings_.switchPreset == SwitchPresetMode::CtrlShift) {
-            bool ctrlHeld = states.test(fcitx::KeyState::Ctrl) || (!isRelease && isCtrlSym);
-            bool shiftHeld = states.test(fcitx::KeyState::Shift) || (!isRelease && (isShiftSym || isGroupShift));
-            if (!isRelease && ctrlHeld && shiftHeld) {
-                state->ctrlShiftPrimed = true;
-            } else if (isRelease && (isCtrlSym || isShiftSym || isGroupShift) && state->ctrlShiftPrimed) {
+            const auto now = std::chrono::steady_clock::now();
+            const bool ownKey = isCtrlSym || isShiftSym || isGroupShift;
+            const bool ctrlHeld = isCtrlSym ? !isRelease : states.test(fcitx::KeyState::Ctrl);
+            const bool shiftHeld = isShiftSym || isGroupShift ? !isRelease : states.test(fcitx::KeyState::Shift);
+            const bool foreignHeld = states.testAny(fcitx::KeyStates{fcitx::KeyState::Alt, fcitx::KeyState::Super})
+                || (!isRelease && isForeignModifierSym(sym));
+            const bool tapped = isRelease && ownKey && !foreignHeld && state->ctrlShiftPrimed
+                && now - state->ctrlShiftPrimedAt <= kCtrlShiftTap;
+            if (foreignHeld) {
                 state->ctrlShiftPrimed = false;
+                state->ctrlShiftTainted = true;
+            } else if (!isRelease && ctrlHeld && shiftHeld) {
+                if (!state->ctrlShiftPrimed && !state->ctrlShiftTainted) {
+                    state->ctrlShiftPrimed = true;
+                    state->ctrlShiftPrimedAt = now;
+                }
+            } else if (isRelease && ownKey) {
+                state->ctrlShiftPrimed = false;
+            }
+            if (!ctrlHeld && !shiftHeld) {
+                state->ctrlShiftPrimed = false;
+                state->ctrlShiftTainted = false;
+            }
+            if (tapped) {
                 toggleVietnamese(ic, state);
-            } else if (!ctrlHeld && !shiftHeld) {
-                state->ctrlShiftPrimed = false;
             }
         } else if (settings_.switchPreset == SwitchPresetMode::ShiftShift && isShiftSym) {
             auto now = std::chrono::steady_clock::now();
@@ -1426,23 +1538,9 @@ void MsKeyEngine::handleKeyEvent(const fcitx::InputMethodEntry &entry, fcitx::Ke
 
     const fcitx::KeySym rawSym = keyEvent.rawKey().sym();
     const fcitx::KeyStates rawStates = keyEvent.rawKey().states();
-    if (matchesKeyCombo(settings_.undoLastWordHotkey, rawSym, rawStates) && handleUndoHotkey(ic, state)) {
-        holdHotkey(keyEvent, state);
-        return;
-    }
-    if (matchesKeyCombo(settings_.clipboardConvertHotkey, rawSym, rawStates)) {
-        openConverter();
-        holdHotkey(keyEvent, state);
-        return;
-    }
-    if (matchesKeyCombo(settings_.convertSelectionHotkey, rawSym, rawStates)) {
-        convertSelection(ic, state);
-        holdHotkey(keyEvent, state);
-        return;
-    }
-
     if ((settings_.switchPreset == SwitchPresetMode::AltZ
-         && states.test(fcitx::KeyState::Alt) && !states.test(fcitx::KeyState::Ctrl)
+         && states.test(fcitx::KeyState::Alt)
+         && !states.testAny(fcitx::KeyStates{fcitx::KeyState::Ctrl, fcitx::KeyState::Shift, fcitx::KeyState::Super})
          && (sym == 'z' || sym == 'Z'))
         || (settings_.switchPreset == SwitchPresetMode::CtrlSpace
             && states.test(fcitx::KeyState::Ctrl)
@@ -1451,6 +1549,20 @@ void MsKeyEngine::handleKeyEvent(const fcitx::InputMethodEntry &entry, fcitx::Ke
         || (settings_.switchPreset == SwitchPresetMode::Custom
             && matchesKeyCombo(settings_.customSwitchHotkey, rawSym, rawStates))) {
         toggleVietnamese(ic, state);
+        holdHotkey(keyEvent, state);
+        return;
+    }
+    if (matchesKeyCombo(settings_.clipboardConvertHotkey, rawSym, rawStates)) {
+        openConverter();
+        holdHotkey(keyEvent, state);
+        return;
+    }
+    if (matchesKeyCombo(settings_.undoLastWordHotkey, rawSym, rawStates) && handleUndoHotkey(ic, state)) {
+        holdHotkey(keyEvent, state);
+        return;
+    }
+    if (matchesKeyCombo(settings_.convertSelectionHotkey, rawSym, rawStates)) {
+        convertSelection(ic, state);
         holdHotkey(keyEvent, state);
         return;
     }
@@ -1483,6 +1595,10 @@ void MsKeyEngine::handleKeyEvent(const fcitx::InputMethodEntry &entry, fcitx::Ke
                 saveLastEscWord(state->handle);
                 applyReplaceToUtf8(state->preedit, act.backspaces, act.text);
                 flushPreedit(ic, state);
+                if (ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
+                    state->hydratedWord = currentWord(state);
+                    state->hydratedLen = utf8CodepointLength(state->hydratedWord);
+                }
                 forwardPendingCursorLeft(ic, state->handle);
                 mskey_free_action(act);
                 keyEvent.filterAndAccept();
@@ -1521,6 +1637,10 @@ void MsKeyEngine::handleKeyEvent(const fcitx::InputMethodEntry &entry, fcitx::Ke
             keyEvent.filterAndAccept();
             return;
         }
+        if (usePreedit && state->hydratedLen == 0) {
+            mskey_step_back_delimiter(state->handle);
+            return;
+        }
         MsKeyAction act = mskey_process_backspace(state->handle);
         if (act.kind == 1) {
             const bool keepHydrated = usePreedit && state->hydratedLen > 0;
@@ -1540,8 +1660,6 @@ void MsKeyEngine::handleKeyEvent(const fcitx::InputMethodEntry &entry, fcitx::Ke
             state->hydratedLen--;
             eraseLastCodepoints(state->hydratedWord, 1);
             expectEcho(state, state->hydratedWord);
-        } else if (usePreedit) {
-            mskey_reset_word(state->handle);
         }
         return;
     }

@@ -66,6 +66,28 @@ target_link_libraries(mskey PRIVATE
     m
 )
 
+option(MSKEY_BUILD_TESTS "Build the addon behaviour test" OFF)
+if(MSKEY_BUILD_TESTS)
+    enable_testing()
+    add_executable(mskey-addon-test
+        tests/addon_test.cpp
+        src/mskey_fcitx5.cpp
+    )
+    target_include_directories(mskey-addon-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${MSKEY_FFI_INCLUDE_DIR}"
+    )
+    target_link_libraries(mskey-addon-test PRIVATE
+        Fcitx5::Core
+        "${MSKEY_FFI_LIB}"
+        Threads::Threads
+        ${CMAKE_DL_LIBS}
+        m
+    )
+    add_test(NAME mskey-addon COMMAND mskey-addon-test)
+    set_tests_properties(mskey-addon PROPERTIES TIMEOUT 300)
+endif()
+
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mskey-addon.conf.in"
     "${CMAKE_CURRENT_BINARY_DIR}/mskey-addon.conf"

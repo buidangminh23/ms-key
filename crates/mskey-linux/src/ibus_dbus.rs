@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use mskey_core::{Charset, Config, InputMethod, Mechanism, trace, trace_event};
 
 use crate::config_store::{
-    config_dir, current_exe_path, effective_config_mtime_nanos, load_config, load_readable_config,
-    resolve_ibus_address, save_change, save_last_esc_word,
+    NEVER_READ, config_dir, current_exe_path, effective_config_mtime_nanos, load_config_and_mtime,
+    read_saved_config, resolve_ibus_address, save_change, save_last_esc_word,
 };
 use crate::gio_ffi::{
     G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
@@ -37,7 +37,8 @@ use crate::keyval::{IBUS_RELEASE_MASK, KEY_ESCAPE};
 use crate::linux_extra::{
     apply_clipboard_paste_linux, detect_active_app, ensure_gtk_init,
     hide_linux_caret_hud, is_terminal_app, is_us_keyboard_layout, read_clipboard_text,
-    show_linux_caret_hud, show_linux_switch_osd, trigger_copy_keystroke, write_clipboard_text,
+    show_linux_caret_hud, show_linux_switch_osd, trigger_copy_keystroke, try_clipboard_paste_linux,
+    write_clipboard_text,
 };
 use crate::trace_store::{TraceStore, VERSION};
 
@@ -76,10 +77,10 @@ impl DaemonState {
     }
 
     fn save_change(&mut self, change: impl Fn(&mut Config)) -> Config {
-        let next = save_change(self.last_mtime, self.session.engine.config(), change);
-        self.last_mtime = effective_config_mtime_nanos(&next);
-        self.session.update_config(next.clone());
-        next
+        let saved = save_change(self.last_mtime, self.session.engine.config(), change);
+        self.last_mtime = saved.seen_mtime;
+        self.session.update_config(saved.config.clone());
+        saved.config
     }
 }
 
@@ -185,9 +186,9 @@ pub fn run_ibus_service() -> i32 {
     let e_iface = unsafe { g_dbus_node_info_lookup_interface(e_node, e_name.as_ptr()) };
 
     sync_trace_marker();
-    let mut session = IbusSession::new(load_config());
+    let (config, initial_mtime) = load_config_and_mtime();
+    let mut session = IbusSession::new(config);
     session.set_us_layout(is_us_keyboard_layout());
-    let initial_mtime = effective_config_mtime_nanos(session.engine.config());
     DAEMON.with(|d| {
         *d.borrow_mut() = Some(DaemonState {
             conn,
@@ -276,10 +277,20 @@ unsafe extern "C" fn poll_config_reload(_: *mut c_void) -> c_int {
             && cur > 0
             && cur != st.last_mtime
         {
-            let Some(fresh) = load_readable_config() else {
-                eprintln!("mskey-linux: the configuration file is unreadable, keeping the current settings");
-                st.last_mtime = cur;
-                return None;
+            let fresh = match read_saved_config() {
+                Ok(Some(fresh)) => fresh,
+                Ok(None) => {
+                    eprintln!("mskey-linux: the configuration file is damaged, keeping the current settings");
+                    st.last_mtime = cur;
+                    return None;
+                }
+                Err(err) => {
+                    if st.last_mtime != NEVER_READ {
+                        eprintln!("mskey-linux: cannot read the configuration file, keeping the current settings: {err}");
+                    }
+                    st.last_mtime = NEVER_READ;
+                    return None;
+                }
             };
             let differs = fresh.to_json_pretty().ok() != st.session.engine.config().to_json_pretty().ok();
             if differs {
@@ -411,8 +422,8 @@ fn handle_process_key(
         res
     };
     let need_clip = DAEMON.with(|d| {
-        d.borrow()
-            .as_ref()
+        d.borrow_mut()
+            .as_mut()
             .is_some_and(|st_d| st_d.session.needs_clipboard_for_key(kv, st))
     });
     let clip_opt = if need_clip { read_daemon_clipboard() } else { None };
@@ -554,11 +565,14 @@ fn dispatch_non_key_method(
                 let st = b.as_mut().expect("daemon state");
                 st.activate_path(path);
                 st.session.set_us_layout(us);
-                if let Some(fresh) = load_readable_config() {
+                let saved = read_saved_config();
+                let is_unread = saved.is_err();
+                if let Ok(Some(fresh)) = saved {
                     st.session.update_config(fresh);
                 }
                 let cur = st.session.engine.config().clone();
-                st.last_mtime = effective_config_mtime_nanos(&cur);
+                st.last_mtime =
+                    if is_unread { NEVER_READ } else { effective_config_mtime_nanos(&cur) };
                 cur
             });
             register_panel_properties(conn, path, &cfg);
@@ -786,17 +800,21 @@ fn finish_selection_convert(job: SelectionJob, outcome: SelectionCopy) {
         SelectionPaste::RestoreOnly => restore_clipboard(job.original.as_deref()),
         SelectionPaste::RestoreThenPaste(converted) => {
             restore_clipboard(job.original.as_deref());
-            apply_clipboard_paste_linux(&converted, shift_insert, delay_ms);
+            if !apply_clipboard_paste_linux(&converted, shift_insert, delay_ms) {
+                eprintln!("mskey-linux: cannot paste the converted selection");
+            }
         }
         SelectionPaste::PasteThenRestore(converted) => {
-            if write_clipboard_text(&converted) {
-                apply_clipboard_paste_linux(&converted, shift_insert, delay_ms);
+            if !write_clipboard_text(&converted) {
+                eprintln!("mskey-linux: cannot put the converted selection on the clipboard");
+            } else if !apply_clipboard_paste_linux(&converted, shift_insert, delay_ms) {
+                eprintln!("mskey-linux: cannot paste the converted selection");
+            } else {
                 SELECTION_RESTORE.with(|slot| *slot.borrow_mut() = job.original);
                 let wait = SELECTION_RESTORE_MS + delay_ms.min(500);
                 unsafe { g_timeout_add(wait, Some(restore_after_selection_paste), ptr::null_mut()) };
                 return;
             }
-            eprintln!("mskey-linux: cannot put the converted selection on the clipboard");
             restore_clipboard(job.original.as_deref());
         }
     }
@@ -838,7 +856,19 @@ fn apply_dbus_op(conn: *mut GDBusConnection, path: &str, op: IbusOp) {
                     .map(|s| s.session.engine.config().send_delay_ms as u32)
                     .unwrap_or(0)
             });
-            apply_clipboard_paste_linux(&text, shift_insert, delay);
+            let is_sent = try_clipboard_paste_linux(&text, shift_insert, delay);
+            if !is_sent {
+                emit_commit_text(conn, path, &text);
+            }
+            DAEMON.with(|d| {
+                if let Some(st) = d.borrow_mut().as_mut() {
+                    if is_sent {
+                        st.session.paste_sent(delay);
+                    } else {
+                        st.session.cancel_paste_echo();
+                    }
+                }
+            });
         }
     }
 }

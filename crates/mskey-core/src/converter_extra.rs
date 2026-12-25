@@ -296,9 +296,13 @@ fn is_letter_product(word: &str) -> bool {
     )
 }
 
-fn count_unicode_words(input: &str, decode: impl Fn(&str) -> String) -> usize {
+fn count_unicode_words(
+    input: &str,
+    is_word_char: impl Fn(char) -> bool,
+    decode: impl Fn(&str) -> String,
+) -> usize {
     input
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !is_word_char(c))
         .filter(|word| !word.is_ascii() && word.chars().any(is_vietnamese_letter))
         .filter(|word| !has_inner_uppercase(word) && decode(word) != *word)
         .filter(|word| is_plausible_vietnamese(word))
@@ -333,15 +337,12 @@ fn collect_legacy_evidence(
 }
 
 fn detect_latin1_encoding(input: &str) -> ConvertEncoding {
-    let tcvn3 = collect_legacy_evidence(
-        input,
-        |c| c.is_alphanumeric() || is_tcvn3_code(c),
-        from_tcvn3,
-    );
+    let is_tcvn3_word_char = |c: char| c.is_alphanumeric() || is_tcvn3_code(c);
+    let tcvn3 = collect_legacy_evidence(input, is_tcvn3_word_char, from_tcvn3);
     let vni = collect_legacy_evidence(input, char::is_alphanumeric, from_vni);
     match (
-        tcvn3.outweighs(count_unicode_words(input, from_tcvn3)),
-        vni.outweighs(count_unicode_words(input, from_vni)),
+        tcvn3.outweighs(count_unicode_words(input, is_tcvn3_word_char, from_tcvn3)),
+        vni.outweighs(count_unicode_words(input, char::is_alphanumeric, from_vni)),
     ) {
         (false, false) => ConvertEncoding::Unicode,
         (true, false) => ConvertEncoding::Tcvn3,

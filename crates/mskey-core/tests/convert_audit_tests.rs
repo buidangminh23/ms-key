@@ -122,6 +122,8 @@ fn ascii_urls_code_and_english_are_not_viqr() {
         "dd/mm/yyyy DD/MM/YYYY",
         "he's sure they've added it, isn't she?",
         "hello world.",
+        "me^ a^b c^d e(f)",
+        "co^ xa(q bo^v tu+k",
         "",
     ] {
         assert_eq!(
@@ -237,6 +239,18 @@ fn short_legacy_phrases_with_charset_neutral_words_are_detected() {
                 ("cã thÓ", "có thể"),
                 ("chi phÝ", "chi phí"),
                 ("t×m kiÕm", "tìm kiếm"),
+                ("®Ò ra", "đề ra"),
+                ("tõ ®ã", "từ đó"),
+                ("do ®ã", "do đó"),
+                ("sau ®ã", "sau đó"),
+                ("khi ®ã", "khi đó"),
+                ("lóc ®ã", "lúc đó"),
+                ("®Õn giê", "đến giờ"),
+                ("tõ ®Õn", "từ đến"),
+                ("®ã", "đó"),
+                ("®Ò", "đề"),
+                ("®Õn", "đến"),
+                ("®óng", "đúng"),
             ][..],
         ),
     ] {

@@ -157,7 +157,8 @@ FCITX5_FAILED=0
 if [ -d "${HERE}/fcitx5/usr" ] && command -v fcitx5 >/dev/null 2>&1; then
     ADDON_DIR="${FCITX5_ADDON_DIR:-}"
     if [ -z "${ADDON_DIR}" ]; then
-        for candidate in "/usr/lib/$(uname -m)-linux-gnu/fcitx5" /usr/lib64/fcitx5 /usr/lib/fcitx5; do
+        SYSTEM_ROOT="${FCITX5_SYSTEM_ROOT:-/usr}"
+        for candidate in "${SYSTEM_ROOT}/lib/$(uname -m)-linux-gnu/fcitx5" "${SYSTEM_ROOT}/lib64/fcitx5" "${SYSTEM_ROOT}/lib/fcitx5"; do
             if [ -d "${candidate}" ]; then
                 ADDON_DIR="${candidate}"
                 break
@@ -198,7 +199,8 @@ SUDO=""
 if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
 ${SUDO} rm -f "${PREFIX}/bin/mskey-linux" "${IBUS_COMPONENT_DIR}/mskey.xml" "${APP_DIR}/mskey.desktop"
 DATA_DIR="${FCITX5_DATA_DIR:-/usr/share/fcitx5}"
-${SUDO} rm -f /usr/lib/*/fcitx5/mskey.so /usr/lib64/fcitx5/mskey.so /usr/lib/fcitx5/mskey.so "${DATA_DIR}/addon/mskey.conf" "${DATA_DIR}/inputmethod/mskey.conf"
+SYSTEM_ROOT="${FCITX5_SYSTEM_ROOT:-/usr}"
+${SUDO} rm -f "${SYSTEM_ROOT}"/lib/*/fcitx5/mskey.so "${SYSTEM_ROOT}/lib64/fcitx5/mskey.so" "${SYSTEM_ROOT}/lib/fcitx5/mskey.so" "${DATA_DIR}/addon/mskey.conf" "${DATA_DIR}/inputmethod/mskey.conf"
 if [ -n "${FCITX5_ADDON_DIR:-}" ]; then ${SUDO} rm -f "${FCITX5_ADDON_DIR}/mskey.so"; fi
 for size in 32 48 64 128 256 512; do
     ${SUDO} rm -f "${ICON_DIR}/${size}x${size}/apps/mskey.png"

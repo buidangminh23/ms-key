@@ -17,7 +17,7 @@ struct KeyedList {
 const KEYED_LISTS: [KeyedList; 3] = [
     KeyedList {
         name: "macros",
-        key: |item| item_text(&item["shortcut"]).to_ascii_lowercase(),
+        key: |item| MacroEntry::key(item_text(&item["shortcut"])),
         normalize: with_defaults::<MacroEntry>,
     },
     KeyedList {
@@ -31,6 +31,8 @@ const KEYED_LISTS: [KeyedList; 3] = [
         normalize: with_defaults::<ConfigProfile>,
     },
 ];
+
+const UNCONFIRMED_BASE: &str = "unconfirmed_base";
 
 pub fn sync_base_path(local_path: &Path) -> PathBuf {
     local_path.with_extension("synced.json")
@@ -66,12 +68,12 @@ impl Config {
     }
 
     pub fn keep_user_data_from(&mut self, previous: &Self) {
-        let known: Vec<String> = self.macros.iter().map(|m| m.shortcut.to_ascii_lowercase()).collect();
+        let known: Vec<String> = self.macros.iter().map(|m| MacroEntry::key(&m.shortcut)).collect();
         self.macros.extend(
             previous
                 .macros
                 .iter()
-                .filter(|m| !known.contains(&m.shortcut.to_ascii_lowercase()))
+                .filter(|m| !known.contains(&MacroEntry::key(&m.shortcut)))
                 .cloned(),
         );
         for word in &previous.user_dict_words {
@@ -151,12 +153,13 @@ impl Config {
         let base = match read_optional(&base_path)? {
             Some(base) => base,
             None => {
-                let seed = previous_local.unwrap_or("{}");
-                write_atomically(&base_path, seed)?;
-                seed.to_string()
+                let seed = unconfirmed_base(previous_local.unwrap_or("{}"))?;
+                write_atomically(&base_path, &seed)?;
+                seed
             }
         };
         let shared = read_optional(sync_path)?;
+        let base = confirmed_base(base, shared.as_deref());
         let update = self
             .sync_file_update(Some(&base), shared.as_deref())
             .ok_or_else(|| invalid_config(sync_path))?;
@@ -181,7 +184,8 @@ impl Config {
         shared.sync_config_path.clone_from(&self.sync_config_path);
 
         let base_path = sync_base_path(local_path);
-        let base = read_optional(&base_path)?.filter(|base| {
+        let stored_base = read_optional(&base_path)?;
+        let base = stored_base.clone().map(|base| confirmed_base(base, Some(&raw))).filter(|base| {
             Self::load_json(base).is_some_and(|(config, _)| {
                 config.sync_config_path.trim() == self.sync_config_path.trim()
             })
@@ -210,7 +214,7 @@ impl Config {
             write_atomically(local_path, &merged.to_json_pretty()?)?;
         }
         let next_base = shared.to_json_pretty()?;
-        if base.as_deref() != Some(next_base.as_str()) {
+        if stored_base.as_deref() != Some(next_base.as_str()) {
             write_atomically(&base_path, &next_base)?;
         }
         Ok(changed.then_some(merged))
@@ -222,6 +226,34 @@ fn invalid_config(path: &Path) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("{} is not an MS Key configuration", path.display()),
     )
+}
+
+fn unconfirmed_base(previous_local: &str) -> io::Result<String> {
+    let base = Config::load_json(previous_local).map(|(config, _)| config).unwrap_or_default();
+    let mut base = serde_json::to_value(base)?;
+    base[UNCONFIRMED_BASE] = true.into();
+    Ok(serde_json::to_string_pretty(&base)?)
+}
+
+fn confirmed_base(base: String, shared: Option<&str>) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&base) else {
+        return base;
+    };
+    if value[UNCONFIRMED_BASE] != true {
+        return base;
+    }
+    let shared = shared
+        .and_then(Config::load_json)
+        .and_then(|(config, _)| serde_json::to_value(config).ok())
+        .unwrap_or_default();
+    for list in &KEYED_LISTS {
+        let known: Vec<String> =
+            shared[list.name].as_array().into_iter().flatten().map(list.key).collect();
+        if let Some(items) = value[list.name].as_array_mut() {
+            items.retain(|item| known.contains(&(list.key)(item)));
+        }
+    }
+    value.to_string()
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<String>> {

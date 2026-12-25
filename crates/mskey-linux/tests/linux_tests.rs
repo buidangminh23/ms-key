@@ -7,7 +7,7 @@ use mskey_core::{
     SwitchPreset,
 };
 use mskey_linux::config_store::{
-    adopt_sync_file, import_config_json, load_config_at, parse_ibus_bus_file, preferred_autostart_exe, render_autostart_desktop_entry,
+    adopt_sync_file, load_config_at, parse_ibus_bus_file, preferred_autostart_exe, render_autostart_desktop_entry,
     sync_linux_autostart_at, parse_tz_offset, parse_x11_wm_class,
     render_ibus_component_xml, resolve_sync_config_path, save_config_at,
 };
@@ -26,6 +26,10 @@ use mskey_linux::linux_extra::{
     parse_hypr_active_class, parse_setxkbmap_layout,
     parse_sway_focused_app, select_linux_update_asset,
 };
+
+fn stored_config(path: &std::path::Path) -> Config {
+    Config::from_json_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
 
 fn type_preedit_string(sess: &mut IbusSession, s: &str) -> Vec<String> {
     let mut committed = Vec::new();
@@ -591,6 +595,29 @@ fn backspace_keeps_the_word_through_the_reset_the_app_sends() {
 }
 
 #[test]
+fn a_word_waiting_to_be_loaded_still_gets_the_clipboard_for_its_macro() {
+    let mut sess = direct_session();
+    sess.engine.update_config(Config {
+        macros: vec![MacroEntry {
+            shortcut: "cb".into(),
+            expansion: "[{clipboard}]".into(),
+            enabled: true,
+        }],
+        ..sess.engine.config().clone()
+    });
+    for ch in "cbx".chars() {
+        let _ = sess.process_key(ch as u32, 0, 0);
+    }
+    assert!(!sess.needs_clipboard_for_key(b' ' as u32, 0));
+    sess.set_surrounding_text("cbx".to_string(), 2);
+    assert!(sess.surrounding_pending);
+    sess.recent_words.clear();
+    sess.last_typing_key_at = None;
+    assert!(sess.needs_clipboard_for_key(b' ' as u32, 0));
+    assert_eq!(sess.engine.current_word(), "cb");
+}
+
+#[test]
 fn caret_moves_still_load_the_word_under_the_cursor() {
     let mut sess = direct_session();
     let mut screen: Vec<char> = Vec::new();
@@ -682,6 +709,7 @@ fn undo_last_word_cursor_clipboard_hold_and_capslock() {
         let _ = sess.process_key(ch as u32, 0, 0);
     }
     assert!(sess.needs_clipboard_for_key(b' ' as u32, 0));
+    assert!(!sess.needs_clipboard_for_key(b' ' as u32, IBUS_CONTROL_MASK));
     sess.set_clipboard_text(Some("Minh".to_string()));
     let exp = sess.process_key(b' ' as u32, 0, 0);
     assert!(exp.handled);
@@ -895,6 +923,34 @@ fn a_held_switch_hotkey_toggles_once() {
 }
 
 #[test]
+fn edits_saved_while_the_shared_config_is_unreachable_survive_the_next_start() {
+    let dir = std::env::temp_dir().join(format!("mskey-offline-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let (primary, shared, parked) =
+        (dir.join("config.json"), dir.join("shared.json"), dir.join("parked.json"));
+    let with_words = |words: &[&str]| Config {
+        user_dict_words: words.iter().map(|w| w.to_string()).collect(),
+        sync_config_path: shared.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    save_config_at(&primary, &with_words(&["a", "old"]));
+
+    fs::rename(&shared, &parked).unwrap();
+    fs::create_dir(&shared).unwrap();
+    save_config_at(&primary, &with_words(&["a", "old", "mine"]));
+    fs::remove_dir(&shared).unwrap();
+    fs::remove_file(&parked).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    fs::write(&shared, with_words(&["a", "theirs"]).to_json_pretty().unwrap()).unwrap();
+
+    let started = load_config_at(&primary);
+    assert_eq!(started.user_dict_words, ["a", "theirs", "mine"]);
+    save_config_at(&primary, &started);
+    assert_eq!(stored_config(&shared).user_dict_words, ["a", "theirs", "mine"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn choosing_a_shared_config_never_loses_either_side() {
     let dir = std::env::temp_dir().join(format!("mskey-shared-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -909,7 +965,7 @@ fn choosing_a_shared_config_never_loses_either_side() {
     let adopted = adopt_sync_file(&local, &shared.to_string_lossy()).unwrap();
     assert_eq!(names(&adopted), ["vn", "hn"]);
     save_config_at(&primary, &adopted);
-    assert_eq!(names(&import_config_json(&shared).unwrap()), ["vn", "hn"]);
+    assert_eq!(names(&stored_config(&shared)), ["vn", "hn"]);
 
     std::fs::write(&shared, "not a config").unwrap();
     assert!(adopt_sync_file(&local, &shared.to_string_lossy()).is_err());

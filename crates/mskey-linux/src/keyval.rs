@@ -320,20 +320,11 @@ fn match_hotkey(
     keyval: u32,
     state: u32,
 ) -> HotkeySignal {
-    if matches_combo(undo_hotkey, keyval, state) {
-        return HotkeySignal::UndoLastWord;
-    }
-    if matches_combo(convert_hotkey, keyval, state) {
-        return HotkeySignal::ConvertClipboard;
-    }
-    if matches_combo(convert_selection_hotkey, keyval, state) {
-        return HotkeySignal::ConvertSelection;
-    }
     match preset {
         SwitchPreset::AltZ => {
             let alt = (state & IBUS_MOD1_MASK) != 0;
-            let ctrl = (state & IBUS_CONTROL_MASK) != 0;
-            if alt && !ctrl && matches!(keyval, 0x5A | 0x7A) {
+            let others = IBUS_CONTROL_MASK | IBUS_SHIFT_MASK | IBUS_MOD4_MASK;
+            if alt && (state & others) == 0 && matches!(keyval, 0x5A | 0x7A) {
                 return HotkeySignal::ToggleVe;
             }
         }
@@ -352,6 +343,15 @@ fn match_hotkey(
             }
         }
         SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => {}
+    }
+    if matches_combo(convert_hotkey, keyval, state) {
+        return HotkeySignal::ConvertClipboard;
+    }
+    if matches_combo(undo_hotkey, keyval, state) {
+        return HotkeySignal::UndoLastWord;
+    }
+    if matches_combo(convert_selection_hotkey, keyval, state) {
+        return HotkeySignal::ConvertSelection;
     }
     HotkeySignal::None
 }

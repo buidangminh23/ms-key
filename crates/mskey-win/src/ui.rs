@@ -3,7 +3,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
 
-use mskey_core::{Charset, Config, InputMethod};
+use mskey_core::{Charset, Config, HotkeyAction, InputMethod};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, MapWindowPoints};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -16,14 +16,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MSGFLT_ALLOW, MSG, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
     SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION,
     WM_DPICHANGED, WM_DRAWITEM, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_PAINT,
     WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
 use crate::dialog_convert::{capture_hotkey_dialog, show_converter_dialog};
 use crate::dialog_custom::show_custom_keymap_dialog;
-use crate::dialog_helpers::{read_window_text, scale_px, window_dpi, write_window_text};
+use crate::dialog_helpers::{format_hotkey, read_window_text, repaint_open_dialogs, scale_px, window_dpi, write_window_text};
 use crate::dialogs::{prompt_profile_name_dialog, show_macro_dialog};
 use crate::platform::{
     is_elevated, relaunch_as_admin, save_config, sync_startup_setting_in_background, to_wide,
@@ -430,6 +430,12 @@ unsafe extern "system" fn main_wnd_proc(
             hide_main(hwnd);
             0
         }
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                crate::platform::finish_config_writes();
+            }
+            0
+        }
         WM_DESTROY => {
             if let Some(mut d) = take_main_data() {
                 d.tray.remove();
@@ -542,11 +548,16 @@ fn set_ve_and_refresh(hwnd: HWND, next: bool, announce: bool) {
     refresh_ui_and_tray(hwnd);
 }
 
-fn handle_command(hwnd: HWND, id: usize, code: usize) {
-    if opens_a_dialog(id)
-        && let Some(modal) = open_modal(hwnd)
-    {
+fn blocked_by_open_dialog(hwnd: HWND, id: usize) -> bool {
+    let blocker = open_modal(hwnd).filter(|_| opens_a_dialog(id));
+    if let Some(modal) = blocker {
         unsafe { SetForegroundWindow(modal) };
+    }
+    blocker.is_some()
+}
+
+fn handle_command(hwnd: HWND, id: usize, code: usize) {
+    if blocked_by_open_dialog(hwnd, id) {
         return;
     }
     match id {
@@ -623,6 +634,7 @@ fn handle_command(hwnd: HWND, id: usize, code: usize) {
                 }
                 true
             });
+            repaint_open_dialogs(hwnd);
             refresh_ui_and_tray(hwnd);
         }
         IDC_BTN_CAP_SWITCH | IDC_BTN_CAP_CONV | IDC_BTN_CAP_UNDO | IDC_BTN_CAP_CONV_SEL => {
@@ -725,19 +737,32 @@ fn use_sync_file(hwnd: HWND, typed: &str) {
         return;
     };
     let window = hwnd as usize;
-    let worker = std::thread::Builder::new()
-        .name("mskey-sync-adopt".into())
-        .spawn(move || {
-            let result = read_sync_file(&base, &path);
-            store_adoption(&SYNC_ADOPTION, SyncAdoption { request, base, path, result });
-            if unsafe { PostMessageW(window as HWND, WM_SYNC_FILE_READ, 0, 0) } == 0 {
-                crate::crash::log_error("cannot hand the sync file to the window");
-            }
-        });
-    if let Err(err) = worker {
+    let notify = move || {
+        if unsafe { PostMessageW(window as HWND, WM_SYNC_FILE_READ, 0, 0) } == 0 {
+            crate::crash::log_error("cannot hand the sync file to the window");
+        }
+    };
+    if let Err(err) = spawn_sync_read(request, base, path, read_sync_file, notify) {
         crate::crash::log_error(&format!("cannot read the sync file: {err}"));
         warn_sync_file(hwnd, &err.to_string());
     }
+}
+
+fn spawn_sync_read(
+    request: u64,
+    base: Config,
+    path: String,
+    read: impl FnOnce(&Config, &str) -> Result<Config, String> + Send + 'static,
+    notify: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("mskey-sync-adopt".into())
+        .spawn(move || {
+            let result = read(&base, &path);
+            store_adoption(&SYNC_ADOPTION, SyncAdoption { request, base, path, result });
+            notify();
+        })
+        .map(drop)
 }
 
 fn store_adoption(slot: &Mutex<Option<SyncAdoption>>, next: SyncAdoption) {
@@ -780,6 +805,7 @@ fn apply_profile_by_index(hwnd: HWND, idx: usize) {
     if edit_config(|cfg| MainUiCtrls::apply_combo_selection(IDC_PROFILE_COMBO, idx, cfg)).is_some() {
         rebuild_theme_resources(hwnd);
         crate::ui_osd::update_caret_osd(with_state(|st| st.effective_vietnamese()));
+        repaint_open_dialogs(hwnd);
         refresh_ui_and_tray(hwnd);
     }
 }
@@ -795,6 +821,19 @@ fn handle_capture_hotkey(hwnd: HWND, id: usize) {
         }
     });
     if let Some(combo) = capture_hotkey_dialog(hwnd, cur) {
+        let action = match id {
+            IDC_BTN_CAP_SWITCH => HotkeyAction::SwitchLanguage,
+            IDC_BTN_CAP_UNDO => HotkeyAction::UndoLastWord,
+            IDC_BTN_CAP_CONV_SEL => HotkeyAction::ConvertSelection,
+            _ => HotkeyAction::ClipboardConvert,
+        };
+        let refusal = with_state(|st| {
+            st.engine.config().hotkey_refusal(action, combo, &format_hotkey(combo))
+        });
+        if let Some(reason) = refusal {
+            crate::trace_win::warn(hwnd, &reason);
+            return;
+        }
         edit_config(|cfg| {
             match id {
                 IDC_BTN_CAP_SWITCH => {
@@ -863,6 +902,23 @@ fn change_setting(id: usize, combo_sel: Option<usize>, cfg: &mut Config) -> Opti
     })
 }
 
+fn commit_control_change(
+    id: usize,
+    combo_sel: Option<usize>,
+    edit: impl FnOnce(&mut dyn FnMut(&mut Config) -> bool) -> Option<Config>,
+    sync_startup: impl FnOnce(bool, bool),
+) -> Option<ControlEffect> {
+    let mut effect = None;
+    let cfg = edit(&mut |cfg| {
+        effect = change_setting(id, combo_sel, cfg);
+        effect.is_some()
+    })?;
+    if effect.as_ref()?.startup {
+        sync_startup(cfg.auto_start, cfg.run_as_admin);
+    }
+    effect
+}
+
 fn handle_control_change(hwnd: HWND, id: usize, code: usize) {
     let combo_sel = if code == CBN_SELCHANGE {
         with_main_data(|d| d.ctrls.combo_for_id(id))
@@ -871,17 +927,15 @@ fn handle_control_change(hwnd: HWND, id: usize, code: usize) {
     } else {
         None
     };
-    let mut effect = None;
-    let edited = edit_config(|cfg| {
-        effect = change_setting(id, combo_sel, cfg);
-        effect.is_some()
-    });
-    let (Some(cfg), Some(effect)) = (edited, effect) else {
+    let committed = commit_control_change(
+        id,
+        combo_sel,
+        |change| edit_config(change),
+        sync_startup_setting_in_background,
+    );
+    let Some(effect) = committed else {
         return;
     };
-    if effect.startup {
-        sync_startup_setting_in_background(cfg.auto_start, cfg.run_as_admin);
-    }
     if effect.theme {
         rebuild_theme_resources(hwnd);
     }
@@ -906,6 +960,40 @@ mod tests {
         let effect = change_setting(IDC_CHK_BEEP, None, &mut Config::default());
         assert_eq!(effect, Some(ControlEffect::default()));
         assert_eq!(change_setting(IDC_EDIT_SYNC_PATH, None, &mut Config::default()), None);
+    }
+
+    #[test]
+    fn a_startup_checkbox_updates_windows_with_the_new_values() {
+        let press = |id| {
+            let mut cfg = Config { auto_start: false, run_as_admin: false, ..Config::default() };
+            let mut synced = None;
+            let edit = |change: &mut dyn FnMut(&mut Config) -> bool| change(&mut cfg).then(|| cfg.clone());
+            let effect = commit_control_change(id, None, edit, |auto_start, as_admin| synced = Some((auto_start, as_admin)));
+            assert_eq!(effect.is_some(), id != IDC_EDIT_SYNC_PATH);
+            synced
+        };
+        assert_eq!(press(IDC_CHK_AUTOSTART), Some((true, false)));
+        assert_eq!(press(IDC_CHK_ADMIN).map(|(_, as_admin)| as_admin), Some(true));
+        assert_eq!(press(IDC_CHK_BEEP), None);
+        assert_eq!(press(IDC_EDIT_SYNC_PATH), None);
+    }
+
+    #[test]
+    fn the_sync_file_is_read_away_from_the_window_thread() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = sender.clone();
+        let read = move |_: &Config, path: &str| {
+            reader.send(std::thread::current().id()).unwrap();
+            Err(path.to_string())
+        };
+        let notify = move || sender.send(std::thread::current().id()).unwrap();
+        spawn_sync_read(7, Config::default(), "D:\\a.json".into(), read, notify).unwrap();
+        for _ in 0..2 {
+            let used = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_ne!(used, std::thread::current().id());
+        }
+        let stored = SYNC_ADOPTION.lock().unwrap().take().unwrap();
+        assert_eq!((stored.request, stored.result), (7, Err("D:\\a.json".to_string())));
     }
 
     #[test]
@@ -1010,6 +1098,24 @@ mod tests {
         assert_eq!(slot.lock().unwrap().as_ref().unwrap().request, 2);
         store_adoption(&slot, adoption(3));
         assert_eq!(slot.lock().unwrap().as_ref().unwrap().request, 3);
+    }
+
+    #[test]
+    fn commands_that_open_a_dialog_stop_while_one_is_open() {
+        crate::dialog_helpers::tests::on_hidden_desktop("MSKeyTestBlockedCommand", || {
+            let owner = unsafe {
+                CreateWindowExW(
+                    0, to_wide("STATIC").as_ptr(), ptr::null(), WS_CAPTION, 0, 0, 10, 10, ptr::null_mut(),
+                    ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null(),
+                )
+            };
+            assert!(!owner.is_null());
+            assert!(!blocked_by_open_dialog(owner, IDC_BTN_DEFAULT));
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(owner, 0) };
+            assert!(blocked_by_open_dialog(owner, IDC_BTN_DEFAULT));
+            assert!(!blocked_by_open_dialog(owner, ID_TRAY_EXIT));
+            unsafe { DestroyWindow(owner) };
+        });
     }
 
     #[test]

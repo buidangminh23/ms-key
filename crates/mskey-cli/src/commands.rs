@@ -414,8 +414,19 @@ fn load_config(path: &str) -> Result<Config, String> {
 }
 
 fn parse_config(path: &str, raw: &str) -> Result<Config, String> {
-    Config::from_json_str(strip_bom(raw))
-        .map_err(|err| format!("failed to parse config '{path}': {err}"))
+    let Some((config, lossy)) = Config::load_json(raw) else {
+        let reason = Config::from_json_str(strip_bom(raw))
+            .err()
+            .map_or_else(|| "expected a JSON object".to_string(), |err| err.to_string());
+        return Err(format!("failed to parse config '{path}': {reason}"));
+    };
+    if lossy {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warning: some values in config '{path}' are not supported by this version and were ignored"
+        );
+    }
+    Ok(config)
 }
 
 fn config_with_macros(
@@ -429,10 +440,11 @@ fn config_with_macros(
         _ => Vec::new(),
     };
     for entry in imported {
+        let key = MacroEntry::key(&entry.shortcut);
         let existing = macros.iter_mut().filter_map(Value::as_object_mut).find(|item| {
             item.get("shortcut")
                 .and_then(Value::as_str)
-                .is_some_and(|shortcut| shortcut.eq_ignore_ascii_case(&entry.shortcut))
+                .is_some_and(|shortcut| MacroEntry::key(shortcut) == key)
         });
         if let Some(item) = existing.filter(|_| !replace) {
             item.insert("expansion".to_string(), entry.expansion.as_str().into());

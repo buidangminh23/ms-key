@@ -10,11 +10,12 @@ use mskey_ffi::{
     mskey_detect_charset, mskey_format_macro_text, mskey_free_action, mskey_free_string,
     mskey_get_config_json, mskey_hydrate_word, mskey_import_evkey_tree, mskey_is_active_delimiter,
     mskey_is_enabled, mskey_is_newer_version, mskey_is_word_delimiter, mskey_last_word_for_dict,
-    mskey_needs_clipboard, mskey_save_vietnamese_enabled,
+    mskey_load_synced_config_json, mskey_needs_clipboard, mskey_save_synced_config_json,
+    mskey_save_vietnamese_enabled,
     mskey_normalize_tone_style, mskey_parse_macro_text, mskey_process_backspace,
     mskey_process_escape, mskey_process_key, mskey_reset_all, mskey_reset_word,
     mskey_set_clipboard_text, mskey_set_clock_offset, mskey_set_config_json, mskey_set_enabled,
-    mskey_set_temporary_english, mskey_take_pending_cursor_left, mskey_toggle_last_committed_word,
+    mskey_set_temporary_english, mskey_step_back_delimiter, mskey_take_pending_cursor_left, mskey_toggle_last_committed_word,
     mskey_trace_enabled, mskey_trace_record, mskey_trace_render, mskey_trace_set_enabled,
 };
 
@@ -297,6 +298,31 @@ fn save_enabled(path: &Path, sync: Option<&Path>, enabled: bool) -> bool {
     }
 }
 
+fn load_synced(path: &Path, sync: &Path) -> Option<serde_json::Value> {
+    let (path, sync) = (c(path.to_str().unwrap()), c(sync.to_str().unwrap()));
+    unsafe {
+        let raw = mskey_load_synced_config_json(path.as_ptr(), sync.as_ptr());
+        if raw.is_null() {
+            return None;
+        }
+        let json = serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+        mskey_free_string(raw);
+        Some(json)
+    }
+}
+
+fn save_synced(path: &Path, sync: Option<&Path>, config: &str) -> bool {
+    let (path, config) = (c(path.to_str().unwrap()), c(config));
+    let sync = sync.map(|sync| c(sync.to_str().unwrap()));
+    unsafe {
+        mskey_save_synced_config_json(
+            path.as_ptr(),
+            sync.as_ref().map_or(ptr::null(), |sync| sync.as_ptr()),
+            config.as_ptr(),
+        )
+    }
+}
+
 fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -402,36 +428,198 @@ fn ffi_saving_the_input_mode_changes_only_that_field() {
     }
 }
 
+const LOCAL: &str = r#"{"input_method":"Telex","sync_config_path":"~/shared.json"}"#;
+const REMOTE: &str = r#"{"input_method":"Vni","sync_config_path":"/elsewhere.json","future_option":7}"#;
+
 #[test]
 fn ffi_saving_the_input_mode_adopts_a_newer_sync_file() {
-    let dir = TempDir::new("sync");
+    let dir = TempDir::new("sync-newer");
     let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
     let now = SystemTime::now();
-    let local = r#"{"input_method":"Telex","sync_config_path":"~/shared.json"}"#;
-    let remote = r#"{"input_method":"Vni","sync_config_path":"/elsewhere.json"}"#;
-
-    write_at(&path, local, now - Duration::from_secs(60));
-    write_at(&shared, remote, now - Duration::from_secs(30));
+    write_at(&path, LOCAL, now - Duration::from_secs(60));
+    write_at(&shared, REMOTE, now - Duration::from_secs(30));
     assert!(save_enabled(&path, Some(&shared), false));
     let stored = read_json(&path);
     assert_eq!(stored["input_method"], "Vni");
     assert_eq!(stored["sync_config_path"], "~/shared.json");
     assert_eq!(stored["vietnamese_enabled"], false);
-    assert_eq!(fs::read_to_string(&shared).unwrap(), remote);
+    let sent = read_json(&shared);
+    assert_eq!(sent["input_method"], "Vni");
+    assert_eq!(sent["vietnamese_enabled"], false);
+    assert_eq!(sent["future_option"], 7);
+}
 
-    write_at(&path, local, now - Duration::from_secs(60));
+#[test]
+fn ffi_a_synced_setting_is_not_migrated_away_on_the_next_load() {
+    let dir = TempDir::new("sync-migrate");
+    let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
+    let now = SystemTime::now();
+    write_at(&path, LOCAL, now - Duration::from_secs(60));
+    let remote = r#"{"show_switch_osd":true,"config_version":1}"#;
+    write_at(&shared, remote, now - Duration::from_secs(30));
+    assert_eq!(load_synced(&path, &shared).unwrap()["show_switch_osd"], true);
+    assert_eq!(load_synced(&path, &shared).unwrap()["show_switch_osd"], true);
+}
+
+#[test]
+fn ffi_saving_the_input_mode_survives_a_broken_sync_file() {
+    let dir = TempDir::new("sync-broken");
+    let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
+    let now = SystemTime::now();
+    write_at(&path, LOCAL, now - Duration::from_secs(60));
     write_at(&shared, "{\"input_method\":", now - Duration::from_secs(30));
     assert!(save_enabled(&path, Some(&shared), false));
     assert_eq!(read_json(&path)["input_method"], "Telex");
+    assert_eq!(read_json(&path)["vietnamese_enabled"], false);
+    assert_eq!(fs::read_to_string(&shared).unwrap(), "{\"input_method\":");
+    assert!(load_synced(&path, &shared).is_none());
+}
 
-    write_at(&path, local, now - Duration::from_secs(10));
-    write_at(&shared, remote, now - Duration::from_secs(30));
+#[test]
+fn ffi_saving_the_input_mode_keeps_a_newer_local_file() {
+    let dir = TempDir::new("sync-older");
+    let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
+    let now = SystemTime::now();
+    write_at(&path, LOCAL, now - Duration::from_secs(10));
+    write_at(&shared, REMOTE, now - Duration::from_secs(30));
     assert!(save_enabled(&path, Some(&shared), true));
     assert_eq!(read_json(&path)["input_method"], "Telex");
 }
 
 #[test]
-fn ffi_backspace_replace_keeps_a_hydrated_word_editable() {
+fn ffi_changes_on_both_sides_are_merged_whatever_the_file_times() {
+    let dir = TempDir::new("sync-merge");
+    let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
+    let now = SystemTime::now();
+    let local = r#"{"theme":"Neon","input_method":"Telex","sync_config_path":"~/shared.json","macros":[{"shortcut":"vn","expansion":"Việt Nam"}]}"#;
+    write_at(&path, local, now - Duration::from_secs(60));
+    assert!(save_enabled(&path, Some(&shared), true));
+
+    let edit = |file: &Path, name: &str, value: serde_json::Value, age: u64| {
+        let mut json = read_json(file);
+        json[name] = value;
+        write_at(file, &json.to_string(), now - Duration::from_secs(age));
+    };
+    edit(&shared, "input_method", "Vni".into(), 50);
+    edit(&path, "modern_tone", false.into(), 5);
+    let merged = load_synced(&path, &shared).unwrap();
+    assert_eq!(merged["input_method"], "Vni");
+    assert_eq!(merged["modern_tone"], false);
+    let stored = read_json(&path);
+    assert_eq!(stored["input_method"], "Vni");
+    assert_eq!(stored["theme"], "Neon");
+
+    edit(&shared, "macros", serde_json::json!([{"shortcut":"hn","expansion":"Hà Nội"}]), 50);
+    edit(&path, "beep_on_switch", true.into(), 5);
+    assert!(save_enabled(&path, Some(&shared), false));
+    for file in [&path, &shared] {
+        let json = read_json(file);
+        assert_eq!(json["modern_tone"], false, "{file:?}");
+        assert_eq!(json["beep_on_switch"], true, "{file:?}");
+        assert_eq!(json["vietnamese_enabled"], false, "{file:?}");
+        assert_eq!(json["macros"][0]["shortcut"], "hn", "{file:?}");
+        assert_eq!(json["macros"].as_array().unwrap().len(), 1, "{file:?}");
+    }
+    assert_eq!(read_json(&path)["theme"], "Neon");
+}
+
+#[test]
+fn ffi_a_full_save_lets_a_later_change_from_another_machine_win() {
+    let dir = TempDir::new("sync-save");
+    let (path, shared) = (dir.file("nested/config.json"), dir.file("shared.json"));
+    let config = |method: &str| {
+        format!(r#"{{"input_method":"{method}","sync_config_path":"~/shared.json"}}"#)
+    };
+    assert!(save_synced(&path, Some(&shared), &config("Telex")));
+    assert_eq!(read_json(&shared)["input_method"], "Telex");
+
+    assert!(save_synced(&path, Some(&shared), &config("Vni")));
+    assert_eq!(read_json(&path)["input_method"], "Vni");
+    assert_eq!(read_json(&shared)["input_method"], "Vni");
+
+    let mut remote = read_json(&shared);
+    remote["input_method"] = "Viqr".into();
+    remote["future_option"] = 7.into();
+    let earlier = SystemTime::now() - Duration::from_secs(60);
+    write_at(&shared, &remote.to_string(), earlier);
+    let mut unaware = read_json(&path);
+    unaware["beep_on_switch"] = true.into();
+    assert!(save_synced(&path, Some(&shared), &unaware.to_string()));
+    assert_eq!(read_json(&shared)["input_method"], "Viqr");
+    assert_eq!(read_json(&shared)["beep_on_switch"], true);
+    assert_eq!(read_json(&shared)["future_option"], 7);
+    let merged = load_synced(&path, &shared).unwrap();
+    assert_eq!(merged["input_method"], "Viqr");
+    assert_eq!(merged["beep_on_switch"], true);
+}
+
+#[test]
+fn ffi_a_full_save_keeps_newer_fields_and_refuses_bad_input() {
+    let dir = TempDir::new("save-local");
+    let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
+    fs::write(&path, r#"{"future_option":7,"input_method":"Telex"}"#).unwrap();
+    assert!(save_synced(&path, Some(&shared), r#"{"input_method":"Vni"}"#));
+    assert_eq!(read_json(&path)["input_method"], "Vni");
+    assert_eq!(read_json(&path)["future_option"], 7);
+    assert!(!shared.exists());
+
+    let before = fs::read_to_string(&path).unwrap();
+    assert!(!save_synced(&path, None, "{"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    unsafe {
+        assert!(!mskey_save_synced_config_json(ptr::null(), ptr::null(), c("{}").as_ptr()));
+        assert!(!mskey_save_synced_config_json(c("x").as_ptr(), ptr::null(), ptr::null()));
+    }
+
+    fs::write(&path, "{\"macros\":[").unwrap();
+    assert!(save_synced(&path, None, r#"{"input_method":"Viqr"}"#));
+    assert_eq!(read_json(&path)["input_method"], "Viqr");
+
+    fs::write(&shared, "{\"input_method\":").unwrap();
+    assert!(save_synced(&path, Some(&shared), LOCAL));
+    assert_eq!(read_json(&path)["input_method"], "Telex");
+    assert_eq!(fs::read_to_string(&shared).unwrap(), "{\"input_method\":");
+}
+
+#[test]
+fn ffi_a_config_without_a_sync_path_is_never_shared() {
+    let dir = TempDir::new("sync-off");
+    let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
+    fs::write(&path, r#"{"input_method":"Telex"}"#).unwrap();
+    fs::write(&shared, REMOTE).unwrap();
+    assert!(save_enabled(&path, Some(&shared), false));
+    assert_eq!(read_json(&path)["input_method"], "Telex");
+    assert_eq!(fs::read_to_string(&shared).unwrap(), REMOTE);
+    assert_eq!(load_synced(&path, &shared).unwrap()["input_method"], "Telex");
+    unsafe {
+        assert!(mskey_load_synced_config_json(ptr::null(), ptr::null()).is_null());
+    }
+}
+
+#[test]
+fn ffi_stepping_back_over_delimiters_keeps_the_sentence_state() {
+    unsafe {
+        for (typed, steps, after, is_capital) in
+            [("abc.", 1, " x", false), ("abc.  ", 2, " x", true), ("abc. ", 2, " x", false)]
+        {
+            let handle = mskey_create(c(r#"{"auto_capitalize_sentence":true}"#).as_ptr());
+            type_keys(handle, typed);
+            for _ in 0..steps {
+                mskey_step_back_delimiter(handle);
+            }
+            type_keys(handle, after);
+            let word = mskey_current_word(handle);
+            let expected = if is_capital { "X" } else { "x" };
+            assert_eq!(CStr::from_ptr(word).to_str().unwrap(), expected, "{typed:?} {steps}");
+            mskey_free_string(word);
+            mskey_destroy(handle);
+        }
+        mskey_step_back_delimiter(ptr::null_mut());
+    }
+}
+
+#[test]
+fn ffi_engine_keeps_a_hydrated_word_editable_after_backspace() {
     unsafe {
         let handle = mskey_create(c(r#"{"modern_tone":false}"#).as_ptr());
         mskey_hydrate_word(handle, c("hoàn").as_ptr());
@@ -451,7 +639,7 @@ fn ffi_backspace_replace_keeps_a_hydrated_word_editable() {
 }
 
 #[test]
-fn ffi_detected_legacy_text_converts_to_unicode() {
+fn ffi_charset_detection_round_trips_through_the_converter() {
     let plain = "Tiếng Việt có dấu";
     unsafe {
         for encoding in [0u8, 1, 2, 3] {

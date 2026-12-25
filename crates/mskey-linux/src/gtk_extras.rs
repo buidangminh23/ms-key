@@ -474,6 +474,11 @@ fn merge_visible_words(all: &[String], displayed: &[String], visible: &[String])
     hidden.chain(visible).filter(|w| seen.insert(w.to_lowercase())).cloned().collect()
 }
 
+fn keep_visible_words(all: &mut Vec<String>, displayed: &mut Vec<String>, visible: Vec<String>) {
+    *all = merge_visible_words(all, displayed, &visible);
+    *displayed = visible;
+}
+
 fn sync_visible_into_all(st: &mut DictWidgets) {
     let visible: Vec<String> = read_textview(st.tv)
         .lines()
@@ -481,8 +486,7 @@ fn sync_visible_into_all(st: &mut DictWidgets) {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    st.all_words = merge_visible_words(&st.all_words, &st.displayed_words, &visible);
-    st.displayed_words = visible;
+    keep_visible_words(&mut st.all_words, &mut st.displayed_words, visible);
 }
 
 fn apply_dict_filter(st: &mut DictWidgets) {
@@ -709,6 +713,18 @@ mod tests {
         assert_eq!(merged, words(&["ẩn", "hiện", "abx"]));
         let second = merge_visible_words(&merged, &first, &words(&["hiện", "abc"]));
         assert_eq!(second, words(&["ẩn", "hiện", "abc"]));
+    }
+
+    #[test]
+    fn editing_the_same_word_twice_leaves_one_copy() {
+        let mut all = words(&["ẩn", "hiện"]);
+        let mut displayed = words(&["hiện"]);
+        keep_visible_words(&mut all, &mut displayed, words(&["hiện", "abx"]));
+        assert_eq!(all, words(&["ẩn", "hiện", "abx"]));
+        keep_visible_words(&mut all, &mut displayed, words(&["hiện", "abc"]));
+        assert_eq!(all, words(&["ẩn", "hiện", "abc"]));
+        keep_visible_words(&mut all, &mut displayed, words(&["hiện"]));
+        assert_eq!(all, words(&["ẩn", "hiện"]));
     }
 
     #[test]

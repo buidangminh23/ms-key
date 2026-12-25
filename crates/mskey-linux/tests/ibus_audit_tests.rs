@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use mskey_core::converter::convert_text;
 use mskey_core::{CaseTransform, Charset, Config, HoldEnglishKey, HotkeyCombo, MacroEntry, Mechanism, SwitchPreset};
 use mskey_linux::config_store::{
-    effective_mtime_at, load_config_at, load_readable_config_at, save_change_at, save_config_at,
+    LoginTask, NEVER_READ, effective_mtime_at, load_config_and_mtime_at, load_config_at,
+    load_readable_config_at, login_task, read_saved_config_at, save_change_at, save_config_at,
     strip_deleted_marker,
 };
 use mskey_linux::ibus_logic::{
     ContextTable, IBUS_CAP_PREEDIT_TEXT, IBUS_CAP_SURROUNDING_TEXT, IbusOp, IbusSession,
-    SELECTION_COPY_LIMIT, SelectionCopy, SelectionCopyWatch, SelectionPaste, forwarded_key_events,
+    PASTE_ECHO_AFTER_SEND, SELECTION_COPY_LIMIT, SelectionCopy, SelectionCopyWatch, SelectionPaste, forwarded_key_events,
     plan_selection_paste,
 };
 use mskey_linux::keyval::{
@@ -27,6 +28,10 @@ const REAL_MOD4: u32 = 1 << 6;
 const PURPOSE_URL: u32 = 5;
 const PURPOSE_PASSWORD: u32 = 8;
 const PURPOSE_PIN: u32 = 9;
+
+fn ctrl_shift(key_code: u32) -> HotkeyCombo {
+    HotkeyCombo { ctrl: true, shift: true, alt: false, win_cmd: false, key_code }
+}
 
 struct Client {
     sess: IbusSession,
@@ -186,7 +191,27 @@ fn undo_removes_exactly_the_encoded_word() {
         client.type_keys("vieejt ");
         let res = client.sess.process_key(b'Z' as u32, 0, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK);
         client.apply(res.ops);
-        assert!(client.screen().starts_with("xin vieejt"), "{charset:?}: {}", client.screen());
+        assert_eq!(client.screen(), "xin vieejt ", "{charset:?}");
+    }
+}
+
+#[test]
+fn undo_and_backspace_inside_the_preedit_follow_the_charset() {
+    for charset in [Charset::Unicode, Charset::Tcvn3, Charset::VniWindows, Charset::UnicodeComposite] {
+        let cfg = Config { charset, undo_last_word_hotkey: ctrl_shift(0x5A), ..Config::default() };
+        let mut client = Client::new(cfg.clone(), IBUS_CAP_PREEDIT_TEXT, "xin ");
+        client.type_keys("vieejt");
+        let res = client.sess.process_key(b'Z' as u32, 0, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK);
+        assert!(res.handled);
+        client.apply(res.ops);
+        assert_eq!(client.preedit, "vieejt", "{charset:?}");
+        assert_eq!(client.screen(), "xin vieejt", "{charset:?}");
+
+        let mut client = Client::new(cfg, IBUS_CAP_PREEDIT_TEXT, "");
+        client.type_keys("vieejt");
+        assert!(client.press(KEY_BACKSPACE));
+        let expected = convert_text("việ", Charset::Unicode, charset, CaseTransform::None);
+        assert_eq!(client.screen(), expected, "{charset:?}");
     }
 }
 
@@ -202,6 +227,12 @@ fn a_selection_is_replaced_instead_of_edited() {
         assert_eq!(client.sess.engine.current_word(), "");
         let res = client.sess.process_key('s' as u32, 0, 0);
         assert!(!res.ops.iter().any(|op| matches!(op, IbusOp::DeleteSurrounding(..))), "{:?}", res.ops);
+        client.doc.truncate(4);
+        client.apply(res.ops);
+        if !res.handled {
+            client.doc.push('s');
+        }
+        assert_eq!(client.screen(), "xin s", "direct={direct}");
     }
 }
 
@@ -256,6 +287,22 @@ fn enter_still_starts_a_sentence_for_auto_capitalize() {
 }
 
 #[test]
+fn deleting_the_full_stop_cancels_the_sentence_capital() {
+    let cfg = Config { auto_capitalize_sentence: true, ..Config::default() };
+    let mut client = Client::new(cfg.clone(), IBUS_CAP_PREEDIT_TEXT, "");
+    client.type_keys("abc.");
+    client.press(KEY_BACKSPACE);
+    client.type_keys(" xin ");
+    assert_eq!(client.screen(), "abc xin ");
+
+    let mut kept = Client::new(cfg, IBUS_CAP_PREEDIT_TEXT, "");
+    kept.type_keys("abc. ");
+    kept.press(KEY_BACKSPACE);
+    kept.type_keys(" xin ");
+    assert_eq!(kept.screen(), "abc. Xin ");
+}
+
+#[test]
 fn password_fields_get_raw_keys_and_hide_everything() {
     for purpose in [PURPOSE_PASSWORD, PURPOSE_PIN] {
         for direct in [false, true] {
@@ -275,6 +322,25 @@ fn password_fields_get_raw_keys_and_hide_everything() {
             client.sess.set_content_purpose(0);
             client.type_keys(" as ");
             assert!(client.screen().ends_with(" á "), "{}", client.screen());
+        }
+    }
+}
+
+#[test]
+fn password_fields_ignore_the_undo_and_selection_hotkeys() {
+    let cfg = Config {
+        undo_last_word_hotkey: ctrl_shift(0x5A),
+        convert_selection_hotkey: ctrl_shift(0x76),
+        ..Config::default()
+    };
+    for direct in [false, true] {
+        for key in [b'Z' as u32, 0xffc4] {
+            let mut client =
+                if direct { Client::direct(cfg.clone(), "") } else { Client::preedit(cfg.clone(), "") };
+            client.type_keys("vieejt ");
+            client.sess.set_content_purpose(PURPOSE_PASSWORD);
+            let res = client.sess.process_key(key, 0, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK);
+            assert!(!res.handled && res.ops.is_empty(), "{key:#x} direct={direct}: {:?}", res.ops);
         }
     }
 }
@@ -414,6 +480,103 @@ fn own_paste_keystroke_keeps_the_word() {
         let _ = user.process_key('a' as u32, 0, 0);
         let _ = user.process_key(key, 0, mask | IBUS_CONTROL_MASK);
         assert_eq!(user.engine.current_word(), "");
+    }
+}
+
+fn send_own_paste(sess: &mut IbusSession) {
+    for (kv, st) in [(KEY_CONTROL_L, 0), ('v' as u32, IBUS_CONTROL_MASK)] {
+        assert!(sess.process_key(kv, 0, st).ops.is_empty());
+    }
+}
+
+fn type_a_pasted_word(sess: &mut IbusSession) {
+    let _ = sess.process_key('a' as u32, 0, 0);
+    let res = sess.process_key('s' as u32, 0, 0);
+    assert!(res.ops.iter().any(|op| matches!(op, IbusOp::PasteViaClipboard(..))), "{:?}", res.ops);
+}
+
+#[test]
+fn a_refused_paste_leaves_no_echo_to_wait_for() {
+    let mut sess = paste_session(false);
+    type_a_pasted_word(&mut sess);
+    sess.cancel_paste_echo();
+    let _ = sess.process_key('v' as u32, 0, IBUS_CONTROL_MASK);
+    assert_eq!(sess.engine.current_word(), "");
+
+    let mut sess = paste_session(false);
+    type_a_pasted_word(&mut sess);
+    let res = sess.process_key('s' as u32, 0, 0);
+    assert!(res.ops.iter().any(|op| matches!(op, IbusOp::PasteViaClipboard(..))), "{:?}", res.ops);
+    let word = sess.engine.current_word();
+    sess.cancel_paste_echo();
+    send_own_paste(&mut sess);
+    assert_eq!(sess.engine.current_word(), word);
+    let _ = sess.process_key('v' as u32, 0, IBUS_CONTROL_MASK);
+    assert_eq!(sess.engine.current_word(), "");
+}
+
+#[test]
+fn the_switch_tap_works_right_after_an_own_paste() {
+    let both = IBUS_CONTROL_MASK | IBUS_SHIFT_MASK;
+    let echo_release = (KEY_CONTROL_L, IBUS_CONTROL_MASK | IBUS_RELEASE_MASK);
+    let control_first =
+        [(KEY_CONTROL_L, 0), (KEY_SHIFT_L, IBUS_CONTROL_MASK), (KEY_SHIFT_L, both | IBUS_RELEASE_MASK)];
+    let shift_first =
+        [(KEY_SHIFT_L, 0), (KEY_CONTROL_L, IBUS_SHIFT_MASK), (KEY_CONTROL_L, both | IBUS_RELEASE_MASK)];
+    for tap in [control_first, shift_first] {
+        for echo_is_complete in [true, false] {
+            let mut sess = paste_session(false);
+            let cfg = Config { switch_preset: SwitchPreset::CtrlShift, ..sess.engine.config().clone() };
+            sess.update_config(cfg);
+            type_a_pasted_word(&mut sess);
+            send_own_paste(&mut sess);
+            let mut ops = Vec::new();
+            for (kv, st) in echo_is_complete.then_some(echo_release).into_iter().chain(tap) {
+                ops.extend(sess.process_key(kv, 0, st).ops);
+            }
+            assert!(ops.contains(&IbusOp::SyncProperties), "{tap:?} {echo_is_complete}: {ops:?}");
+        }
+    }
+}
+
+#[test]
+fn a_paste_that_never_comes_back_is_not_awaited_for_long() {
+    let mut sess = paste_session(false);
+    type_a_pasted_word(&mut sess);
+    sess.paste_sent(0);
+    thread::sleep(PASTE_ECHO_AFTER_SEND + Duration::from_millis(20));
+    let _ = sess.process_key('v' as u32, 0, IBUS_CONTROL_MASK);
+    assert_eq!(sess.engine.current_word(), "");
+}
+
+#[test]
+fn a_shared_hotkey_runs_the_same_action_as_on_windows() {
+    let signal = |preset, switch, convert, selection, undo| {
+        HotkeyTracker::default().process_key_full(
+            preset,
+            switch,
+            convert,
+            selection,
+            undo,
+            false,
+            HoldEnglishKey::None,
+            b'Z' as u32,
+            IBUS_CONTROL_MASK | IBUS_SHIFT_MASK,
+        )
+    };
+    let (same, unset) = (ctrl_shift(0x5A), ctrl_shift(0));
+    let custom = SwitchPreset::Custom;
+    assert_eq!(signal(custom, same, same, same, same), HotkeySignal::ToggleVe);
+    assert_eq!(signal(custom, unset, same, same, same), HotkeySignal::ConvertClipboard);
+    assert_eq!(signal(custom, unset, unset, same, same), HotkeySignal::UndoLastWord);
+    assert_eq!(signal(custom, unset, unset, same, unset), HotkeySignal::ConvertSelection);
+
+    let alt_z = |state| {
+        HotkeyTracker::default().process_key(SwitchPreset::AltZ, unset, unset, b'Z' as u32, state)
+    };
+    assert_eq!(alt_z(IBUS_MOD1_MASK | IBUS_LOCK_MASK), HotkeySignal::ToggleVe);
+    for other in [IBUS_SHIFT_MASK, IBUS_CONTROL_MASK, REAL_MOD4] {
+        assert_eq!(alt_z(IBUS_MOD1_MASK | other), HotkeySignal::None, "{other:#x}");
     }
 }
 
@@ -636,10 +799,68 @@ fn a_toggle_keeps_settings_saved_by_the_other_process() {
     thread::sleep(Duration::from_millis(30));
     save_config_at(&path, &Config { charset: Charset::Tcvn3, ..Config::default() });
     let next = save_change_at(&path, seen, &in_memory, |c| c.vietnamese_enabled = false);
+    assert_eq!(next.seen_mtime, effective_mtime_at(&path, &next.config));
+    let next = next.config;
     let stored = load_config_at(&path);
     for cfg in [&next, &stored] {
         assert_eq!(cfg.charset, Charset::Tcvn3);
         assert!(!cfg.vietnamese_enabled);
     }
     remove_temp_dir(&dir);
+}
+
+#[test]
+fn a_config_that_cannot_be_read_is_never_replaced_by_defaults() {
+    let dir = temp_dir("read-error");
+    let path = dir.join("config.json");
+    fs::create_dir(&path).expect("block the config path");
+    assert!(read_saved_config_at(&path).is_err());
+    let (started, seen) = load_config_and_mtime_at(&path);
+    assert_eq!(seen, NEVER_READ);
+    let toggled = save_change_at(&path, seen, &started, |c| c.vietnamese_enabled = false);
+    assert_eq!(toggled.seen_mtime, NEVER_READ);
+    assert!(!toggled.config.vietnamese_enabled);
+    assert!(path.is_dir());
+    assert_eq!(fs::read_dir(&dir).expect("list the directory").count(), 1);
+
+    fs::remove_dir(&path).expect("unblock the config path");
+    let mine = Config { charset: Charset::Tcvn3, ..Config::default() };
+    save_config_at(&path, &mine);
+    let saved = save_change_at(&path, toggled.seen_mtime, &toggled.config, |c| c.show_caret_osd = true);
+    assert_eq!(saved.config.charset, Charset::Tcvn3);
+    assert_eq!(load_config_at(&path), saved.config);
+    remove_temp_dir(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_survive_a_start_without_read_permission() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("permission");
+    let path = dir.join("config.json");
+    let mine = Config { charset: Charset::Tcvn3, ..Config::default() };
+    save_config_at(&path, &mine);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("hide the config");
+    let is_root = fs::read(&path).is_ok();
+    let (started, seen) = load_config_and_mtime_at(&path);
+    let toggled = save_change_at(&path, seen, &started, |c| c.vietnamese_enabled = false);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("show the config");
+    if !is_root {
+        assert_eq!(load_config_at(&path), mine);
+    }
+    let saved = save_change_at(&path, toggled.seen_mtime, &toggled.config, |c| c.show_caret_osd = true);
+    assert_eq!(saved.config.charset, Charset::Tcvn3);
+    assert_eq!(load_config_at(&path), saved.config);
+    remove_temp_dir(&dir);
+}
+
+#[test]
+fn a_login_start_checks_for_updates_without_the_settings_window() {
+    let task = |show_on_startup, check_updates_on_start| {
+        login_task(&Config { show_on_startup, check_updates_on_start, ..Config::default() })
+    };
+    assert_eq!(task(false, false), LoginTask::Nothing);
+    assert_eq!(task(false, true), LoginTask::AnnounceUpdate);
+    assert_eq!(task(true, false), LoginTask::OpenSettings);
+    assert_eq!(task(true, true), LoginTask::OpenSettings);
 }

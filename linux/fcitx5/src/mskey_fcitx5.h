@@ -85,6 +85,8 @@ public:
     bool active = false;
     bool holdEnglishActive = false;
     bool ctrlShiftPrimed = false;
+    bool ctrlShiftTainted = false;
+    std::chrono::steady_clock::time_point ctrlShiftPrimedAt;
     bool shiftTainted = false;
     bool shiftHeldForTap = false;
     std::chrono::steady_clock::time_point shiftPressAt;

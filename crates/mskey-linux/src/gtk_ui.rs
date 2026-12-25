@@ -7,11 +7,11 @@ use std::process::Command;
 use std::ptr;
 use std::thread;
 
-use mskey_core::{Config, HotkeyCombo, SwitchPreset};
+use mskey_core::{Config, HotkeyAction, HotkeyCombo, SwitchPreset};
 
 use crate::config_store::{
-    adopt_sync_file, config_dir, effective_config_mtime_nanos, load_config, load_readable_config,
-    save_change, sync_linux_autostart,
+    NEVER_READ, SavedChange, adopt_sync_file, config_dir, config_file_path, effective_config_mtime_nanos, load_config,
+    load_config_and_mtime, load_readable_config, save_change, sync_linux_autostart,
 };
 use crate::gio_ffi::{cstr, g_idle_add, g_timeout_add, gdk_beep};
 use crate::gtk_dialogs::{
@@ -36,6 +36,7 @@ use crate::gtk_ui_tabs::{
     UiState, build_header_tools, build_input_settings, build_tab_basic, build_tab_hotkey,
     build_tab_system,
 };
+use crate::keyval::format_hotkey_linux;
 use crate::linux_extra::{
     LinuxInstallOutcome, acquire_setup_lock, apply_linux_staged_update, check_latest_release,
     download_and_verify_linux_update, has_linux_update_helper,
@@ -50,6 +51,7 @@ thread_local! {
     static UI: RefCell<Option<UiState>> = const { RefCell::new(None) };
     static IS_INIT: Cell<bool> = const { Cell::new(false) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
+    static UNSAVED_WARNED: Cell<bool> = const { Cell::new(false) };
     static UPDATE_BUSY: Cell<bool> = const { Cell::new(false) };
     static PENDING_UPDATE: RefCell<Option<mskey_core::update::ReleaseInfo>> = const { RefCell::new(None) };
     static RESTART_SETUP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -101,7 +103,7 @@ pub fn run_setup_ui(smoke_out: Option<&str>) -> i32 {
         eprintln!("mskey-linux: no GTK display available");
         return if smoke_out.is_some() { 0 } else { 1 };
     }
-    let cfg = load_config();
+    let (cfg, seen_mtime) = load_config_and_mtime();
     apply_gtk_theme(cfg.theme);
     if let Some(err) = lock_error {
         show_info_modal(
@@ -115,7 +117,7 @@ pub fn run_setup_ui(smoke_out: Option<&str>) -> i32 {
     }
     let check_updates_start = cfg.check_updates_on_start;
     let mut st = build_main_window(cfg, smoke_out.is_none());
-    st.seen_mtime = effective_config_mtime_nanos(&st.cfg);
+    st.seen_mtime = seen_mtime;
     let win = st.win;
     UI.with(|c| {
         *c.borrow_mut() = Some(st);
@@ -295,18 +297,39 @@ fn apply_side_effects(previous: &Config, next: &Config) {
     }
 }
 
-fn write_changes(base: &Config, edited: &Config) -> Option<(Config, Config)> {
+fn write_changes(base: &Config, edited: &Config) -> Option<(Config, SavedChange)> {
     let (seen, shown) = UI.with(|c| c.borrow().as_ref().map(|s| (s.seen_mtime, s.cfg.clone())))?;
     let saved = save_change(seen, &shown, |latest| *latest = merge_config_changes(base, edited, latest));
     Some((shown, saved))
+}
+
+fn is_first_unsaved_change(seen_mtime: u128, warned: &Cell<bool>) -> bool {
+    let unsaved = seen_mtime == NEVER_READ;
+    !warned.replace(unsaved) && unsaved
+}
+
+fn warn_if_unsaved(seen_mtime: u128) {
+    if !UNSAVED_WARNED.with(|warned| is_first_unsaved_change(seen_mtime, warned)) {
+        return;
+    }
+    if let Some((win, _)) = current_config() {
+        show_info_modal(
+            win,
+            "MS Key",
+            &format!(
+                "Không đọc được tệp cấu hình {}, nên thay đổi chưa được lưu. Hãy kiểm tra quyền truy cập của tệp rồi thử lại.",
+                config_file_path().display()
+            ),
+        );
+    }
 }
 
 fn commit_config(base: &Config, edited: &Config) {
     let Some((shown, saved)) = write_changes(base, edited) else {
         return;
     };
-    let seen = effective_config_mtime_nanos(&saved);
-    show_config(&shown, saved, seen);
+    show_config(&shown, saved.config, saved.seen_mtime);
+    warn_if_unsaved(saved.seen_mtime);
 }
 
 fn show_config(shown: &Config, next: Config, seen: u128) {
@@ -325,7 +348,7 @@ fn commit_widget_changes(base: &Config, edited: Config) {
         return;
     };
     apply_side_effects(&shown, &edited);
-    let seen = (saved == edited).then(|| effective_config_mtime_nanos(&saved));
+    let seen = (saved.config == edited).then_some(saved.seen_mtime);
     UI.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.cfg = edited;
@@ -334,6 +357,7 @@ fn commit_widget_changes(base: &Config, edited: Config) {
             }
         }
     });
+    warn_if_unsaved(saved.seen_mtime);
 }
 
 fn reload_changed_config() {
@@ -473,20 +497,26 @@ unsafe extern "C" fn on_open_macro(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 fn capture_and_apply_hotkey(
+    action: HotkeyAction,
     extract: impl Fn(&Config) -> HotkeyCombo,
     apply: impl Fn(&mut Config, HotkeyCombo),
 ) {
     edit_in_dialog(|win, cfg| {
-        let combo = capture_hotkey_dialog(win, extract(cfg));
-        if let Some(combo) = combo {
-            apply(cfg, combo);
+        let Some(combo) = capture_hotkey_dialog(win, extract(cfg)) else {
+            return false;
+        };
+        if let Some(reason) = cfg.hotkey_refusal(action, combo, &format_hotkey_linux(combo)) {
+            show_info_modal(win, "MS Key", &reason);
+            return false;
         }
-        combo.is_some()
+        apply(cfg, combo);
+        true
     });
 }
 
 unsafe extern "C" fn on_cap_switch(_: *mut GtkWidget, _: *mut c_void) {
     capture_and_apply_hotkey(
+        HotkeyAction::SwitchLanguage,
         |cfg| cfg.custom_switch_hotkey,
         |cfg, combo| {
             cfg.custom_switch_hotkey = combo;
@@ -497,6 +527,7 @@ unsafe extern "C" fn on_cap_switch(_: *mut GtkWidget, _: *mut c_void) {
 
 unsafe extern "C" fn on_cap_conv(_: *mut GtkWidget, _: *mut c_void) {
     capture_and_apply_hotkey(
+        HotkeyAction::ClipboardConvert,
         |cfg| cfg.clipboard_convert_hotkey,
         |cfg, combo| {
             cfg.clipboard_convert_hotkey = combo;
@@ -506,6 +537,7 @@ unsafe extern "C" fn on_cap_conv(_: *mut GtkWidget, _: *mut c_void) {
 
 unsafe extern "C" fn on_cap_sel_conv(_: *mut GtkWidget, _: *mut c_void) {
     capture_and_apply_hotkey(
+        HotkeyAction::ConvertSelection,
         |cfg| cfg.convert_selection_hotkey,
         |cfg, combo| {
             cfg.convert_selection_hotkey = combo;
@@ -515,6 +547,7 @@ unsafe extern "C" fn on_cap_sel_conv(_: *mut GtkWidget, _: *mut c_void) {
 
 unsafe extern "C" fn on_cap_undo(_: *mut GtkWidget, _: *mut c_void) {
     capture_and_apply_hotkey(
+        HotkeyAction::UndoLastWord,
         |cfg| cfg.undo_last_word_hotkey,
         |cfg, combo| {
             cfg.undo_last_word_hotkey = combo;
@@ -761,6 +794,7 @@ unsafe extern "C" fn on_reset_default(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_save_cfg(_: *mut GtkWidget, _: *mut c_void) {
+    UNSAVED_WARNED.set(false);
     read_widgets_to_config();
     if let Some((_, base)) = current_config() {
         commit_config(&base, &base);
@@ -781,4 +815,19 @@ unsafe extern "C" fn on_main_destroy(_: *mut GtkWidget, _: *mut c_void) {
         *c.borrow_mut() = None;
     });
     unsafe { gtk_main_quit() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsaved_changes_are_reported_once_until_a_save_works() {
+        let warned = Cell::new(false);
+        assert!(!is_first_unsaved_change(5, &warned));
+        assert!(is_first_unsaved_change(NEVER_READ, &warned));
+        assert!(!is_first_unsaved_change(NEVER_READ, &warned));
+        assert!(!is_first_unsaved_change(6, &warned));
+        assert!(is_first_unsaved_change(NEVER_READ, &warned));
+    }
 }
