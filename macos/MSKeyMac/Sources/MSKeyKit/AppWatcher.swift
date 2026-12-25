@@ -501,15 +501,6 @@ public struct MacHotkeyTracker: Sendable {
         shiftPressAt = nil
         lastShiftTapAt = nil
         shiftTainted = true
-        if matchesCombo(convertHotkey, vk: vk, flags: flags) {
-            return .convertClipboard
-        }
-        if let undo = undoHotkey, matchesCombo(undo, vk: vk, flags: flags) {
-            return .undoLastWord
-        }
-        if let convertSel = convertSelectionHotkey, matchesCombo(convertSel, vk: vk, flags: flags) {
-            return .convertSelection
-        }
         switch preset {
         case .altZ:
             let alt = (flags & UInt64(CGEventFlags.maskAlternate.rawValue)) != 0
@@ -533,6 +524,15 @@ public struct MacHotkeyTracker: Sendable {
             }
         case .ctrlShift, .shiftShift:
             break
+        }
+        if matchesCombo(convertHotkey, vk: vk, flags: flags) {
+            return .convertClipboard
+        }
+        if let undo = undoHotkey, matchesCombo(undo, vk: vk, flags: flags) {
+            return .undoLastWord
+        }
+        if let convertSel = convertSelectionHotkey, matchesCombo(convertSel, vk: vk, flags: flags) {
+            return .convertSelection
         }
         return .none
     }

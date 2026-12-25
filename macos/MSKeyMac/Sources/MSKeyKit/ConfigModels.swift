@@ -173,6 +173,7 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
     }
 
     public var displayText: String {
+        guard key_code != 0 else { return "Chưa đặt" }
         var parts: [String] = []
         if ctrl { parts.append("Ctrl") }
         if alt { parts.append("Option") }
@@ -188,7 +189,7 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
         case 0x30...0x5A:
             if let scalar = UnicodeScalar(vk) { return String(scalar) }
             return String(format: "0x%X", vk)
-        case 0x7C...0x83: return "F\(vk - 0x6F)"
+        case 0x7C...0x87: return "F\(vk - 0x6F)"
         case 0x60...0x69: return "Num \(vk - 0x60)"
         case 0x6A: return "Num *"
         case 0x6B: return "Num +"
@@ -674,6 +675,70 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
         }
         activeProfile = clean
         return true
+    }
+}
+
+public enum HotkeyAction: CaseIterable, Sendable {
+    case switchLanguage
+    case clipboardConvert
+    case convertSelection
+    case undoLastWord
+
+    public var label: String {
+        switch self {
+        case .switchLanguage: return "Chuyển Việt/Anh"
+        case .clipboardConvert: return "Chuyển mã"
+        case .convertSelection: return "Chuyển đổi vùng chọn"
+        case .undoLastWord: return "Hoàn tác từ vừa gõ"
+        }
+    }
+}
+
+extension MSKeyConfig {
+    public func storedHotkey(for action: HotkeyAction) -> HotkeyComboModel {
+        switch action {
+        case .switchLanguage: return custom_switch_hotkey
+        case .clipboardConvert: return clipboard_convert_hotkey
+        case .convertSelection: return convertSelectionHotkey
+        case .undoLastWord: return undoLastWordHotkey
+        }
+    }
+
+    public func activeHotkey(for action: HotkeyAction) -> HotkeyComboModel? {
+        var combo = storedHotkey(for: action)
+        if action == .switchLanguage {
+            switch switch_preset {
+            case .custom: break
+            case .altZ: combo = HotkeyComboModel(ctrl: false, alt: true, shift: false, key_code: 0x5A)
+            case .ctrlSpace: combo = HotkeyComboModel(ctrl: true, alt: false, shift: false, key_code: 0x20)
+            case .ctrlShift, .shiftShift: return nil
+            }
+        }
+        return combo.key_code == 0 ? nil : combo
+    }
+
+    public func hotkeyRefusal(for action: HotkeyAction, combo: HotkeyComboModel) -> String? {
+        guard let owner = HotkeyAction.allCases.first(where: { $0 != action && activeHotkey(for: $0) == combo }) else {
+            return nil
+        }
+        return "Tổ hợp \(combo.displayText) đang được dùng cho “\(owner.label)”. Hãy chọn tổ hợp khác."
+    }
+
+    public func switchPresetRefusal(_ preset: SwitchPresetKind) -> String? {
+        var next = self
+        next.switch_preset = preset
+        return next.activeHotkey(for: .switchLanguage).flatMap { next.hotkeyRefusal(for: .switchLanguage, combo: $0) }
+    }
+
+    public mutating func setHotkey(_ combo: HotkeyComboModel, for action: HotkeyAction) {
+        switch action {
+        case .switchLanguage:
+            custom_switch_hotkey = combo
+            switch_preset = .custom
+        case .clipboardConvert: clipboard_convert_hotkey = combo
+        case .convertSelection: convertSelectionHotkey = combo
+        case .undoLastWord: undoLastWordHotkey = combo
+        }
     }
 }
 

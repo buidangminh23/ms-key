@@ -301,6 +301,15 @@ public enum HotkeyCaptureTarget: Sendable {
     case convertHotkey
     case undoHotkey
     case convertSelectionHotkey
+
+    var action: HotkeyAction {
+        switch self {
+        case .switchHotkey: return .switchLanguage
+        case .convertHotkey: return .clipboardConvert
+        case .undoHotkey: return .undoLastWord
+        case .convertSelectionHotkey: return .convertSelection
+        }
+    }
 }
 
 enum HotkeyCaptureOutcome: Equatable {
@@ -318,6 +327,16 @@ enum HotkeyCaptureOutcome: Equatable {
             key_code: MacKeycode.toPortableVK(keyCode)
         ))
     }
+
+    static func refusal(
+        of combo: HotkeyComboModel, for target: HotkeyCaptureTarget, in config: MSKeyConfig
+    ) -> String? {
+        guard combo.key_code != 0 else { return "" }
+        guard MacKeycode.isUsableGlobalHotkey(combo) else {
+            return "Tổ hợp phải có Control, Option hoặc Command. Riêng F1–F24 dùng được một mình."
+        }
+        return config.hotkeyRefusal(for: target.action, combo: combo)
+    }
 }
 
 public struct HotkeyCaptureView: View {
@@ -333,53 +352,39 @@ public struct HotkeyCaptureView: View {
     }
 
     public var body: some View {
+        let refusal = HotkeyCaptureOutcome.refusal(of: captured, for: target, in: store.config)
         VStack(alignment: .leading, spacing: 16) {
             SettingsSheetTitle(
                 title: "Đặt tổ hợp phím",
-                detail: "Nhấn phím kèm Control, Option hoặc Command. Riêng F1–F12 dùng được một mình. Nhấn Esc để đóng."
+                detail: "Nhấn phím kèm Control, Option hoặc Command. Riêng F1–F24 dùng được một mình. Nhấn Esc để đóng."
             )
             Text(captured.displayText)
                 .font(.title3.monospaced())
                 .padding(12)
                 .frame(maxWidth: .infinity)
                 .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            if let refusal, !refusal.isEmpty {
+                Text(refusal)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: 8) {
                 Spacer()
                 Button("Huỷ") { dismiss() }.frame(height: 32)
                 Button("Lưu") {
-                    store.updateConfig { cfg in
-                        switch target {
-                        case .switchHotkey:
-                            cfg.custom_switch_hotkey = captured
-                            cfg.switch_preset = .custom
-                        case .convertHotkey:
-                            cfg.clipboard_convert_hotkey = captured
-                        case .undoHotkey:
-                            cfg.undoLastWordHotkey = captured
-                        case .convertSelectionHotkey:
-                            cfg.convertSelectionHotkey = captured
-                        }
-                    }
+                    store.updateConfig { $0.setHotkey(captured, for: target.action) }
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!MacKeycode.isUsableGlobalHotkey(captured))
+                .disabled(refusal != nil)
                 .frame(height: 32)
             }
         }
         .settingsSheet(width: 384)
         .onAppear {
-            switch target {
-            case .switchHotkey:
-                captured = store.config.custom_switch_hotkey
-            case .convertHotkey:
-                captured = store.config.clipboard_convert_hotkey
-            case .undoHotkey:
-                captured = store.config.undoLastWordHotkey
-            case .convertSelectionHotkey:
-                captured = store.config.convertSelectionHotkey
-            }
+            captured = store.config.storedHotkey(for: target.action)
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
                 switch HotkeyCaptureOutcome.resolve(keyCode: ev.keyCode, flags: ev.modifierFlags) {
                 case .dismiss: dismiss()

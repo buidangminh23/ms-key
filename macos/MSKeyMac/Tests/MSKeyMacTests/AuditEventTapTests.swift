@@ -89,11 +89,11 @@ final class AuditEventTapTests: XCTestCase {
         }
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x41)))
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(shift: true, 0x41)))
-        for vk in UInt32(0x70)...0x83 {
+        for vk in UInt32(0x70)...0x87 {
             XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(vk)), "\(vk)")
         }
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x6F)))
-        XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x84)))
+        XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x88)))
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(ctrl: true, 0)))
         XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(0x70)))
         XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(shift: true, 0x7B)))
@@ -110,6 +110,46 @@ final class AuditEventTapTests: XCTestCase {
             tracker.handleKeyDown(preset: .custom, customSwitch: combo(0x70), convertHotkey: HotkeyComboModel(), vk: 0x70, flags: 0),
             .toggleVE
         )
+    }
+
+    func testACombinationAssignedTwiceRunsInTheSharedOrder() {
+        let shared = HotkeyComboModel(ctrl: true, alt: false, shift: true, key_code: 0x75)
+        let other = HotkeyComboModel(ctrl: true, alt: true, shift: false, key_code: 0x51)
+        let flags = control | shift
+        func press(switchTo: HotkeyComboModel, convert: HotkeyComboModel, undo: HotkeyComboModel, selection: HotkeyComboModel) -> HotkeyEventSignal {
+            var tracker = MacHotkeyTracker()
+            return tracker.handleKeyDown(
+                preset: .custom, customSwitch: switchTo, convertHotkey: convert, vk: 0x75, flags: flags,
+                undoHotkey: undo, convertSelectionHotkey: selection
+            )
+        }
+        XCTAssertEqual(press(switchTo: shared, convert: shared, undo: shared, selection: shared), .toggleVE)
+        XCTAssertEqual(press(switchTo: other, convert: shared, undo: shared, selection: shared), .convertClipboard)
+        XCTAssertEqual(press(switchTo: other, convert: other, undo: shared, selection: shared), .undoLastWord)
+        XCTAssertEqual(press(switchTo: other, convert: other, undo: other, selection: shared), .convertSelection)
+        XCTAssertEqual(press(switchTo: other, convert: other, undo: other, selection: other), .none)
+
+        for (preset, vk, held) in [(SwitchPresetKind.altZ, UInt32(0x5A), option), (.ctrlSpace, 0x20, control)] {
+            var tracker = MacHotkeyTracker()
+            let combo = HotkeyComboModel(ctrl: held == control, alt: held == option, shift: false, key_code: vk)
+            XCTAssertEqual(
+                tracker.handleKeyDown(preset: preset, customSwitch: other, convertHotkey: combo, vk: vk, flags: held),
+                .toggleVE
+            )
+        }
+    }
+
+    func testAnUnsetHotkeyNeverMatches() {
+        let unset = HotkeyComboModel(ctrl: true, alt: false, shift: false, key_code: 0)
+        var tracker = MacHotkeyTracker()
+        XCTAssertEqual(
+            tracker.handleKeyDown(
+                preset: .custom, customSwitch: unset, convertHotkey: unset, vk: 0, flags: control,
+                undoHotkey: unset, convertSelectionHotkey: unset
+            ),
+            .none
+        )
+        XCTAssertEqual(unset.displayText, "Chưa đặt")
     }
 
     func testAltZIgnoresShift() {

@@ -493,6 +493,79 @@ final class AuditConfigTests: XCTestCase {
         )
     }
 
+    func testCaptureRefusesBareAndTakenCombinations() {
+        let config = MSKeyConfig()
+        let bare = HotkeyComboModel(ctrl: false, alt: false, shift: true, key_code: 0x41)
+        XCTAssertEqual(
+            HotkeyCaptureOutcome.refusal(of: bare, for: .undoHotkey, in: config),
+            "Tổ hợp phải có Control, Option hoặc Command. Riêng F1–F24 dùng được một mình."
+        )
+        let f24 = HotkeyComboModel(ctrl: false, alt: false, shift: false, key_code: 0x87)
+        XCTAssertEqual(f24.displayText, "F24")
+        XCTAssertNil(HotkeyCaptureOutcome.refusal(of: f24, for: .undoHotkey, in: config))
+        XCTAssertNotNil(HotkeyCaptureOutcome.refusal(of: HotkeyComboModel(key_code: 0), for: .undoHotkey, in: config))
+
+        XCTAssertEqual(
+            HotkeyCaptureOutcome.refusal(of: config.clipboard_convert_hotkey, for: .undoHotkey, in: config),
+            "Tổ hợp Ctrl + Shift + F6 đang được dùng cho “Chuyển mã”. Hãy chọn tổ hợp khác."
+        )
+        XCTAssertNil(HotkeyCaptureOutcome.refusal(of: config.clipboard_convert_hotkey, for: .convertHotkey, in: config))
+        XCTAssertEqual(
+            config.hotkeyRefusal(for: .switchLanguage, combo: config.convertSelectionHotkey),
+            "Tổ hợp Ctrl + Shift + F7 đang được dùng cho “Chuyển đổi vùng chọn”. Hãy chọn tổ hợp khác."
+        )
+        XCTAssertEqual(
+            config.hotkeyRefusal(for: .switchLanguage, combo: config.undoLastWordHotkey),
+            "Tổ hợp Ctrl + Shift + Z đang được dùng cho “Hoàn tác từ vừa gõ”. Hãy chọn tổ hợp khác."
+        )
+    }
+
+    func testTheSwitchPresetCountsAsATakenCombination() {
+        let altZ = HotkeyComboModel(ctrl: false, alt: true, shift: false, key_code: 0x5A)
+        let ctrlSpace = HotkeyComboModel(ctrl: true, alt: false, shift: false, key_code: 0x20)
+        var config = MSKeyConfig()
+        for (preset, taken) in [(SwitchPresetKind.altZ, altZ), (.ctrlSpace, ctrlSpace), (.custom, config.custom_switch_hotkey)] {
+            config.switch_preset = preset
+            XCTAssertEqual(
+                config.hotkeyRefusal(for: .undoLastWord, combo: taken),
+                "Tổ hợp \(taken.displayText) đang được dùng cho “Chuyển Việt/Anh”. Hãy chọn tổ hợp khác."
+            )
+        }
+        for preset in [SwitchPresetKind.ctrlShift, .shiftShift] {
+            config.switch_preset = preset
+            XCTAssertNil(config.activeHotkey(for: .switchLanguage))
+            XCTAssertNil(config.hotkeyRefusal(for: .undoLastWord, combo: config.custom_switch_hotkey))
+        }
+    }
+
+    func testChoosingACollidingSwitchPresetIsRefused() {
+        var config = MSKeyConfig()
+        XCTAssertTrue(SwitchPresetKind.allCases.allSatisfy { config.switchPresetRefusal($0) == nil })
+        config.clipboard_convert_hotkey = HotkeyComboModel(ctrl: false, alt: true, shift: false, key_code: 0x5A)
+        config.undoLastWordHotkey = HotkeyComboModel(ctrl: true, alt: false, shift: false, key_code: 0x20)
+        config.convertSelectionHotkey = config.custom_switch_hotkey
+        XCTAssertEqual(
+            config.switchPresetRefusal(.altZ),
+            "Tổ hợp Option + Z đang được dùng cho “Chuyển mã”. Hãy chọn tổ hợp khác."
+        )
+        XCTAssertNotNil(config.switchPresetRefusal(.ctrlSpace))
+        XCTAssertNotNil(config.switchPresetRefusal(.custom))
+        XCTAssertNil(config.switchPresetRefusal(.ctrlShift))
+        XCTAssertNil(config.switchPresetRefusal(.shiftShift))
+    }
+
+    func testCapturedHotkeyIsStoredForItsAction() {
+        let combo = HotkeyComboModel(ctrl: true, alt: true, shift: true, key_code: 0x51)
+        for target in [HotkeyCaptureTarget.switchHotkey, .convertHotkey, .undoHotkey, .convertSelectionHotkey] {
+            var config = MSKeyConfig()
+            config.switch_preset = .altZ
+            config.setHotkey(combo, for: target.action)
+            XCTAssertEqual(config.storedHotkey(for: target.action), combo)
+            XCTAssertEqual(HotkeyAction.allCases.filter { config.storedHotkey(for: $0) == combo }.count, 1)
+            XCTAssertEqual(config.switch_preset, target.action == .switchLanguage ? .custom : .altZ)
+        }
+    }
+
     func testEveryMappedKeyHasAReadableName() {
         for code in UInt16(0)...127 where MacKeycode.isMappedKey(code) {
             let combo = HotkeyComboModel(ctrl: true, alt: false, shift: false, win_cmd: false, key_code: MacKeycode.toPortableVK(code))

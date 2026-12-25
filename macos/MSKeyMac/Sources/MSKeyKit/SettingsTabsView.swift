@@ -7,6 +7,7 @@ public struct SettingsTabsView: View {
     public let selectedTab: Int
     @State private var profileNameInput = ""
     @State private var profileMessage = ""
+    @State private var switchPresetMessage = ""
 
     public init(store: MSKeyStore, selectedTab: Int) {
         self.store = store
@@ -92,7 +93,7 @@ public struct SettingsTabsView: View {
         Group {
             SettingsSection("Chuyển Tiếng Việt / Tiếng Anh") {
                 HStack(spacing: 16) {
-                    Picker("Phím chuyển V/E", selection: binding(\.switch_preset)) {
+                    Picker("Phím chuyển V/E", selection: switchPresetBinding) {
                         Text("Ctrl + Shift").tag(SwitchPresetKind.ctrlShift)
                         Text("Alt / Option + Z").tag(SwitchPresetKind.altZ)
                         Text("Ctrl + Space").tag(SwitchPresetKind.ctrlSpace)
@@ -104,6 +105,12 @@ public struct SettingsTabsView: View {
                             Text(key.label).tag(key)
                         }
                     }
+                }
+                if !switchPresetMessage.isEmpty {
+                    Text(switchPresetMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 hotkeyRow("Tổ hợp tùy chọn", combo: store.config.custom_switch_hotkey, sheet: .captureSwitchHotkey)
                 Divider()
@@ -250,6 +257,17 @@ public struct SettingsTabsView: View {
         }
         profileMessage = ""
         profileNameInput = ""
+    }
+
+    private var switchPresetBinding: Binding<SwitchPresetKind> {
+        Binding(
+            get: { store.config.switch_preset },
+            set: { preset in
+                switchPresetMessage = store.config.switchPresetRefusal(preset) ?? ""
+                guard switchPresetMessage.isEmpty else { return }
+                store.updateConfig { $0.switch_preset = preset }
+            }
+        )
     }
 
     private func hotkeyRow(_ title: String, combo: HotkeyComboModel, sheet: ActiveSheetKind) -> some View {
