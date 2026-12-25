@@ -209,7 +209,7 @@ impl Engine {
                 if self.has_escape(EscapedKey::DStroke) {
                     return false;
                 }
-                self.d_stroke_outcome(&mut probe, self.raw.len())
+                self.d_stroke_outcome(&mut probe, self.raw.len(), ch)
             }
         };
         !matches!(outcome, TransformOutcome::Ignored)
@@ -321,7 +321,7 @@ impl Engine {
                 .is_some_and(|&key| classify_key(key, &self.config) == KeyRole::DStroke)
     }
 
-    fn d_stroke_outcome(&self, chars: &mut [char], typed: usize) -> TransformOutcome {
+    fn d_stroke_outcome(&self, chars: &mut [char], typed: usize, key: char) -> TransformOutcome {
         if self.distant_stroke_is_fresh(chars, typed) {
             chars[0] = if chars[0] == 'Đ' { 'D' } else { 'd' };
             return TransformOutcome::Reverted;
@@ -331,6 +331,7 @@ impl Engine {
             self.config.free_tone,
             self.config.spelling_check,
             self.config.allow_fjwz,
+            key.is_ascii_alphabetic(),
         )
     }
 
@@ -339,7 +340,7 @@ impl Engine {
             return false;
         }
         let mut chars = std::mem::take(&mut self.display);
-        let outcome = self.d_stroke_outcome(&mut chars, self.raw.len().saturating_sub(1));
+        let outcome = self.d_stroke_outcome(&mut chars, self.raw.len().saturating_sub(1), ch);
         self.display = chars;
         match outcome {
             TransformOutcome::Applied => {
@@ -430,9 +431,15 @@ impl Engine {
         if self.has_escape(EscapedKey::Tone(tone)) {
             return false;
         }
+        let toned = ch.is_ascii_digit().then(|| self.display.clone());
         match try_apply_tone(&mut self.display, tone, &self.config) {
             TransformOutcome::Applied => {
                 self.had_transform = true;
+                true
+            }
+            TransformOutcome::Reverted if toned.is_some_and(|toned| self.restores_typed_keys(&toned)) => {
+                self.show_raw();
+                self.record_escape(EscapedKey::Tone(tone));
                 true
             }
             TransformOutcome::Reverted => {

@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct MsKeyHandle MsKeyHandle;
+typedef struct MsKeyConfigLock MsKeyConfigLock;
 
 typedef struct MsKeyAction {
     uint8_t kind;
@@ -35,6 +36,14 @@ char *mskey_sync_file_update(
     const char *previous_local_json,
     const char *sync_file_json
 );
+char *mskey_shared_file_update(
+    const char *config_json,
+    const char *previous_local_json,
+    const char *shared_file_json
+);
+char *mskey_switch_preset_refusal(const char *config_json, const char *preset, const char *shown);
+MsKeyConfigLock *mskey_config_lock_acquire(const char *config_path);
+void mskey_config_lock_release(MsKeyConfigLock *lock);
 char *mskey_import_evkey_tree(const char *tree_text);
 
 void mskey_set_enabled(MsKeyHandle *handle, bool enabled);

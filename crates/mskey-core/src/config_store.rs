@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::config::{Config, ConfigProfile, HotkeyCombo, MacroEntry};
+use crate::config_lock::ConfigLock;
 
 struct KeyedList {
     name: &'static str,
@@ -33,6 +34,8 @@ const KEYED_LISTS: [KeyedList; 3] = [
 ];
 
 const UNCONFIRMED_BASE: &str = "unconfirmed_base";
+
+const MACHINE_ONLY: [&str; 3] = ["vietnamese_enabled", "run_as_admin", "auto_start"];
 
 pub fn sync_base_path(local_path: &Path) -> PathBuf {
     local_path.with_extension("synced.json")
@@ -91,12 +94,38 @@ impl Config {
         );
     }
 
+    pub fn keep_machine_settings_from(&mut self, local: &Self) {
+        self.vietnamese_enabled = local.vietnamese_enabled;
+        self.run_as_admin = local.run_as_admin;
+        self.auto_start = local.auto_start;
+    }
+
     pub fn sync_file_update(
         &self,
         previous_local: Option<&str>,
         sync_file: Option<&str>,
     ) -> Option<String> {
-        let ours = serde_json::to_value(self).ok()?;
+        self.merged_file(previous_local, sync_file, &[])
+    }
+
+    pub fn shared_file_update(
+        &self,
+        previous_local: Option<&str>,
+        sync_file: Option<&str>,
+    ) -> Option<String> {
+        self.merged_file(previous_local, sync_file, &MACHINE_ONLY)
+    }
+
+    fn merged_file(
+        &self,
+        previous_local: Option<&str>,
+        sync_file: Option<&str>,
+        withheld: &[&str],
+    ) -> Option<String> {
+        let mut ours = serde_json::to_value(self).ok()?;
+        for name in withheld {
+            ours.as_object_mut()?.remove(*name);
+        }
         let Some(raw) = sync_file.filter(|raw| !raw.trim().is_empty()) else {
             return serde_json::to_string_pretty(&ours).ok();
         };
@@ -149,6 +178,7 @@ impl Config {
         if sync_path == local_path {
             return Ok(());
         }
+        let _lock = ConfigLock::acquire(local_path);
         let base_path = sync_base_path(local_path);
         let base = match read_optional(&base_path)? {
             Some(base) => base,
@@ -161,7 +191,7 @@ impl Config {
         let shared = read_optional(sync_path)?;
         let base = confirmed_base(base, shared.as_deref());
         let update = self
-            .sync_file_update(Some(&base), shared.as_deref())
+            .shared_file_update(Some(&base), shared.as_deref())
             .ok_or_else(|| invalid_config(sync_path))?;
         if shared.as_deref() != Some(update.as_str()) {
             write_atomically(sync_path, &update)?;
@@ -177,6 +207,7 @@ impl Config {
         if sync_path == local_path {
             return Ok(None);
         }
+        let _lock = ConfigLock::acquire(local_path);
         let Some(raw) = read_optional(sync_path)?.filter(|raw| !raw.trim().is_empty()) else {
             return Ok(None);
         };
@@ -190,8 +221,8 @@ impl Config {
                 config.sync_config_path.trim() == self.sync_config_path.trim()
             })
         });
-        let merged = if base.is_some() {
-            self.sync_file_update(base.as_deref(), Some(&raw))
+        let mut merged = if base.is_some() {
+            self.shared_file_update(base.as_deref(), Some(&raw))
                 .and_then(|merged| Self::load_json(&merged))
                 .map(|(config, _)| config)
                 .ok_or_else(|| invalid_config(sync_path))?
@@ -208,6 +239,7 @@ impl Config {
             merged.keep_user_data_from(self);
             merged
         };
+        merged.keep_machine_settings_from(self);
 
         let changed = merged != *self;
         if changed {

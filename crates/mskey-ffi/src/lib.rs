@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use mskey_core::{
-    CaseTransform, Charset, Config, ConvertEncoding, Engine, EngineAction,
+    CaseTransform, Charset, Config, ConfigLock, ConvertEncoding, Engine, EngineAction, SwitchPreset,
     convert_text, convert_with_encoding, detect_convert_encoding, normalize_tone_style, trace,
     update,
 };
@@ -17,6 +17,10 @@ use serde_json::{Map, Value};
 
 pub struct MsKeyHandle {
     engine: Mutex<Engine>,
+}
+
+pub struct MsKeyConfigLock {
+    _guard: ConfigLock,
 }
 
 #[repr(C)]
@@ -159,6 +163,7 @@ fn report_sync_failure(sync_path: &Path, result: io::Result<()>) {
 }
 
 fn store_vietnamese_enabled(path: &Path, sync_path: Option<&Path>, enabled: bool) -> io::Result<()> {
+    let _lock = ConfigLock::acquire(path);
     let mut fields = match read_config_object(path)? {
         Some(fields) => fields,
         None => serde_json::from_str(&Config::default().to_json_pretty()?)?,
@@ -177,12 +182,14 @@ fn store_vietnamese_enabled(path: &Path, sync_path: Option<&Path>, enabled: bool
 }
 
 fn load_synced_config(path: &Path, sync_path: &Path) -> io::Result<Config> {
+    let _lock = ConfigLock::acquire(path);
     let mut fields = read_config_object(path)?.ok_or(io::ErrorKind::NotFound)?;
     adopt_shared_changes(path, sync_path, &mut fields)?;
     config_from(&fields)
 }
 
 fn store_synced_config(path: &Path, sync_path: Option<&Path>, config: &Config) -> io::Result<()> {
+    let _lock = ConfigLock::acquire(path);
     let previous = match fs::read(path) {
         Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -424,6 +431,78 @@ pub unsafe extern "C" fn mskey_sync_file_update(
             .unwrap_or(ptr::null_mut())
     })
     .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_shared_file_update(
+    config_json: *const c_char,
+    previous_local_json: *const c_char,
+    shared_file_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        from_c_str(config_json)
+            .and_then(|raw| Config::from_json_str(&raw).ok())
+            .and_then(|cfg| {
+                cfg.shared_file_update(
+                    from_c_str(previous_local_json).as_deref(),
+                    from_c_str(shared_file_json).as_deref(),
+                )
+            })
+            .map(|json| to_c_string(&json))
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_switch_preset_refusal(
+    config_json: *const c_char,
+    preset: *const c_char,
+    shown: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let Some(config) = load_config(config_json) else {
+            return ptr::null_mut();
+        };
+        let preset = match from_c_str(preset) {
+            Some(name) => serde_json::from_value::<SwitchPreset>(Value::String(name)).ok(),
+            None => Some(config.switch_preset),
+        };
+        let shown = from_c_str_lossy(shown).unwrap_or_default();
+        preset
+            .and_then(|preset| config.switch_preset_refusal(preset, &shown))
+            .map(|reason| to_c_string(&reason))
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_config_lock_acquire(
+    config_path: *const c_char,
+) -> *mut MsKeyConfigLock {
+    catch_unwind(|| {
+        from_c_str(config_path)
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                Box::into_raw(Box::new(MsKeyConfigLock {
+                    _guard: ConfigLock::acquire(Path::new(&path)),
+                }))
+            })
+            .unwrap_or(ptr::null_mut())
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_config_lock_release(lock: *mut MsKeyConfigLock) {
+    let _ = catch_unwind(|| {
+        if !lock.is_null() {
+            unsafe {
+                drop(Box::from_raw(lock));
+            }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
