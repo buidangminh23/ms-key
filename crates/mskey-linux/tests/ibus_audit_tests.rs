@@ -4,11 +4,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mskey_core::converter::convert_text;
-use mskey_core::{CaseTransform, Charset, Config, HoldEnglishKey, HotkeyCombo, MacroEntry, Mechanism, SwitchPreset};
+use mskey_core::{CaseTransform, Charset, Config, ConfigLock, HoldEnglishKey, HotkeyCombo, MacroEntry, Mechanism, SwitchPreset};
 use mskey_linux::config_store::{
     LoginTask, NEVER_READ, effective_mtime_at, load_config_and_mtime_at, load_config_at,
     load_readable_config_at, login_task, read_saved_config_at, save_change_at, save_config_at,
-    strip_deleted_marker,
+    strip_deleted_marker, unreadable_config_notice,
 };
 use mskey_linux::ibus_logic::{
     ContextTable, IBUS_CAP_PREEDIT_TEXT, IBUS_CAP_SURROUNDING_TEXT, IbusOp, IbusSession,
@@ -768,12 +768,13 @@ fn concurrent_saves_never_mix_or_leave_temp_files() {
     }
     let body = fs::read_to_string(&path).expect("read the config");
     serde_json::from_str::<Config>(&body).expect("the config is complete");
-    let left: Vec<_> = fs::read_dir(&dir)
+    let mut left: Vec<_> = fs::read_dir(&dir)
         .expect("list the directory")
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(left, vec!["config.json".to_string()]);
+    left.sort();
+    assert_eq!(left, ["config.json", "config.json.lock"]);
     remove_temp_dir(&dir);
 }
 
@@ -800,6 +801,7 @@ fn a_toggle_keeps_settings_saved_by_the_other_process() {
     save_config_at(&path, &Config { charset: Charset::Tcvn3, ..Config::default() });
     let next = save_change_at(&path, seen, &in_memory, |c| c.vietnamese_enabled = false);
     assert_eq!(next.seen_mtime, effective_mtime_at(&path, &next.config));
+    assert!(next.is_stored);
     let next = next.config;
     let stored = load_config_at(&path);
     for cfg in [&next, &stored] {
@@ -819,16 +821,108 @@ fn a_config_that_cannot_be_read_is_never_replaced_by_defaults() {
     assert_eq!(seen, NEVER_READ);
     let toggled = save_change_at(&path, seen, &started, |c| c.vietnamese_enabled = false);
     assert_eq!(toggled.seen_mtime, NEVER_READ);
+    assert!(!toggled.is_stored);
     assert!(!toggled.config.vietnamese_enabled);
     assert!(path.is_dir());
-    assert_eq!(fs::read_dir(&dir).expect("list the directory").count(), 1);
+    let mut left: Vec<_> =
+        fs::read_dir(&dir).expect("list the directory").flatten().map(|e| e.file_name()).collect();
+    left.sort();
+    assert_eq!(left, ["config.json", "config.json.lock"]);
+    assert!(!save_config_at(&path, &started));
+    assert!(unreadable_config_notice(&path).is_some_and(|text| text.contains("config.json")));
 
     fs::remove_dir(&path).expect("unblock the config path");
     let mine = Config { charset: Charset::Tcvn3, ..Config::default() };
-    save_config_at(&path, &mine);
+    assert_eq!(unreadable_config_notice(&path), None);
+    assert!(save_config_at(&path, &mine));
+    assert_eq!(unreadable_config_notice(&path), None);
     let saved = save_change_at(&path, toggled.seen_mtime, &toggled.config, |c| c.show_caret_osd = true);
     assert_eq!(saved.config.charset, Charset::Tcvn3);
     assert_eq!(load_config_at(&path), saved.config);
+    remove_temp_dir(&dir);
+}
+
+#[test]
+fn a_change_that_cannot_be_written_is_reported_and_kept_for_the_next_save() {
+    let dir = temp_dir("write-error");
+    let path = dir.join("c".repeat(250));
+    let stored = Config::default();
+    fs::write(&path, stored.to_json_pretty().expect("serialise")).expect("write the config");
+    let (started, seen) = load_config_and_mtime_at(&path);
+    assert_ne!(seen, NEVER_READ);
+    assert!(!save_config_at(&path, &started));
+
+    let first = save_change_at(&path, seen, &started, |c| c.vietnamese_enabled = false);
+    assert!(!first.is_stored);
+    assert_eq!(first.seen_mtime, seen);
+    let second = save_change_at(&path, first.seen_mtime, &first.config, |c| c.charset = Charset::Tcvn3);
+    assert!(!second.is_stored);
+    assert!(!second.config.vietnamese_enabled);
+    assert_eq!(second.config.charset, Charset::Tcvn3);
+    assert_eq!(load_config_at(&path), stored);
+    remove_temp_dir(&dir);
+}
+
+#[test]
+fn a_damaged_config_is_reported_with_its_copy() {
+    let dir = temp_dir("damaged");
+    let path = dir.join("config.json");
+    fs::write(&path, "").expect("write an empty file");
+    assert_eq!(unreadable_config_notice(&path), None);
+    fs::write(&path, "{\"charset\":").expect("write a damaged file");
+    assert_eq!(load_config_at(&path), Config::default());
+    let notice = unreadable_config_notice(&path).expect("a notice");
+    let copy = fs::read_dir(&dir)
+        .expect("list the directory")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with(".bak"))
+        .expect("a copy");
+    assert!(notice.contains(&copy.display().to_string()), "{notice}");
+    remove_temp_dir(&dir);
+}
+
+fn while_another_writer_holds_the_lock<T>(
+    path: &std::path::Path,
+    theirs: &Config,
+    act: impl FnOnce() -> T,
+) -> T {
+    let (held, is_held) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let _lock = ConfigLock::acquire(path);
+            held.send(()).expect("report the lock");
+            thread::sleep(Duration::from_millis(80));
+            fs::write(path, theirs.to_json_pretty().expect("serialise")).expect("write the config");
+        });
+        is_held.recv().expect("wait for the lock");
+        act()
+    })
+}
+
+#[test]
+fn loads_and_saves_wait_for_another_writer() {
+    let dir = temp_dir("lock");
+    let path = dir.join("config.json");
+    let shared = dir.join("shared.json");
+    let theirs = Config { charset: Charset::Tcvn3, ..Config::default() };
+    let mine = Config { show_caret_osd: !Config::default().show_caret_osd, ..Config::default() };
+
+    save_config_at(&path, &Config::default());
+    while_another_writer_holds_the_lock(&path, &theirs, || save_config_at(&path, &mine));
+    assert_eq!(load_config_at(&path), mine);
+
+    let changed = while_another_writer_holds_the_lock(&path, &theirs, || {
+        save_change_at(&path, 1, &mine, |c| c.show_caret_osd = mine.show_caret_osd)
+    });
+    assert_eq!(changed.config.charset, Charset::Tcvn3);
+    assert_eq!(load_config_at(&path), Config { charset: Charset::Tcvn3, ..mine.clone() });
+
+    let sync_config_path = shared.to_string_lossy().into_owned();
+    save_config_at(&path, &Config { sync_config_path: sync_config_path.clone(), ..Config::default() });
+    let theirs = Config { sync_config_path, ..theirs };
+    let loaded = while_another_writer_holds_the_lock(&path, &theirs, || load_config_at(&path));
+    assert_eq!(loaded.charset, Charset::Tcvn3);
     remove_temp_dir(&dir);
 }
 
@@ -844,6 +938,7 @@ fn settings_survive_a_start_without_read_permission() {
     let is_root = fs::read(&path).is_ok();
     let (started, seen) = load_config_and_mtime_at(&path);
     let toggled = save_change_at(&path, seen, &started, |c| c.vietnamese_enabled = false);
+    assert_eq!(save_config_at(&path, &started), is_root);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("show the config");
     if !is_root {
         assert_eq!(load_config_at(&path), mine);

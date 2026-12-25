@@ -18,7 +18,6 @@ use mskey_core::update::{
     verify_sha256_match,
 };
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
@@ -28,17 +27,14 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetDlgItem, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    DestroyWindow, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
     MB_YESNO, MB_YESNOCANCEL, MessageBoxW, PostMessageW, SW_SHOWNORMAL,
 };
 
-use crate::dialog_helpers::write_window_text;
 use crate::platform::to_wide;
 use crate::state::WM_APP_UPDATE_RESULT;
-use crate::ui_controls::{IDC_BTN_CHECK_UPDATE, IDC_LBL_FOOTER_VER};
 
 const MAX_API_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PKG_BYTES: u64 = 128 * 1024 * 1024;
@@ -87,28 +83,8 @@ impl Drop for HttpHandle {
 }
 
 fn set_update_ui_state(owner: HWND, busy: bool, button_label: &str, footer_suffix: Option<&str>) {
-    if owner.is_null() {
-        return;
-    }
-    let btn = unsafe { GetDlgItem(owner, IDC_BTN_CHECK_UPDATE as i32) };
-    if !btn.is_null() {
-        write_window_text(btn, button_label);
-        unsafe {
-            EnableWindow(btn, if busy { 0 } else { 1 });
-            InvalidateRect(btn, ptr::null(), 0);
-        }
-    }
-    let lbl = unsafe { GetDlgItem(owner, IDC_LBL_FOOTER_VER as i32) };
-    if !lbl.is_null() {
-        let text = footer_suffix.map_or_else(
-            || concat!("Phiên bản ", env!("CARGO_PKG_VERSION")).to_string(),
-            str::to_string,
-        );
-        write_window_text(lbl, &text);
-    }
-    unsafe {
-        InvalidateRect(owner, ptr::null(), 0);
-    }
+    let label = if busy { button_label } else { crate::settings::model::CHECK_UPDATE_LABEL };
+    crate::settings::set_update_ui(owner, busy, label, footer_suffix.unwrap_or_default());
 }
 
 pub fn check_for_updates_async(main_hwnd: HWND, silent: bool) {

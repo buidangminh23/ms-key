@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use mskey_core::{Charset, Config, InputMethod, Mechanism, trace, trace_event};
 
 use crate::config_store::{
-    NEVER_READ, config_dir, current_exe_path, effective_config_mtime_nanos, load_config_and_mtime,
-    read_saved_config, resolve_ibus_address, save_change, save_last_esc_word,
+    NEVER_READ, config_dir, config_file_path, current_exe_path, effective_config_mtime_nanos,
+    load_config_and_mtime, read_saved_config, resolve_ibus_address, save_change, save_last_esc_word,
+    unreadable_config_notice,
 };
 use crate::gio_ffi::{
     G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
@@ -35,8 +36,9 @@ use crate::ibus_variant::{
 };
 use crate::keyval::{IBUS_RELEASE_MASK, KEY_ESCAPE};
 use crate::linux_extra::{
-    apply_clipboard_paste_linux, detect_active_app, ensure_gtk_init,
-    hide_linux_caret_hud, is_terminal_app, is_us_keyboard_layout, read_clipboard_text,
+    apply_clipboard_paste_linux, clipboard_replace_refusal, detect_active_app, ensure_gtk_init,
+    hide_linux_caret_hud, is_terminal_app, is_us_keyboard_layout, is_wayland_session,
+    notify_in_background, read_clipboard_text,
     show_linux_caret_hud, show_linux_switch_osd, trigger_copy_keystroke, try_clipboard_paste_linux,
     write_clipboard_text,
 };
@@ -148,6 +150,14 @@ fn serve_trace_request() {
     }
 }
 
+fn load_start_config() -> (Config, u128) {
+    let (config, seen_mtime) = load_config_and_mtime();
+    if let Some(notice) = unreadable_config_notice(&config_file_path()) {
+        notify_in_background(notice);
+    }
+    (config, seen_mtime)
+}
+
 pub fn run_ibus_service() -> i32 {
     let Some(addr) = resolve_ibus_address() else {
         eprintln!("mskey-linux: cannot locate active IBus address");
@@ -186,7 +196,7 @@ pub fn run_ibus_service() -> i32 {
     let e_iface = unsafe { g_dbus_node_info_lookup_interface(e_node, e_name.as_ptr()) };
 
     sync_trace_marker();
-    let (config, initial_mtime) = load_config_and_mtime();
+    let (config, initial_mtime) = load_start_config();
     let mut session = IbusSession::new(config);
     session.set_us_layout(is_us_keyboard_layout());
     DAEMON.with(|d| {
@@ -386,10 +396,6 @@ unsafe extern "C" fn engine_method_call(
         next.run();
     }
     CALL_RUNNING.with(|running| running.set(false));
-}
-
-fn is_wayland_session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 fn read_daemon_clipboard() -> Option<String> {
@@ -737,6 +743,12 @@ unsafe extern "C" fn begin_selection_copy(_: *mut c_void) -> c_int {
         SELECTION_BUSY.with(|busy| busy.set(false));
         return 0;
     };
+    if let Some(reason) = clipboard_replace_refusal() {
+        trace_event!("key", "convert-selection -> clipboard kept");
+        notify_in_background(reason.to_string());
+        SELECTION_BUSY.with(|busy| busy.set(false));
+        return 0;
+    }
     job.original = read_daemon_clipboard();
     let marked = job.original.is_some()
         && write_clipboard_text(SELECTION_SENTINEL)
@@ -870,5 +882,149 @@ fn apply_dbus_op(conn: *mut GDBusConnection, path: &str, op: IbusOp) {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    const SANDBOX: &str = "MSKEY_TEST_DAEMON_SANDBOX";
+
+    fn wait_for_text(path: &Path) -> String {
+        for _ in 0..200 {
+            match fs::read_to_string(path) {
+                Ok(text) if text.ends_with('\n') => return text,
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        panic!("{} was never written", path.display());
+    }
+
+    fn start_copy() -> bool {
+        schedule_selection_convert("/engine/1");
+        assert!(SELECTION_BUSY.get());
+        unsafe { begin_selection_copy(ptr::null_mut()) };
+        SELECTION_BUSY.get()
+    }
+
+    fn check_daemon_with_fake_tools(dir: &Path) {
+        let (notice, calls) = (dir.join("notice"), dir.join("calls"));
+        let config_path = config_file_path();
+        assert!(config_path.starts_with(dir));
+        fs::create_dir_all(&config_path).unwrap();
+        let (config, last_mtime) = load_start_config();
+        assert_eq!(config, Config::default());
+        assert_eq!(last_mtime, NEVER_READ);
+        assert!(wait_for_text(&notice).contains(&config_path.display().to_string()));
+        fs::remove_file(&notice).unwrap();
+
+        let mut session = IbusSession::new(config);
+        let mut contexts = ContextTable::default();
+        contexts.activate("/engine/1", &mut session);
+        let mut state = DaemonState {
+            conn: ptr::null_mut(),
+            engine_iface: ptr::null_mut(),
+            engine_seq: 1,
+            contexts,
+            focus_serial: 0,
+            session,
+            last_mtime,
+        };
+        assert!(!state.save_change(|c| c.vietnamese_enabled = false).vietnamese_enabled);
+        assert_eq!(state.last_mtime, NEVER_READ);
+        assert!(config_path.is_dir());
+        fs::remove_dir(&config_path).unwrap();
+        fs::write(&config_path, "{\"charset\":").unwrap();
+        assert_eq!(load_start_config().0, Config::default());
+        let damaged = wait_for_text(&notice);
+        assert!(damaged.contains("bị hỏng") && damaged.contains(".unreadable-"), "{damaged}");
+        fs::remove_file(&notice).unwrap();
+        fs::remove_file(&config_path).unwrap();
+        load_start_config();
+
+        DAEMON.set(Some(state));
+        let (clip, image) = (dir.join("clipboard"), dir.join("image"));
+        fs::write(&clip, "ảnh").unwrap();
+        fs::write(&image, "").unwrap();
+        assert!(!start_copy());
+        assert!(wait_for_text(&notice).contains("không phải văn bản"));
+        assert!(!calls.exists());
+        assert_eq!(fs::read_to_string(&clip).unwrap(), "ảnh");
+
+        fs::remove_file(&notice).unwrap();
+        fs::write(&image, "text/plain\n").unwrap();
+        assert!(!start_copy());
+        assert!(wait_for_text(&notice).contains("ô bảng tính"));
+        assert!(!calls.exists());
+
+        fs::remove_file(&image).unwrap();
+        fs::write(&clip, "chữ").unwrap();
+        assert!(start_copy());
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "wl-copy\nwtype\n");
+    }
+
+    #[test]
+    fn x11_without_a_gtk_display_refuses_before_touching_the_clipboard() {
+        const NO_DISPLAY: &str = "MSKEY_TEST_NO_GTK_DISPLAY";
+        if std::env::var_os(NO_DISPLAY).is_some() {
+            assert!(!ensure_gtk_init());
+            assert!(!apply_clipboard_paste_linux("chữ", false, 0));
+            assert!(clipboard_replace_refusal().is_some_and(|text| text.contains("Không đọc được clipboard")));
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["x11_without_a_gtk_display_refuses_before_touching_the_clipboard", "--nocapture"])
+            .env(NO_DISPLAY, "1")
+            .env("GDK_BACKEND", "x11")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    #[test]
+    fn an_unreadable_config_and_a_copied_picture_are_kept_and_reported() {
+        if let Some(dir) = std::env::var_os(SANDBOX) {
+            check_daemon_with_fake_tools(Path::new(&dir));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mskey-daemon-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let paste = "if [ \"$1\" = --list-types ]; then\n\
+                     [ -e \"$DIR/image\" ] && cat \"$DIR/image\" && echo image/png && exit 0\n\
+                     echo text/plain; exit 0\nfi\ncat \"$DIR/clipboard\"\n";
+        for (tool, body) in [
+            ("wl-paste", paste),
+            ("wl-copy", "echo wl-copy >> \"$DIR/calls\"; cat > \"$DIR/clipboard\"\n"),
+            ("wtype", "echo wtype >> \"$DIR/calls\"\n"),
+            ("xdotool", "echo xdotool >> \"$DIR/calls\"\n"),
+            ("notify-send", "echo \"$*\" >> \"$DIR/notice\"\n"),
+        ] {
+            let path = dir.join(tool);
+            fs::write(&path, format!("#!/bin/sh\nDIR='{}'\n{body}", dir.display())).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["an_unreadable_config_and_a_copied_picture_are_kept_and_reported", "--nocapture"])
+            .env(SANDBOX, &dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("WAYLAND_DISPLAY", "mskey-test-no-such-display")
+            .env_remove("DISPLAY")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
     }
 }

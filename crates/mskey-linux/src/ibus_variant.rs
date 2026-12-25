@@ -194,7 +194,7 @@ pub fn register_panel_properties(conn: *mut GDBusConnection, path: &str, cfg: &C
             build_property("Charset.Vni", 2, "Bảng mã: VNI Windows", "", cfg.charset == Charset::VniWindows, build_prop_list(&[])),
             build_property("Charset.Comp", 2, "Bảng mã: Unicode tổ hợp", "", cfg.charset == Charset::UnicodeComposite, build_prop_list(&[])),
             build_property("Sep2", 4, "", "", false, build_prop_list(&[])),
-            build_property("Mech.Preedit", 2, "Cơ chế: Preedit (Wayland/GTK)", "", cfg.mechanism == Mechanism::KeyboardHook, build_prop_list(&[])),
+            build_property("Mech.Preedit", 2, "Cơ chế: Preedit (Wayland)", "", cfg.mechanism == Mechanism::KeyboardHook, build_prop_list(&[])),
             build_property("Mech.Direct", 2, "Cơ chế: Tương thích trực tiếp", "", cfg.mechanism == Mechanism::CompatibleHook, build_prop_list(&[])),
             build_property("Sep3", 4, "", "", false, build_prop_list(&[])),
             build_property("OpenConvert", 0, "Chuyển mã Clipboard...", "", false, build_prop_list(&[])),

@@ -3,39 +3,30 @@ use std::ptr;
 use mskey_core::HotkeyCombo;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HBRUSH, HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    GetMonitorInfoW, HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RedrawWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX,
-};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_OWNERDRAW, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING, CB_GETCURSEL,
-    CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETITEMHEIGHT, CreateWindowExW,
-    DLGC_BUTTON, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, GW_OWNER, GetDlgCtrlID,
-    GetLastActivePopup, GetMessageW, GetNextDlgTabItem, GetWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDCANCEL, IDOK, IsChild, IsDialogMessageW, IsIconic, IsWindow,
-    IsWindowVisible, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, WINDOWPOS, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_NCDESTROY, WM_SETFONT, WM_SHOWWINDOW,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    BN_CLICKED, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateWindowExW,
+    DLGC_BUTTON, DispatchMessageW, GW_OWNER, GetDlgCtrlID, GetLastActivePopup, GetMessageW, GetNextDlgTabItem,
+    GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsChild,
+    IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, WINDOWPOS, WM_CLOSE, WM_COMMAND, WM_GETDLGCODE, WM_NCDESTROY, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
+pub use crate::dialog_kit::{handle_ctl_color, make_combo, make_edit, set_cue_banner};
 use crate::platform::to_wide;
 use crate::state::with_state;
-use crate::theme::{
-    ThemePalette, apply_combo_theme, apply_dwm_dark_titlebar, accent_ink, arrow_cursor, draw_item_focus, draw_owner_button, fill_solid,
-    palette_for,
-};
+use crate::theme::{ThemePalette, apply_dwm_dark_titlebar, arrow_cursor, palette_for};
 
 pub fn scale_px(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
@@ -71,7 +62,7 @@ pub fn register_tool_class(
     }
 }
 
-const MODAL_STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+const MODAL_STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 const MODAL_EX_STYLE: u32 = WS_EX_DLGMODALFRAME;
 
 fn modal_frame_size(client_w: i32, client_h: i32, dpi: i32) -> (i32, i32) {
@@ -127,12 +118,23 @@ pub fn repaint(hwnd: HWND) {
     }
 }
 
-pub fn repaint_open_dialogs(owner: HWND) {
+fn for_each_open_dialog(owner: HWND, mut visit: impl FnMut(HWND)) {
     let mut dialog = unsafe { GetLastActivePopup(owner) };
     while !dialog.is_null() && dialog != owner {
-        repaint(dialog);
+        visit(dialog);
         dialog = unsafe { GetWindow(dialog, GW_OWNER) };
     }
+}
+
+pub fn repaint_open_dialogs(owner: HWND) {
+    for_each_open_dialog(owner, repaint);
+}
+
+pub fn retheme_open_dialogs(owner: HWND) {
+    for_each_open_dialog(owner, |dialog| {
+        unsafe { SendMessageW(dialog, WM_SETTINGCHANGE, 0, 0) };
+        repaint(dialog);
+    });
 }
 
 pub fn create_modal_window(
@@ -350,70 +352,6 @@ pub fn make_owner_button(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn make_combo(
-    parent: HWND,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: usize,
-    items: &[&str],
-    selected: usize,
-    font: HFONT,
-    dpi: i32,
-) -> HWND {
-    let style = ((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32)
-        | WS_TABSTOP
-        | WS_VSCROLL;
-    let hw = make_child(parent, "COMBOBOX", "", style, x, y, w, 220, id, font, dpi);
-    let ih = scale_px(h - 6, dpi).max(18);
-    unsafe {
-        SendMessageW(hw, CB_SETITEMHEIGHT, -1i32 as usize, ih as LPARAM);
-        SendMessageW(hw, CB_SETITEMHEIGHT, 0, scale_px(h, dpi) as LPARAM);
-        for item in items {
-            let w_item = to_wide(item);
-            SendMessageW(hw, CB_ADDSTRING, 0, w_item.as_ptr() as LPARAM);
-        }
-        SendMessageW(hw, CB_SETCURSEL, selected, 0);
-    }
-    apply_combo_theme(hw, current_palette().dark);
-    hw
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn make_edit(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: usize,
-    multiline: bool,
-    font: HFONT,
-    dpi: i32,
-) -> HWND {
-    let extra = if multiline {
-        (ES_MULTILINE as u32) | (ES_WANTRETURN as u32) | WS_VSCROLL
-    } else {
-        ES_AUTOHSCROLL as u32
-    };
-    make_child(
-        parent,
-        "EDIT",
-        text,
-        WS_BORDER | WS_TABSTOP | extra,
-        x,
-        y,
-        w,
-        h,
-        id,
-        font,
-        dpi,
-    )
-}
-
 pub fn read_window_text(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
@@ -428,13 +366,6 @@ pub fn write_window_text(hwnd: HWND, text: &str) {
     let w = to_wide(text);
     unsafe {
         SetWindowTextW(hwnd, w.as_ptr());
-    }
-}
-
-pub fn set_cue_banner(hwnd: HWND, text: &str) {
-    let w = to_wide(text);
-    unsafe {
-        SendMessageW(hwnd, 0x1501, 1, w.as_ptr() as LPARAM);
     }
 }
 
@@ -454,89 +385,6 @@ pub fn reset_combo_items<S: AsRef<str>>(hwnd: HWND, items: &[S], selected: usize
 pub fn combo_index(hwnd: HWND) -> usize {
     let idx = unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) };
     idx.max(0) as usize
-}
-
-pub fn handle_ctl_color(
-    msg: u32,
-    hdc: windows_sys::Win32::Graphics::Gdi::HDC,
-    pal: ThemePalette,
-    bg_brush: HBRUSH,
-    input_brush: HBRUSH,
-) -> LRESULT {
-    let (fg, bg, br) = match msg {
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (pal.text, pal.input_bg, input_brush),
-        WM_CTLCOLORSTATIC => (pal.text, pal.card_bg, bg_brush),
-        _ => (pal.text, pal.window_bg, bg_brush),
-    };
-    unsafe {
-        SetTextColor(hdc, fg);
-        SetBkColor(hdc, bg);
-    }
-    br as LRESULT
-}
-
-pub fn handle_draw_combo_or_btn(
-    lparam: LPARAM,
-    primary_ids: &[u32],
-    pal: ThemePalette,
-    font: HFONT,
-) -> Option<LRESULT> {
-    if lparam == 0 {
-        return None;
-    }
-    let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
-    if dis.CtlType == ODT_BUTTON {
-        let txt = read_window_text(dis.hwndItem);
-        let primary = primary_ids.contains(&dis.CtlID);
-        draw_owner_button(dis, &txt, primary, pal, font, window_dpi(dis.hwndItem));
-        return Some(1);
-    }
-    if dis.CtlType == ODT_COMBOBOX {
-        let in_edit = (dis.itemState & 0x1000) != 0;
-        let selected = !in_edit && (dis.itemState & ODS_SELECTED) != 0;
-        let fill = if selected { pal.accent } else { pal.input_bg };
-        let fg = if selected { accent_ink(pal) } else { pal.text };
-        fill_solid(dis.hDC, &dis.rcItem, fill);
-        if dis.itemID != u32::MAX {
-            let len = unsafe { SendMessageW(dis.hwndItem, CB_GETLBTEXTLEN, dis.itemID as usize, 0) };
-            if len < 0 {
-                return Some(1);
-            }
-            let mut buf = vec![0u16; len as usize + 1];
-            let len = unsafe {
-                SendMessageW(
-                    dis.hwndItem,
-                    CB_GETLBTEXT,
-                    dis.itemID as usize,
-                    buf.as_mut_ptr() as LPARAM,
-                )
-            };
-            if len > 0 {
-                let s = String::from_utf16_lossy(&buf[..len as usize]);
-                let mut tx = dis.rcItem;
-                let dpi = window_dpi(dis.hwndItem);
-                tx.left += scale_px(8, dpi);
-                tx.right -= scale_px(4, dpi);
-                unsafe {
-                    let old_font = windows_sys::Win32::Graphics::Gdi::SelectObject(dis.hDC, font);
-                    SetBkMode(dis.hDC, TRANSPARENT as i32);
-                    SetTextColor(dis.hDC, fg);
-                    let mut w = to_wide(&s);
-                    windows_sys::Win32::Graphics::Gdi::DrawTextW(
-                        dis.hDC,
-                        w.as_mut_ptr(),
-                        -1,
-                        &mut tx,
-                        0x8824,
-                    );
-                    windows_sys::Win32::Graphics::Gdi::SelectObject(dis.hDC, old_font);
-                }
-            }
-        }
-        draw_item_focus(dis, window_dpi(dis.hwndItem));
-        return Some(1);
-    }
-    None
 }
 
 pub fn format_hotkey(c: HotkeyCombo) -> String {
@@ -562,7 +410,7 @@ pub fn format_hotkey(c: HotkeyCombo) -> String {
         0x20 => "Space".into(),
         k => format!("VK_{k:02X}"),
     });
-    parts.join(" + ")
+    parts.join(crate::dialog_kit::KEY_JOIN)
 }
 
 #[cfg(test)]
@@ -572,13 +420,14 @@ pub(crate) mod tests {
     use mskey_core::{Config, ThemeMode};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DT_CALCRECT, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, GetObjectW, GetUpdateRect,
-        LOGBRUSH, SelectObject, ValidateRect,
+        HBRUSH, LOGBRUSH, SelectObject, ValidateRect,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC;
     use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, VK_ESCAPE, VK_RETURN};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, DestroyWindow, PostMessageW, SW_MINIMIZE, SW_RESTORE,
-        GetClassInfoExW, WM_APP, WM_KEYDOWN, WM_SETTINGCHANGE, WS_OVERLAPPEDWINDOW,
+        GetClassInfoExW, WM_APP, WM_KEYDOWN, WS_OVERLAPPEDWINDOW,
     };
 
     use super::*;
@@ -757,7 +606,7 @@ pub(crate) mod tests {
             let modal = window(name, MODAL_STYLE, owner);
             let none: HFONT = ptr::null_mut();
             let edit = make_edit(modal, "", 0, 0, 80, 24, ID_EDIT, multiline, none, 96);
-            let button = make_owner_button(modal, "Hủy", 0, 40, 80, 24, ID_BUTTON, none, 96);
+            let button = make_owner_button(modal, "Huỷ", 0, 40, 80, 24, ID_BUTTON, none, 96);
             assert!([bystander, owner, modal, edit, button].iter().all(|hwnd| !hwnd.is_null()));
             let target = if focus == ID_EDIT { edit } else { button };
             unsafe { PostMessageW(target, WM_KEYDOWN, key as WPARAM, 0) };

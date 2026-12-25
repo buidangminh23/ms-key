@@ -1,11 +1,12 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use mskey_core::Config;
+use mskey_core::{Config, ConfigLock};
 
 pub fn config_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
@@ -36,20 +37,21 @@ pub fn resolve_sync_config_path(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
+fn set_aside_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!(
+        "{}.unreadable-{}.bak",
+        path.to_string_lossy(),
+        file_mtime_nanos(path) / 1_000_000_000
+    ))
+}
+
 fn read_config_or_set_aside(path: &Path) -> io::Result<Option<Config>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+    let Some(bytes) = read_unless_missing(path)? else {
+        return Ok(None);
     };
     let loaded = Config::load_json(&String::from_utf8_lossy(&bytes));
     if !bytes.is_empty() && !matches!(loaded, Some((_, false))) {
-        let copy = format!(
-            "{}.unreadable-{}.bak",
-            path.to_string_lossy(),
-            file_mtime_nanos(path) / 1_000_000_000
-        );
-        let _ = fs::write(copy, &bytes);
+        let _ = fs::write(set_aside_path(path), &bytes);
     }
     Ok(loaded.map(|(config, _)| config))
 }
@@ -127,6 +129,11 @@ pub fn load_readable_config() -> Option<Config> {
 
 fn load_with_sync(primary: &Path, primary_cfg: Option<Config>) -> Config {
     let cfg = primary_cfg.unwrap_or_default();
+    if resolve_sync_config_path(&cfg.sync_config_path).is_none() {
+        return cfg;
+    }
+    let _lock = ConfigLock::acquire(primary);
+    let cfg = read_config_or_set_aside(primary).ok().flatten().unwrap_or(cfg);
     let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path) else {
         return cfg;
     };
@@ -196,19 +203,71 @@ fn report_sync_failure(path: &Path, err: &io::Error) {
     eprintln!("mskey-linux: cannot sync {}: {err}", path.display());
 }
 
-pub fn save_config_at(primary: &Path, cfg: &Config) {
-    if let Ok(json) = cfg.to_json_pretty() {
-        let previous_local = fs::read_to_string(primary).ok();
-        let written = write_atomic(primary, &json, false);
-        let is_stored = written.is_ok();
-        report_write(primary, written);
-        if is_stored
-            && let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
-            && let Err(err) = cfg.push_to_sync_file(primary, previous_local.as_deref(), &sync_path)
-        {
-            report_sync_failure(&sync_path, &err);
-        }
+fn read_unless_missing(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
+}
+
+pub fn unreadable_config_notice(primary: &Path) -> Option<String> {
+    let Ok(stored) = read_unless_missing(primary) else {
+        return Some(format!(
+            "Không đọc được tệp cấu hình {}. MS Key đang dùng cài đặt mặc định và sẽ không ghi đè tệp này. Hãy kiểm tra quyền truy cập của tệp.",
+            primary.display()
+        ));
+    };
+    let bytes = stored.filter(|bytes| !bytes.is_empty())?;
+    if Config::load_json(&String::from_utf8_lossy(&bytes)).is_some() {
+        return None;
+    }
+    let mut notice = format!(
+        "Tệp cấu hình {} bị hỏng nên MS Key đang dùng cài đặt mặc định.",
+        primary.display()
+    );
+    let copy = set_aside_path(primary);
+    if copy.is_file() {
+        notice.push_str(&format!(" Bản sao của tệp cũ được giữ tại {}.", copy.display()));
+    }
+    Some(notice)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveOutcome {
+    Stored,
+    Unread,
+    Unwritten,
+}
+
+pub fn save_config_at(primary: &Path, cfg: &Config) -> bool {
+    store_config_at(primary, cfg) == SaveOutcome::Stored
+}
+
+fn store_config_at(primary: &Path, cfg: &Config) -> SaveOutcome {
+    let _lock = ConfigLock::acquire(primary);
+    let previous_local = match read_unless_missing(primary) {
+        Ok(bytes) => bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        Err(err) => {
+            report_unreadable(primary, &err);
+            return SaveOutcome::Unread;
+        }
+    };
+    let written = cfg
+        .to_json_pretty()
+        .map_err(io::Error::from)
+        .and_then(|json| write_atomic(primary, &json, false));
+    let is_stored = written.is_ok();
+    report_write(primary, written);
+    if !is_stored {
+        return SaveOutcome::Unwritten;
+    }
+    if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
+        && let Err(err) = cfg.push_to_sync_file(primary, previous_local.as_deref(), &sync_path)
+    {
+        report_sync_failure(&sync_path, &err);
+    }
+    SaveOutcome::Stored
 }
 
 pub fn save_config(cfg: &Config) {
@@ -219,6 +278,7 @@ pub fn save_config(cfg: &Config) {
 pub struct SavedChange {
     pub config: Config,
     pub seen_mtime: u128,
+    pub is_stored: bool,
 }
 
 pub fn save_change_at(
@@ -227,18 +287,19 @@ pub fn save_change_at(
     in_memory: &Config,
     change: impl Fn(&mut Config),
 ) -> SavedChange {
+    let _lock = ConfigLock::acquire(primary);
     let is_current =
         seen_mtime != NEVER_READ && effective_mtime_at(primary, in_memory) == seen_mtime;
     let saved = if is_current { Ok(None) } else { read_saved_config_at(primary) };
     let unread = saved.as_ref().err().map(|err| report_unreadable(primary, err)).is_some();
     let mut config = saved.ok().flatten().unwrap_or_else(|| in_memory.clone());
     change(&mut config);
-    if unread {
-        return SavedChange { config, seen_mtime: NEVER_READ };
-    }
-    save_config_at(primary, &config);
-    let seen_mtime = effective_mtime_at(primary, &config);
-    SavedChange { config, seen_mtime }
+    let outcome = if unread { SaveOutcome::Unread } else { store_config_at(primary, &config) };
+    let seen_mtime = match outcome {
+        SaveOutcome::Unread => NEVER_READ,
+        SaveOutcome::Stored | SaveOutcome::Unwritten => effective_mtime_at(primary, &config),
+    };
+    SavedChange { config, seen_mtime, is_stored: outcome == SaveOutcome::Stored }
 }
 
 pub fn save_change(
@@ -500,22 +561,45 @@ pub fn parse_ibus_bus_file(contents: &str) -> Option<String> {
     None
 }
 
-pub fn detect_system_dark_mode() -> bool {
-    if let Ok(out) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-        && out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            if s.contains("prefer-dark") {
-                return true;
+pub const SYSTEM_THEME_QUERY_LIMIT: Duration = Duration::from_millis(1500);
+
+pub fn output_within(command: &mut Command, limit: Duration) -> Option<String> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut text = String::new();
+                child.stdout.take()?.read_to_string(&mut text).ok()?;
+                return status.success().then_some(text);
             }
-            if s.contains("prefer-light") || s.contains("default") {
-                return false;
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
-    env::var("GTK_THEME")
-        .map(|t| t.to_ascii_lowercase().contains("dark"))
-        .unwrap_or(false)
+    }
+}
+
+pub fn parse_color_scheme(reply: &str) -> Option<bool> {
+    let reply = reply.to_ascii_lowercase();
+    if reply.contains("prefer-dark") {
+        Some(true)
+    } else if reply.contains("prefer-light") || reply.contains("default") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn detect_system_dark_mode() -> bool {
+    let mut query = Command::new("gsettings");
+    query.args(["get", "org.gnome.desktop.interface", "color-scheme"]);
+    output_within(&mut query, SYSTEM_THEME_QUERY_LIMIT)
+        .and_then(|reply| parse_color_scheme(&reply))
+        .unwrap_or_else(|| env::var("GTK_THEME").map(|t| t.to_ascii_lowercase().contains("dark")).unwrap_or(false))
 }
 
 pub fn parse_x11_wm_class(raw: &str) -> Option<String> {
@@ -585,6 +669,23 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn the_system_theme_reply_is_read_and_a_hung_query_is_cut_off() {
+        assert_eq!(parse_color_scheme("'prefer-dark'\n"), Some(true));
+        assert_eq!(parse_color_scheme("'default'\n"), Some(false));
+        assert_eq!(parse_color_scheme("'prefer-light'"), Some(false));
+        assert_eq!(parse_color_scheme(""), None);
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo \"'prefer-dark'\""]);
+        assert_eq!(output_within(&mut quick, Duration::from_secs(5)).as_deref(), Some("'prefer-dark'\n"));
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        assert_eq!(output_within(&mut hung, Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(5), "the hung query was waited for");
+        assert_eq!(output_within(&mut Command::new("mskey-no-such-tool"), Duration::from_secs(1)), None);
+    }
 
     #[test]
     fn the_saved_escape_word_is_private_even_over_an_older_file() {

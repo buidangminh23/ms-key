@@ -264,7 +264,7 @@ fn is_safe_clipboard_format(fmt: u32) -> bool {
         && !(0x0200..=0x03FF).contains(&fmt)
 }
 
-const CLIPBOARD_PASTE_SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
+const CLIPBOARD_PASTE_SNAPSHOT_LIMIT: usize = 1024 * 1024;
 const CLIPBOARD_BACKUP_LIMIT: usize = 256 * 1024 * 1024;
 
 fn snapshot_current_clipboard_locked(limit: usize, all_or_nothing: bool) -> Option<ClipboardSnapshot> {
@@ -779,7 +779,7 @@ mod tests {
         assert!(matches!(return_clipboard(generation), LoanStep::Done));
         assert_eq!(clipboard_text_on_screen().as_deref(), Some("mới chép"));
 
-        let too_long = vec![0x0061; CLIPBOARD_PASTE_SNAPSHOT_LIMIT / 2 + 1];
+        let too_long = vec![0x0061; 1024 * 1024 / 2 + 1];
         put_raw_text(&too_long);
         assert!(!clipboard_loan(1).unwrap().refuses_current_content());
         assert!(!write_clipboard_for_paste_with_restore("ả"));

@@ -2,10 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-const RUNNING_APP_WARNING: &str = "MS Key is running: these macros are saved but become active only after MS Key restarts. MS Key 0.2.24 and older can also erase them on the next setting change, so quit it and run this command again if you use one of those versions";
+const RUNNING_APP_WARNING: &str = "MS Key is running: this macro change is saved but becomes active only after MS Key restarts. MS Key 0.2.24 and older can also undo it on the next setting change, so quit it and run this command again if you use one of those versions";
 
 #[cfg(not(windows))]
-const RUNNING_APP_WARNING: &str = "MS Key is running and keeps its settings in memory: these macros are not active yet, and the next setting changed in the app can erase them. Quit MS Key, run this command again, then start MS Key";
+const RUNNING_APP_WARNING: &str = "MS Key is running and keeps its settings in memory: this macro change is not active yet, and the next setting changed in the app can undo it. Quit MS Key, run this command again, then start MS Key";
 
 pub fn running_app_warning(config_path: &Path) -> Option<&'static str> {
     stale_config_warning(config_path, app_config_path().as_deref(), app_is_running)
