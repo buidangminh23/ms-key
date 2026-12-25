@@ -576,6 +576,9 @@ public enum MSKeyMainRunner {
             print(RustEngine.defaultConfigJSON())
             return
         }
+        if let index = args.firstIndex(of: "--render-settings"), index + 1 < args.count {
+            exit(SettingsSnapshot.run(into: URL(fileURLWithPath: args[index + 1], isDirectory: true)))
+        }
         if let idx = args.firstIndex(of: "--verify-smoke") {
             let outPath = idx + 1 < args.count ? args[idx + 1] : "/tmp/mskey-mac-smoke.txt"
             let engine = RustEngine()
