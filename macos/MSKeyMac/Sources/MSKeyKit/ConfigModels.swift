@@ -725,110 +725,125 @@ public enum MacConfigStore {
     }
 
     public static func load(from primaryFile: URL) -> MSKeyConfig {
-        let localCfg: MSKeyConfig
-        let localExists: Bool
-        let localData = try? Data(contentsOf: primaryFile)
-        if let localData, let cfg = try? JSONDecoder().decode(MSKeyConfig.self, from: localData) {
-            localCfg = cfg
-            localExists = true
-        } else if let localData, !localData.isEmpty {
-            setAside(localData, of: primaryFile)
-            let recovered = RustEngine.loadConfig(String(decoding: localData, as: UTF8.self))
-            localCfg = recovered ?? MSKeyConfig()
-            localExists = recovered != nil
-        } else {
-            localCfg = MSKeyConfig()
-            localExists = false
+        guard let data = try? Data(contentsOf: primaryFile), !data.isEmpty else { return MSKeyConfig() }
+        let text = storedText(data)
+        if RustEngine.decodeConfig(text) == nil {
+            setAside(data, of: primaryFile)
         }
-        if let syncURL = resolveSyncURL(from: localCfg.syncConfigPath),
-           syncURL.standardizedFileURL != primaryFile.standardizedFileURL,
-           let shared = readText(from: syncURL),
-           hasConfigKeys(shared),
-           var syncCfg = RustEngine.loadConfig(shared) {
-            if localExists, let base = pendingSyncBase(of: primaryFile, syncPath: localCfg.syncConfigPath) {
-                guard let text = RustEngine.syncFileUpdate(config: localCfg, previousLocal: base, syncFile: shared),
-                      var merged = RustEngine.loadConfig(text) else { return localCfg }
-                merged.syncConfigPath = localCfg.syncConfigPath
-                syncCfg.syncConfigPath = localCfg.syncConfigPath
-                if writeConfigData(merged, to: primaryFile) == nil {
-                    writeConfigData(syncCfg, to: syncBaseFile(of: primaryFile))
-                }
-                return merged
-            }
-            let localMod = (try? FileManager.default.attributesOfItem(atPath: primaryFile.path)[.modificationDate] as? Date) ?? .distantPast
-            let syncMod = (try? FileManager.default.attributesOfItem(atPath: syncURL.path)[.modificationDate] as? Date) ?? .distantPast
-            if !localExists || syncMod > localMod {
-                syncCfg.syncConfigPath = localCfg.syncConfigPath
-                writeConfigData(syncCfg, to: primaryFile)
-                return syncCfg
-            }
-        }
-        return localCfg
+        guard let local = RustEngine.loadConfig(text) else { return MSKeyConfig() }
+        migrateSyncBase(of: primaryFile, syncPath: local.syncConfigPath)
+        guard let syncURL = usableSyncURL(for: local, storedAt: primaryFile) else { return local }
+        return RustEngine.loadSyncedConfig(at: primaryFile.path, syncPath: syncURL.path) ?? local
     }
 
     @discardableResult
-    public static func save(_ config: MSKeyConfig) -> ConfigSaveFailure? {
-        save(config, to: configFile)
+    public static func save(_ config: MSKeyConfig, lastKnown: MSKeyConfig? = nil) -> ConfigSaveFailure? {
+        save(config, to: configFile, lastKnown: lastKnown)
     }
 
     @discardableResult
-    public static func save(_ config: MSKeyConfig, to primaryFile: URL) -> ConfigSaveFailure? {
-        let previousLocal = (try? Data(contentsOf: primaryFile)).map { String(decoding: $0, as: UTF8.self) }
-        let failure = writeConfigData(config, to: primaryFile)
-        let baseFile = syncBaseFile(of: primaryFile)
-        guard let syncURL = resolveSyncURL(from: config.syncConfigPath),
-              syncURL.standardizedFileURL != primaryFile.standardizedFileURL else {
-            try? FileManager.default.removeItem(at: baseFile)
-            return failure
-        }
-        let pendingBase = pendingSyncBase(of: primaryFile, syncPath: config.syncConfigPath)
-        if pushToSyncFile(config, at: syncURL, base: pendingBase ?? previousLocal) {
-            try? FileManager.default.removeItem(at: baseFile)
-        } else if pendingBase == nil {
-            if let previousLocal, RustEngine.loadConfig(previousLocal)?.syncConfigPath == config.syncConfigPath {
-                try? Data(previousLocal.utf8).write(to: baseFile, options: .atomic)
-            } else {
-                try? FileManager.default.removeItem(at: baseFile)
-            }
-        }
-        return failure
-    }
-
-    private static func pushToSyncFile(_ config: MSKeyConfig, at syncURL: URL, base: String?) -> Bool {
-        var shared: String?
-        if FileManager.default.fileExists(atPath: syncURL.path) {
-            guard let text = readText(from: syncURL) else { return false }
-            shared = text
-        }
-        guard let update = RustEngine.syncFileUpdate(config: config, previousLocal: base, syncFile: shared) else {
-            return false
-        }
+    public static func save(
+        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig? = nil
+    ) -> ConfigSaveFailure? {
         do {
             try FileManager.default.createDirectory(
-                at: syncURL.deletingLastPathComponent(), withIntermediateDirectories: true
+                at: primaryFile.deletingLastPathComponent(), withIntermediateDirectories: true
             )
-            try Data(update.utf8).write(to: syncURL, options: .atomic)
-            return true
         } catch {
-            return false
+            return ConfigSaveFailure(path: primaryFile.path, reason: error.localizedDescription)
         }
+        var next = config
+        if let data = try? Data(contentsOf: primaryFile), !data.isEmpty {
+            let text = storedText(data)
+            if RustEngine.decodeConfig(text) == nil {
+                setAside(data, of: primaryFile)
+            }
+            if let lastKnown, let stored = RustEngine.loadConfig(text) {
+                next = keepOutsideEdits(in: config, lastKnown: lastKnown, stored: stored, storedText: text)
+            }
+        }
+        migrateSyncBase(of: primaryFile, syncPath: next.syncConfigPath)
+        let syncURL = usableSyncURL(for: next, storedAt: primaryFile)
+        if RustEngine.saveSyncedConfig(next, at: primaryFile.path, syncPath: syncURL?.path) {
+            return nil
+        }
+        return writeConfigData(next, to: primaryFile)
+    }
+
+    private static func keepOutsideEdits(
+        in config: MSKeyConfig, lastKnown: MSKeyConfig, stored: MSKeyConfig, storedText: String
+    ) -> MSKeyConfig {
+        guard stored != lastKnown else { return config }
+        var ours = config
+        ours.custom_keymap = config.custom_keymap.normalized()
+        var base = lastKnown
+        base.syncConfigPath = config.syncConfigPath
+        guard let previous = RustEngine.encodeConfig(base),
+              let update = RustEngine.syncFileUpdate(config: ours, previousLocal: previous, syncFile: storedText),
+              var merged = RustEngine.loadConfig(update) else { return config }
+        if lastKnown.syncConfigPath == config.syncConfigPath {
+            merged.syncConfigPath = stored.syncConfigPath
+        }
+        return merged
+    }
+
+    private static func storedText(_ data: Data) -> String {
+        decodeText(data) ?? String(decoding: data, as: UTF8.self)
+    }
+
+    private static func usableSyncURL(for config: MSKeyConfig, storedAt primaryFile: URL) -> URL? {
+        guard let syncURL = resolveSyncURL(from: config.syncConfigPath)?.absoluteURL,
+              syncURL.resolvingSymlinksInPath().standardizedFileURL
+                  != primaryFile.resolvingSymlinksInPath().standardizedFileURL else { return nil }
+        guard let data = try? Data(contentsOf: syncURL), let text = decodeText(data) else { return syncURL }
+        if jsonObject(text) != nil, !hasConfigKeys(text) { return nil }
+        if String(data: data, encoding: .utf8) == nil {
+            rewriteAsUTF8(text, at: syncURL)
+        }
+        return syncURL
+    }
+
+    private static func rewriteAsUTF8(_ text: String, at url: URL) {
+        let modified = try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]
+        guard (try? Data(text.utf8).write(to: url, options: .atomic)) != nil, let modified else { return }
+        try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
     }
 
     static func syncBaseFile(of primaryFile: URL) -> URL {
+        primaryFile.deletingPathExtension().appendingPathExtension("synced.json")
+    }
+
+    static func legacySyncBaseFile(of primaryFile: URL) -> URL {
         primaryFile.deletingLastPathComponent().appendingPathComponent("\(primaryFile.lastPathComponent).sync-base")
     }
 
-    private static func pendingSyncBase(of primaryFile: URL, syncPath: String) -> String? {
-        guard let data = try? Data(contentsOf: syncBaseFile(of: primaryFile)) else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-        return RustEngine.loadConfig(text)?.syncConfigPath == syncPath ? text : nil
+    private static func migrateSyncBase(of primaryFile: URL, syncPath: String) {
+        let legacy = legacySyncBaseFile(of: primaryFile)
+        guard let data = try? Data(contentsOf: legacy) else { return }
+        let target = syncBaseFile(of: primaryFile)
+        if !FileManager.default.fileExists(atPath: target.path),
+           let base = RustEngine.loadConfig(storedText(data)),
+           base.syncConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)
+               == syncPath.trimmingCharacters(in: .whitespacesAndNewlines),
+           var object = RustEngine.encodeConfig(base).flatMap(jsonObject) {
+            object["unconfirmed_base"] = true
+            guard let body = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+                  (try? body.write(to: target, options: .atomic)) != nil else { return }
+        }
+        try? FileManager.default.removeItem(at: legacy)
+    }
+
+    private static func jsonObject(_ text: String) -> [String: Any]? {
+        let body = strippingByteOrderMark(text)
+        return try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any]
+    }
+
+    private static func strippingByteOrderMark(_ text: String) -> String {
+        text.unicodeScalars.first == "\u{FEFF}" ? String(String.UnicodeScalarView(text.unicodeScalars.dropFirst())) : text
     }
 
     static func hasConfigKeys(_ text: String) -> Bool {
-        let body = text.hasPrefix("\u{FEFF}") ? String(text.unicodeScalars.dropFirst()) : text
-        guard let object = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] else {
-            return false
-        }
+        guard let object = jsonObject(text) else { return false }
         return identifyingKeys.contains { object[$0] != nil }
     }
 
@@ -890,9 +905,15 @@ public enum MacConfigStore {
     }
 
     private static func setAside(_ data: Data, of file: URL) {
+        let directory = file.deletingLastPathComponent()
+        let prefix = "\(file.lastPathComponent).unreadable-"
+        let copies = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        guard !copies.contains(where: {
+            $0.lastPathComponent.hasPrefix(prefix) && (try? Data(contentsOf: $0)) == data
+        }) else { return }
         let stamp = Int(Date().timeIntervalSince1970)
-        let copy = file.deletingLastPathComponent()
-            .appendingPathComponent("\(file.lastPathComponent).unreadable-\(stamp).bak")
+        let copy = directory
+            .appendingPathComponent("\(prefix)\(stamp).bak")
         try? data.write(to: copy, options: .atomic)
     }
 
@@ -925,7 +946,7 @@ public enum MacConfigStore {
     public static func parseUserDictText(_ content: String) -> [String] {
         var seen = Set<String>()
         var words: [String] = []
-        for rawLine in content.components(separatedBy: .newlines) {
+        for rawLine in strippingByteOrderMark(content).components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") {
                 continue
@@ -967,7 +988,7 @@ public enum MacConfigStore {
     private static func readImport(from url: URL) -> Result<MSKeyConfig, ConfigImportFailure> {
         guard let text = readText(from: url) else { return .failure(.unreadable) }
         guard hasConfigKeys(text),
-              let config = RustEngine.decodeConfig(text) ?? RustEngine.loadConfig(text) else {
+              let config = RustEngine.loadConfig(text) else {
             return .failure(.notConfig)
         }
         return .success(config)

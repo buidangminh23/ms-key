@@ -122,7 +122,9 @@ final class AuditConfigTests: XCTestCase {
 
             loaded.beep_on_switch.toggle()
             XCTAssertNil(MacConfigStore.save(loaded, to: local))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.syncBaseFile(of: local).path))
+            XCTAssertNotNil(String(data: try Data(contentsOf: shared), encoding: .utf8))
+            XCTAssertEqual(try storedBase()?.beep_on_switch, loaded.beep_on_switch)
+            try FileManager.default.removeItem(at: MacConfigStore.syncBaseFile(of: local))
             let pushed = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
             XCTAssertEqual(pushed.beep_on_switch, loaded.beep_on_switch)
             XCTAssertEqual(pushed.input_method, .vni)
@@ -161,7 +163,7 @@ final class AuditConfigTests: XCTestCase {
         try Data("partial".utf8).write(to: shared)
         config.input_method = .vni
         MacConfigStore.save(config, to: local)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: MacConfigStore.syncBaseFile(of: local).path))
+        XCTAssertEqual(try storedBase()?.input_method, .telex)
 
         try healthy.write(to: shared)
         config.modern_tone = false
@@ -169,7 +171,8 @@ final class AuditConfigTests: XCTestCase {
         let pushed = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
         XCTAssertEqual(pushed.input_method, .vni)
         XCTAssertFalse(pushed.modern_tone)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.syncBaseFile(of: local).path))
+        XCTAssertEqual(try storedBase()?.input_method, .vni)
+        XCTAssertEqual(try storedBase()?.modern_tone, false)
     }
 
     func testPendingChangeSurvivesNewerSyncFileOnLoad() throws {
@@ -203,12 +206,199 @@ final class AuditConfigTests: XCTestCase {
     func testTurningSyncOffDropsPendingBase() throws {
         var config = syncedConfig()
         MacConfigStore.save(config, to: local)
-        try Data("partial".utf8).write(to: shared)
-        MacConfigStore.save(config, to: local)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: MacConfigStore.syncBaseFile(of: local).path))
+        try writeLegacyBase(config)
         config.syncConfigPath = ""
         MacConfigStore.save(config, to: local)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.legacySyncBaseFile(of: local).path))
+        config.input_method = .vni
+        MacConfigStore.save(config, to: local)
+        XCTAssertEqual(MacConfigStore.importJSON(from: shared)?.input_method, .telex)
+        XCTAssertEqual(MacConfigStore.load(from: local).input_method, .vni)
+    }
+
+    private func storedBase() throws -> MSKeyConfig? {
+        RustEngine.loadConfig(String(decoding: try Data(contentsOf: MacConfigStore.syncBaseFile(of: local)), as: UTF8.self))
+    }
+
+    private func writeLegacyBase(_ config: MSKeyConfig) throws {
+        try JSONEncoder().encode(config).write(to: MacConfigStore.legacySyncBaseFile(of: local))
+    }
+
+    private func writeShared(_ config: MSKeyConfig, newer: Bool = true) throws {
+        try JSONEncoder().encode(config).write(to: shared)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(newer ? 60 : -60)], ofItemAtPath: shared.path
+        )
+    }
+
+    private func macro(_ shortcut: String, _ expansion: String = "x") -> MacroItem {
+        MacroItem(shortcut: shortcut, expansion: expansion, enabled: true)
+    }
+
+    func testSyncBaseUsesTheSharedFileName() {
+        XCTAssertEqual(MacConfigStore.syncBaseFile(of: local).lastPathComponent, "config.synced.json")
+        XCTAssertEqual(MacConfigStore.legacySyncBaseFile(of: local).lastPathComponent, "config.json.sync-base")
+    }
+
+    func testLegacySyncBaseKeepsUnpushedEditsOnFirstLoad() throws {
+        for newer in [true, false] {
+            var base = syncedConfig()
+            base.macros = [macro("vn"), macro("neverpushed")]
+            try writeLegacyBase(base)
+            var mine = base
+            mine.input_method = .vni
+            mine.macros.append(macro("mine"))
+            try JSONEncoder().encode(mine).write(to: local)
+            var remote = base
+            remote.syncConfigPath = ""
+            remote.spelling_check.toggle()
+            remote.macros = [macro("vn"), macro("theirs")]
+            try writeShared(remote, newer: newer)
+
+            let loaded = MacConfigStore.load(from: local)
+            XCTAssertEqual(loaded.input_method, .vni)
+            XCTAssertEqual(loaded.spelling_check, remote.spelling_check)
+            XCTAssertEqual(Set(loaded.macros.map(\.shortcut)), ["vn", "neverpushed", "mine", "theirs"])
+            XCTAssertEqual(loaded.syncConfigPath, shared.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.legacySyncBaseFile(of: local).path))
+
+            MacConfigStore.save(loaded, to: local, lastKnown: loaded)
+            let pushed = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
+            XCTAssertEqual(pushed.input_method, .vni)
+            XCTAssertEqual(Set(pushed.macros.map(\.shortcut)), ["vn", "neverpushed", "mine", "theirs"])
+            try FileManager.default.removeItem(at: MacConfigStore.syncBaseFile(of: local))
+        }
+    }
+
+    func testLegacySyncBaseIsPushedOnFirstSave() throws {
+        let base = syncedConfig()
+        try writeLegacyBase(base)
+        var mine = base
+        mine.input_method = .vni
+        try JSONEncoder().encode(mine).write(to: local)
+        var remote = base
+        remote.modern_tone.toggle()
+        try writeShared(remote)
+
+        MacConfigStore.save(mine, to: local)
+        let pushed = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
+        XCTAssertEqual(pushed.input_method, .vni)
+        XCTAssertEqual(pushed.modern_tone, remote.modern_tone)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.legacySyncBaseFile(of: local).path))
+    }
+
+    func testLegacySyncBaseWaitsWhileTheSyncFileIsMissing() throws {
+        try writeLegacyBase(syncedConfig())
+        var mine = syncedConfig()
+        mine.input_method = .vni
+        try JSONEncoder().encode(mine).write(to: local)
+        XCTAssertEqual(MacConfigStore.load(from: local).input_method, .vni)
+        XCTAssertEqual(try storedBase()?.input_method, .telex)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.legacySyncBaseFile(of: local).path))
+        try writeShared(MSKeyConfig())
+        XCTAssertEqual(MacConfigStore.load(from: local).input_method, .vni)
+    }
+
+    func testLegacySyncBaseOfAnotherSyncFileOrBesideANewBaseIsDropped() throws {
+        var other = syncedConfig()
+        other.syncConfigPath = dir.appendingPathComponent("other.json").path
+        try writeLegacyBase(other)
+        try JSONEncoder().encode(syncedConfig()).write(to: local)
+        _ = MacConfigStore.load(from: local)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.legacySyncBaseFile(of: local).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.syncBaseFile(of: local).path))
+
+        var current = syncedConfig()
+        current.input_method = .vni
+        try JSONEncoder().encode(current).write(to: MacConfigStore.syncBaseFile(of: local))
+        try writeLegacyBase(syncedConfig())
+        _ = MacConfigStore.load(from: local)
+        XCTAssertEqual(try storedBase()?.input_method, .vni)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.legacySyncBaseFile(of: local).path))
+    }
+
+    func testDeletingAMacroIsNotUndoneBySync() throws {
+        var config = syncedConfig()
+        config.macros = [macro("a"), macro("b")]
+        MacConfigStore.save(config, to: local)
+        config.macros.removeFirst()
+        MacConfigStore.save(config, to: local)
+        XCTAssertEqual(MacConfigStore.importJSON(from: shared)?.macros.map(\.shortcut), ["b"])
+        XCTAssertEqual(MacConfigStore.load(from: local).macros.map(\.shortcut), ["b"])
+    }
+
+    func testForeignJSONIsNeverOverwrittenBySaving() throws {
+        for foreign in [#"{"name":"demo"}"#, "{}", "partial"] {
+            try Data(foreign.utf8).write(to: shared)
+            XCTAssertNil(MacConfigStore.save(syncedConfig(), to: local))
+            XCTAssertEqual(String(decoding: try Data(contentsOf: shared), as: UTF8.self), foreign)
+        }
+    }
+
+    func testSavingKeepsEditsMadeOutsideTheApp() throws {
+        var opened = MSKeyConfig()
+        opened.macros = [macro("vn")]
+        MacConfigStore.save(opened, to: local)
+        var outside = opened
+        outside.macros.append(macro("cli"))
+        outside.modern_tone.toggle()
+        MacConfigStore.save(outside, to: local)
+
+        var mine = opened
+        mine.vietnamese_enabled.toggle()
+        MacConfigStore.save(mine, to: local, lastKnown: opened)
+        var stored = MacConfigStore.load(from: local)
+        XCTAssertEqual(stored.macros.map(\.shortcut), ["vn", "cli"])
+        XCTAssertEqual(stored.modern_tone, outside.modern_tone)
+        XCTAssertEqual(stored.vietnamese_enabled, mine.vietnamese_enabled)
+
+        let before = mine
+        mine.macros = []
+        MacConfigStore.save(mine, to: local, lastKnown: before)
+        stored = MacConfigStore.load(from: local)
+        XCTAssertEqual(stored.macros.map(\.shortcut), ["cli"])
+    }
+
+    func testSavingKeepsUnknownFieldsAndSetsAsideAnInvalidFileOnce() throws {
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(MSKeyConfig())) as? [String: Any]
+        )
+        object["future_option"] = 7
+        try JSONSerialization.data(withJSONObject: object).write(to: local)
+        XCTAssertNil(MacConfigStore.save(MSKeyConfig(), to: local))
+        let kept = try JSONSerialization.jsonObject(with: Data(contentsOf: local)) as? [String: Any]
+        XCTAssertEqual(kept?["future_option"] as? Int, 7)
+
+        try Data("{ broken".utf8).write(to: local)
+        XCTAssertEqual(MacConfigStore.load(from: local), MSKeyConfig())
+        XCTAssertNil(MacConfigStore.save(MSKeyConfig(), to: local))
+        let copies = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("config.json.unreadable-") }
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(copies.first)), Data("{ broken".utf8))
+        XCTAssertNotNil(RustEngine.decodeConfig(MacConfigStore.readText(from: local)))
+    }
+
+    func testLoadingRepairsHotkeysThroughTheCore() throws {
+        let bare = HotkeyComboModel(ctrl: false, alt: false, shift: true, win_cmd: false, key_code: 0x41)
+        let clash = HotkeyComboModel(ctrl: true, alt: false, shift: true, win_cmd: false, key_code: 0x75)
+        var config = MSKeyConfig()
+        config.undoLastWordHotkey = bare
+        config.custom_switch_hotkey = clash
+        config.clipboard_convert_hotkey = clash
+        let data = Data([0xEF, 0xBB, 0xBF]) + (try JSONEncoder().encode(config))
+        try data.write(to: local)
+        let loaded = MacConfigStore.load(from: local)
+        XCTAssertEqual(loaded.undoLastWordHotkey, MSKeyConfig().undoLastWordHotkey)
+        XCTAssertEqual(loaded.custom_switch_hotkey, MSKeyConfig().custom_switch_hotkey)
+        XCTAssertEqual(loaded.clipboard_convert_hotkey, clash)
+        XCTAssertEqual(MacConfigStore.importJSON(from: local)?.undoLastWordHotkey, MSKeyConfig().undoLastWordHotkey)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.contains("unreadable") })
+    }
+
+    func testDictionaryTextDropsAByteOrderMark() {
+        XCTAssertEqual(MacConfigStore.parseUserDictText("\u{FEFF}Swinburne\n# x\n"), ["Swinburne"])
+        XCTAssertEqual(MacConfigStore.parseUserDictText("\u{FEFF}# MS Key\nAnthropic"), ["Anthropic"])
     }
 
     func testKeymapKeepsExactlyOneScalarPerKey() throws {

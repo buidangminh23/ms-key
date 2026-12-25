@@ -349,6 +349,19 @@ public final class RustEngine: @unchecked Sendable {
         return takeString(mskey_sync_file_update(current, previousLocal, syncFile))
     }
 
+    static func loadSyncedConfig(at path: String, syncPath: String) -> MSKeyConfig? {
+        decodeConfig(takeString(mskey_load_synced_config_json(path, syncPath)))
+    }
+
+    static func saveSyncedConfig(_ config: MSKeyConfig, at path: String, syncPath: String?) -> Bool {
+        var clean = config
+        clean.custom_keymap = config.custom_keymap.normalized()
+        guard let json = encodeConfig(clean) else { return false }
+        if mskey_save_synced_config_json(path, syncPath, json) { return true }
+        guard let recovered = loadConfig(json).flatMap(encodeConfig), recovered != json else { return false }
+        return mskey_save_synced_config_json(path, syncPath, recovered)
+    }
+
     public static func importEVKeyTree(_ rawText: String) -> MSKeyConfig? {
         rawText.withCString { ptr in
             guard let jsonPtr = mskey_import_evkey_tree(ptr) else { return nil }

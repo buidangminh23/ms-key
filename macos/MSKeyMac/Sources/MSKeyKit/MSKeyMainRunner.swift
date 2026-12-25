@@ -100,11 +100,13 @@ public final class MSKeyStore: ObservableObject {
     private var applicationObservers: [NSObjectProtocol] = []
     private var permTimer: Timer?
     private var saveFailureReported = false
+    private var lastKnownConfig: MSKeyConfig
     private let saveFailureNotice = WarningNotice()
 
     public init() {
         let loaded = MacConfigStore.load()
         self.config = loaded
+        self.lastKnownConfig = loaded
         self.effectiveVE = loaded.vietnamese_enabled
         self.accessibilityGranted = EventTapManager.hasAccessibilityPermission(prompt: false)
         let enc = JSONEncoder()
@@ -201,7 +203,8 @@ public final class MSKeyStore: ObservableObject {
     }
 
     private func persistConfig(alwaysReport: Bool = false) {
-        guard let failure = MacConfigStore.save(config) else {
+        guard let failure = MacConfigStore.save(config, lastKnown: lastKnownConfig) else {
+            lastKnownConfig = config
             saveFailureReported = false
             return
         }
