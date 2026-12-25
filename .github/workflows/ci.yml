@@ -48,7 +48,11 @@ jobs:
       - run: npm test
 
   linux-package:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     container: ubuntu:22.04
     steps:
       - name: Install build dependencies
