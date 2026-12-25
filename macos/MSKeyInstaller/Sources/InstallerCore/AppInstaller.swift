@@ -125,9 +125,8 @@ public struct AppInstaller: Sendable {
             throw InstallError.invalidApp("Nội dung ứng dụng đã thay đổi khi sao chép. Hãy mở lại trình cài đặt.")
         }
         try validate(stage)
-        if Self.applyLocalSigning(stage) {
-            try validate(stage)
-        }
+        Self.applyLocalSigning(stage)
+        try validate(stage)
         try validateTarget(target)
         guard !isRunning(target) else { throw InstallError.appRunning }
         try cancellation.check()
@@ -210,22 +209,16 @@ public struct AppInstaller: Sendable {
         return total
     }
 
-    @discardableResult
-    private static func applyLocalSigning(_ app: URL) -> Bool {
+    private static func applyLocalSigning(_ app: URL) {
         let signer = app.appendingPathComponent("Contents/Resources/macos-local-sign.sh")
-        guard FileManager.default.fileExists(atPath: signer.path) else { return false }
+        guard FileManager.default.fileExists(atPath: signer.path) else { return }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = [signer.path, app.path]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return false
-        }
-        return process.terminationStatus == 0
+        guard (try? process.run()) != nil else { return }
+        process.waitUntilExit()
     }
 
     private static func validateSignature(_ app: URL) throws {
