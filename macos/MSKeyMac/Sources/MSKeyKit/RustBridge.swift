@@ -28,6 +28,7 @@ public struct KeyActionResult: Equatable, Sendable {
 public final class RustEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: OpaquePointer?
+    private var sentClockOffset: Int?
 
     public init(configJSON: String? = nil) {
         if let json = configJSON {
@@ -78,16 +79,22 @@ public final class RustEngine: @unchecked Sendable {
         defer { lock.unlock() }
         guard let h = handle else { return false }
         let ok = json.withCString { mskey_set_config_json(h, $0) }
-        mskey_set_clock_offset(h, Int64(TimeZone.current.secondsFromGMT()))
+        sendClockOffset(TimeZone.current.secondsFromGMT(), to: h)
         return ok
     }
 
-    public func syncClockOffset() {
+    @discardableResult
+    public func syncClockOffset(_ seconds: Int = TimeZone.current.secondsFromGMT()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let h = handle {
-            mskey_set_clock_offset(h, Int64(TimeZone.current.secondsFromGMT()))
-        }
+        guard let h = handle, sentClockOffset != seconds else { return false }
+        sendClockOffset(seconds, to: h)
+        return true
+    }
+
+    private func sendClockOffset(_ seconds: Int, to handle: OpaquePointer) {
+        mskey_set_clock_offset(handle, Int64(seconds))
+        sentClockOffset = seconds
     }
 
     public func isActiveDelimiter(scalar: UInt32) -> Bool {
@@ -183,12 +190,15 @@ public final class RustEngine: @unchecked Sendable {
         word.withCString { mskey_hydrate_word(h, $0) }
     }
 
-    func needsClipboard(for scalar: UInt32, config: MSKeyConfig?) -> Bool {
-        guard let config, config.macro_enabled,
-              config.macros.contains(where: { $0.enabled && $0.expansion.contains("{clipboard}") }) else {
-            return false
-        }
-        return isActiveDelimiter(scalar: scalar)
+    public func needsClipboard(for scalar: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else { return false }
+        return mskey_needs_clipboard(h, scalar)
+    }
+
+    public static func isWordDelimiter(_ scalar: UnicodeScalar) -> Bool {
+        mskey_is_word_delimiter(scalar.value)
     }
 
     public func setClipboardText(_ text: String) {
@@ -347,6 +357,30 @@ public final class RustEngine: @unchecked Sendable {
     static func syncFileUpdate(config: MSKeyConfig, previousLocal: String?, syncFile: String?) -> String? {
         guard let current = encodeConfig(config) else { return nil }
         return takeString(mskey_sync_file_update(current, previousLocal, syncFile))
+    }
+
+    static func withConfigLock<T>(at path: String, _ body: () -> T) -> T {
+        let lock = mskey_config_lock_acquire(path)
+        defer { mskey_config_lock_release(lock) }
+        return body()
+    }
+
+    static func switchPresetRefusal(config: MSKeyConfig, preset: SwitchPresetKind, shown: String) -> String? {
+        guard let json = encodeConfig(config) else { return nil }
+        return takeString(mskey_switch_preset_refusal(json, preset.rawValue, shown))
+    }
+
+    static func loadSyncedConfig(at path: String, syncPath: String) -> MSKeyConfig? {
+        decodeConfig(takeString(mskey_load_synced_config_json(path, syncPath)))
+    }
+
+    static func saveSyncedConfig(_ config: MSKeyConfig, at path: String, syncPath: String?) -> Bool {
+        var clean = config
+        clean.custom_keymap = config.custom_keymap.normalized()
+        guard let json = encodeConfig(clean) else { return false }
+        if mskey_save_synced_config_json(path, syncPath, json) { return true }
+        guard let recovered = loadConfig(json).flatMap(encodeConfig), recovered != json else { return false }
+        return mskey_save_synced_config_json(path, syncPath, recovered)
     }
 
     public static func importEVKeyTree(_ rawText: String) -> MSKeyConfig? {

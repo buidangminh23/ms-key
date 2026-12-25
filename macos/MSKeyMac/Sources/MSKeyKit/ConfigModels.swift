@@ -14,8 +14,8 @@ public enum InputMethodKind: String, Codable, CaseIterable, Sendable, Identifiab
         case .telex: return "Telex"
         case .vni: return "VNI"
         case .viqr: return "VIQR"
-        case .simpleTelex: return "Simple Telex"
-        case .custom: return "Tự định nghĩa"
+        case .simpleTelex: return "Telex giản lược"
+        case .custom: return "Tự đặt"
         }
     }
 }
@@ -120,8 +120,8 @@ public enum ThemeModeKind: String, Codable, CaseIterable, Sendable, Identifiable
     public var label: String {
         switch self {
         case .system: return "Theo hệ thống"
-        case .light: return "Sáng (Light)"
-        case .dark: return "Tối (Dark)"
+        case .light: return "Sáng"
+        case .dark: return "Tối"
         }
     }
 }
@@ -143,6 +143,10 @@ public enum HoldEnglishKey: String, Codable, CaseIterable, Sendable, Identifiabl
     case rightAlt = "RightAlt"
     case rightCtrl = "RightCtrl"
     case capsLock = "CapsLock"
+
+    static let macChoices = allCases.filter { $0 != .capsLock }
+
+    var macEffective: HoldEnglishKey { self == .capsLock ? .none : self }
 
     public var id: String { rawValue }
     public var label: String {
@@ -173,13 +177,18 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
     }
 
     public var displayText: String {
+        key_code == 0 ? "Chưa đặt" : displayKeys.joined(separator: " + ")
+    }
+
+    var displayKeys: [String] {
+        guard key_code != 0 else { return [] }
         var parts: [String] = []
         if ctrl { parts.append("Ctrl") }
         if alt { parts.append("Option") }
         if shift { parts.append("Shift") }
         if win_cmd { parts.append("Cmd") }
         parts.append(Self.keyName(for: key_code))
-        return parts.joined(separator: " + ")
+        return parts
     }
 
     private static func keyName(for vk: UInt32) -> String {
@@ -188,7 +197,7 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
         case 0x30...0x5A:
             if let scalar = UnicodeScalar(vk) { return String(scalar) }
             return String(format: "0x%X", vk)
-        case 0x7C...0x83: return "F\(vk - 0x6F)"
+        case 0x7C...0x87: return "F\(vk - 0x6F)"
         case 0x60...0x69: return "Num \(vk - 0x60)"
         case 0x6A: return "Num *"
         case 0x6B: return "Num +"
@@ -196,7 +205,9 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
         case 0x6E: return "Num ."
         case 0x6F: return "Num /"
         case 0x08: return "Delete"
+        case 0x2D: return "Insert"
         case 0x2E: return "Forward Delete"
+        case 0x5D: return "Menu"
         case 0x1B: return "Esc"
         case 0x21: return "Page Up"
         case 0x22: return "Page Down"
@@ -627,14 +638,14 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
 
     public func hasCustomProfile(named name: String) -> Bool {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return profiles.contains { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+        return profiles.contains { $0.name.equalsIgnoringASCIICase(clean) }
     }
 
     public func allProfileNames() -> [String] {
         var names = Self.builtinProfileNames
         for p in profiles {
             let trimmed = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !names.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            if !trimmed.isEmpty && !names.contains(where: { $0.equalsIgnoringASCIICase(trimmed) }) {
                 names.append(trimmed)
             }
         }
@@ -667,7 +678,7 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !Self.isBuiltinProfileName(clean) else { return false }
         let snap = snapshotProfile(named: clean)
-        if let idx = profiles.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+        if let idx = profiles.firstIndex(where: { $0.name.equalsIgnoringASCIICase(clean) }) {
             profiles[idx] = snap
         } else {
             profiles.append(snap)
@@ -677,9 +688,183 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
     }
 }
 
+extension String {
+    var asciiLowercased: String {
+        String(String.UnicodeScalarView(unicodeScalars.map { scalar in
+            ("A"..."Z").contains(scalar) ? UnicodeScalar(UInt8(scalar.value + 0x20)) : scalar
+        }))
+    }
+
+    func equalsIgnoringASCIICase(_ other: String) -> Bool {
+        asciiLowercased.unicodeScalars.elementsEqual(other.asciiLowercased.unicodeScalars)
+    }
+}
+
+extension MSKeyConfig {
+    var showsSwitchIndicator: Bool { show_switch_osd || showCaretOsd }
+}
+
+extension ConvertEncodingKind {
+    static func quickTarget(detected: ConvertEncodingKind, configured: CharsetKind) -> ConvertEncodingKind {
+        let target = ConvertEncodingKind(rawValue: configured.ffiCode) ?? .unicode
+        return detected == target ? .unicode : target
+    }
+}
+
+extension MacroItem {
+    var key: String {
+        shortcut.trimmingCharacters(in: .whitespacesAndNewlines).asciiLowercased
+    }
+
+    static func findTyped(_ typed: String, in macros: [MacroItem]) -> Int? {
+        let folded = typed.lowercased()
+        return macros.firstIndex { $0.shortcut == typed }
+            ?? macros.firstIndex { $0.shortcut.lowercased() == folded }
+    }
+
+    static func wordBreak(in shortcut: String) -> UnicodeScalar? {
+        shortcut.unicodeScalars.first(where: RustEngine.isWordDelimiter)
+    }
+
+    static func store(shortcut: String, expansion: String, in macros: inout [MacroItem]) -> String? {
+        if let index = findTyped(shortcut, in: macros) {
+            macros[index].expansion = expansion
+            macros[index].enabled = true
+            return nil
+        }
+        if let mark = wordBreak(in: shortcut) {
+            let shown = mark.properties.isWhitespace ? "khoảng trắng" : "“\(mark)”"
+            return "Từ viết tắt không được chứa \(shown), vì ký tự này kết thúc từ đang gõ nên mục gõ tắt sẽ không bao giờ chạy. Hãy chỉ dùng chữ và số, ví dụ brb hoặc dc1."
+        }
+        macros.append(MacroItem(shortcut: shortcut, expansion: expansion))
+        return nil
+    }
+
+    static func merge(_ imported: [MacroItem], into macros: inout [MacroItem]) -> [String] {
+        var refused: [String] = []
+        for item in imported {
+            if let index = macros.firstIndex(where: { $0.key == item.key }) {
+                macros[index].expansion = item.expansion
+                macros[index].enabled = macros[index].enabled && item.enabled
+            } else if wordBreak(in: item.shortcut) != nil {
+                refused.append(item.shortcut)
+            } else {
+                macros.append(item)
+            }
+        }
+        return refused
+    }
+
+    static func refusedNotice(_ refused: [String]) -> String {
+        guard !refused.isEmpty else { return "" }
+        let limit = 10
+        var names = refused.prefix(limit).joined(separator: ", ")
+        if refused.count > limit {
+            names += " … và \(refused.count - limit) mục khác"
+        }
+        return "Đã bỏ qua \(refused.count) mục có khoảng trắng hoặc dấu câu trong từ viết tắt, vì các mục này không bao giờ chạy: \(names)"
+    }
+}
+
+public enum HotkeyAction: CaseIterable, Sendable {
+    case switchLanguage
+    case clipboardConvert
+    case convertSelection
+    case undoLastWord
+
+    public var label: String {
+        switch self {
+        case .switchLanguage: return "Chuyển Việt/Anh"
+        case .clipboardConvert: return "Chuyển mã"
+        case .convertSelection: return "Chuyển đổi vùng chọn"
+        case .undoLastWord: return "Hoàn tác từ vừa gõ"
+        }
+    }
+}
+
+extension MSKeyConfig {
+    public func storedHotkey(for action: HotkeyAction) -> HotkeyComboModel {
+        switch action {
+        case .switchLanguage: return custom_switch_hotkey
+        case .clipboardConvert: return clipboard_convert_hotkey
+        case .convertSelection: return convertSelectionHotkey
+        case .undoLastWord: return undoLastWordHotkey
+        }
+    }
+
+    public func activeHotkey(for action: HotkeyAction) -> HotkeyComboModel? {
+        var combo = storedHotkey(for: action)
+        if action == .switchLanguage {
+            switch switch_preset {
+            case .custom: break
+            case .altZ: combo = HotkeyComboModel(ctrl: false, alt: true, shift: false, key_code: 0x5A)
+            case .ctrlSpace: combo = HotkeyComboModel(ctrl: true, alt: false, shift: false, key_code: 0x20)
+            case .ctrlShift, .shiftShift: return nil
+            }
+        }
+        return combo.key_code == 0 ? nil : combo
+    }
+
+    public func hotkeyRefusal(for action: HotkeyAction, combo: HotkeyComboModel) -> String? {
+        guard let owner = HotkeyAction.allCases.first(where: { $0 != action && activeHotkey(for: $0) == combo }) else {
+            return nil
+        }
+        return "Tổ hợp \(combo.displayText) đang được dùng cho “\(owner.label)”. Hãy chọn tổ hợp khác."
+    }
+
+    public func switchPresetRefusal(_ preset: SwitchPresetKind) -> String? {
+        var next = self
+        next.switch_preset = preset
+        let shown = next.activeHotkey(for: .switchLanguage)?.displayText ?? ""
+        return RustEngine.switchPresetRefusal(config: self, preset: preset, shown: shown)
+    }
+
+    mutating func keepMachineSettings(from local: MSKeyConfig) {
+        vietnamese_enabled = local.vietnamese_enabled
+        run_as_admin = local.run_as_admin
+        auto_start = local.auto_start
+    }
+
+    public mutating func setHotkey(_ combo: HotkeyComboModel, for action: HotkeyAction) {
+        switch action {
+        case .switchLanguage:
+            custom_switch_hotkey = combo
+            switch_preset = .custom
+        case .clipboardConvert: clipboard_convert_hotkey = combo
+        case .convertSelection: convertSelectionHotkey = combo
+        case .undoLastWord: undoLastWordHotkey = combo
+        }
+    }
+}
+
 public struct ConfigSaveFailure: Error, Equatable, Sendable {
     public let path: String
     public let reason: String
+    public let savedLocally: Bool
+
+    init(path: String, reason: String, savedLocally: Bool = false) {
+        self.path = path
+        self.reason = reason
+        self.savedLocally = savedLocally
+    }
+
+    var title: String { savedLocally ? "Chưa đồng bộ được thay đổi" : "Chưa lưu được thay đổi" }
+
+    var alertTitle: String {
+        savedLocally ? "Không đồng bộ được cấu hình MS Key" : "Không lưu được cấu hình MS Key"
+    }
+
+    var alertDetail: String {
+        let outcome = savedLocally
+            ? "Thay đổi đã được lưu trên máy này."
+            : "Thay đổi chỉ có hiệu lực tới khi thoát MS Key."
+        return "\(path)\n\(reason)\n\(outcome)"
+    }
+}
+
+struct ConfigFileAccess: Sendable {
+    var read: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+    var backUp: @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
 }
 
 public enum ConfigImportFailure: Error, Equatable, Sendable {
@@ -725,110 +910,182 @@ public enum MacConfigStore {
     }
 
     public static func load(from primaryFile: URL) -> MSKeyConfig {
-        let localCfg: MSKeyConfig
-        let localExists: Bool
-        let localData = try? Data(contentsOf: primaryFile)
-        if let localData, let cfg = try? JSONDecoder().decode(MSKeyConfig.self, from: localData) {
-            localCfg = cfg
-            localExists = true
-        } else if let localData, !localData.isEmpty {
-            setAside(localData, of: primaryFile)
-            let recovered = RustEngine.loadConfig(String(decoding: localData, as: UTF8.self))
-            localCfg = recovered ?? MSKeyConfig()
-            localExists = recovered != nil
-        } else {
-            localCfg = MSKeyConfig()
-            localExists = false
-        }
-        if let syncURL = resolveSyncURL(from: localCfg.syncConfigPath),
-           syncURL.standardizedFileURL != primaryFile.standardizedFileURL,
-           let shared = readText(from: syncURL),
-           hasConfigKeys(shared),
-           var syncCfg = RustEngine.loadConfig(shared) {
-            if localExists, let base = pendingSyncBase(of: primaryFile, syncPath: localCfg.syncConfigPath) {
-                guard let text = RustEngine.syncFileUpdate(config: localCfg, previousLocal: base, syncFile: shared),
-                      var merged = RustEngine.loadConfig(text) else { return localCfg }
-                merged.syncConfigPath = localCfg.syncConfigPath
-                syncCfg.syncConfigPath = localCfg.syncConfigPath
-                if writeConfigData(merged, to: primaryFile) == nil {
-                    writeConfigData(syncCfg, to: syncBaseFile(of: primaryFile))
-                }
-                return merged
-            }
-            let localMod = (try? FileManager.default.attributesOfItem(atPath: primaryFile.path)[.modificationDate] as? Date) ?? .distantPast
-            let syncMod = (try? FileManager.default.attributesOfItem(atPath: syncURL.path)[.modificationDate] as? Date) ?? .distantPast
-            if !localExists || syncMod > localMod {
-                syncCfg.syncConfigPath = localCfg.syncConfigPath
-                writeConfigData(syncCfg, to: primaryFile)
-                return syncCfg
-            }
-        }
-        return localCfg
+        load(from: primaryFile, files: ConfigFileAccess())
+    }
+
+    static func load(from primaryFile: URL, files: ConfigFileAccess) -> MSKeyConfig {
+        RustEngine.withConfigLock(at: primaryFile.path) { loadLocked(from: primaryFile, files: files) }
+    }
+
+    private static func loadLocked(from primaryFile: URL, files: ConfigFileAccess) -> MSKeyConfig {
+        guard let data = try? files.read(primaryFile), !data.isEmpty else { return MSKeyConfig() }
+        let text = storedText(data)
+        let hasBackup = RustEngine.decodeConfig(text) != nil || setAside(data, of: primaryFile, files: files) == nil
+        guard let local = RustEngine.loadConfig(text) else { return MSKeyConfig() }
+        guard hasBackup else { return local }
+        migrateSyncBase(of: primaryFile, syncPath: local.syncConfigPath)
+        guard let syncURL = usableSyncURL(for: local, storedAt: primaryFile) else { return local }
+        return RustEngine.loadSyncedConfig(at: primaryFile.path, syncPath: syncURL.path) ?? local
     }
 
     @discardableResult
-    public static func save(_ config: MSKeyConfig) -> ConfigSaveFailure? {
-        save(config, to: configFile)
+    public static func save(_ config: MSKeyConfig, lastKnown: MSKeyConfig? = nil) -> ConfigSaveFailure? {
+        save(config, to: configFile, lastKnown: lastKnown)
     }
 
     @discardableResult
-    public static func save(_ config: MSKeyConfig, to primaryFile: URL) -> ConfigSaveFailure? {
-        let previousLocal = (try? Data(contentsOf: primaryFile)).map { String(decoding: $0, as: UTF8.self) }
-        let failure = writeConfigData(config, to: primaryFile)
-        let baseFile = syncBaseFile(of: primaryFile)
-        guard let syncURL = resolveSyncURL(from: config.syncConfigPath),
-              syncURL.standardizedFileURL != primaryFile.standardizedFileURL else {
-            try? FileManager.default.removeItem(at: baseFile)
-            return failure
-        }
-        let pendingBase = pendingSyncBase(of: primaryFile, syncPath: config.syncConfigPath)
-        if pushToSyncFile(config, at: syncURL, base: pendingBase ?? previousLocal) {
-            try? FileManager.default.removeItem(at: baseFile)
-        } else if pendingBase == nil {
-            if let previousLocal, RustEngine.loadConfig(previousLocal)?.syncConfigPath == config.syncConfigPath {
-                try? Data(previousLocal.utf8).write(to: baseFile, options: .atomic)
-            } else {
-                try? FileManager.default.removeItem(at: baseFile)
-            }
-        }
-        return failure
+    public static func save(
+        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig? = nil
+    ) -> ConfigSaveFailure? {
+        save(config, to: primaryFile, lastKnown: lastKnown, files: ConfigFileAccess())
     }
 
-    private static func pushToSyncFile(_ config: MSKeyConfig, at syncURL: URL, base: String?) -> Bool {
-        var shared: String?
-        if FileManager.default.fileExists(atPath: syncURL.path) {
-            guard let text = readText(from: syncURL) else { return false }
-            shared = text
+    static func save(
+        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig?, files: ConfigFileAccess
+    ) -> ConfigSaveFailure? {
+        RustEngine.withConfigLock(at: primaryFile.path) {
+            saveLocked(config, to: primaryFile, lastKnown: lastKnown, files: files)
         }
-        guard let update = RustEngine.syncFileUpdate(config: config, previousLocal: base, syncFile: shared) else {
-            return false
-        }
+    }
+
+    private static func saveLocked(
+        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig?, files: ConfigFileAccess
+    ) -> ConfigSaveFailure? {
+        let data: Data
         do {
             try FileManager.default.createDirectory(
-                at: syncURL.deletingLastPathComponent(), withIntermediateDirectories: true
+                at: primaryFile.deletingLastPathComponent(), withIntermediateDirectories: true
             )
-            try Data(update.utf8).write(to: syncURL, options: .atomic)
-            return true
+            data = try storedData(at: primaryFile, files: files)
         } catch {
-            return false
+            return ConfigSaveFailure(path: primaryFile.path, reason: error.localizedDescription)
         }
+        var next = config
+        if !data.isEmpty {
+            let text = storedText(data)
+            if RustEngine.decodeConfig(text) == nil,
+               let failure = setAside(data, of: primaryFile, files: files) {
+                return failure
+            }
+            if let lastKnown, let stored = RustEngine.loadConfig(text) {
+                next = keepOutsideEdits(in: config, lastKnown: lastKnown, stored: stored, storedText: text)
+            }
+        }
+        migrateSyncBase(of: primaryFile, syncPath: next.syncConfigPath)
+        let sharedURL = sharedSyncURL(for: next, storedAt: primaryFile)
+        let syncURL = usableSyncURL(for: next, storedAt: primaryFile)
+        if !RustEngine.saveSyncedConfig(next, at: primaryFile.path, syncPath: syncURL?.path),
+           let failure = writeConfigData(next, to: primaryFile) {
+            return failure
+        }
+        guard let sharedURL else { return nil }
+        guard syncURL != nil else {
+            return ConfigSaveFailure(
+                path: sharedURL.path, reason: "Tệp đồng bộ không phải cấu hình MS Key.", savedLocally: true
+            )
+        }
+        return isPushed(next, from: primaryFile) ? nil : ConfigSaveFailure(
+            path: sharedURL.path, reason: "Không đọc hoặc ghi được tệp đồng bộ.", savedLocally: true
+        )
+    }
+
+    private static func isPushed(_ config: MSKeyConfig, from primaryFile: URL) -> Bool {
+        var clean = config
+        clean.custom_keymap = config.custom_keymap.normalized()
+        guard let text = readText(from: syncBaseFile(of: primaryFile)),
+              jsonObject(text)?["unconfirmed_base"] as? Bool != true,
+              let pushed = RustEngine.loadConfig(text),
+              let wanted = RustEngine.encodeConfig(clean).flatMap(RustEngine.loadConfig) else { return false }
+        return pushed == wanted
+    }
+
+    private static func keepOutsideEdits(
+        in config: MSKeyConfig, lastKnown: MSKeyConfig, stored: MSKeyConfig, storedText: String
+    ) -> MSKeyConfig {
+        guard stored != lastKnown else { return config }
+        var ours = config
+        ours.custom_keymap = config.custom_keymap.normalized()
+        var base = lastKnown
+        base.syncConfigPath = config.syncConfigPath
+        guard let previous = RustEngine.encodeConfig(base),
+              let update = RustEngine.syncFileUpdate(config: ours, previousLocal: previous, syncFile: storedText),
+              var merged = RustEngine.loadConfig(update) else { return config }
+        if lastKnown.syncConfigPath == config.syncConfigPath {
+            merged.syncConfigPath = stored.syncConfigPath
+        }
+        return merged
+    }
+
+    private static func storedData(at file: URL, files: ConfigFileAccess) throws -> Data {
+        do {
+            return try files.read(file)
+        } catch CocoaError.fileReadNoSuchFile {
+            return Data()
+        }
+    }
+
+    private static func storedText(_ data: Data) -> String {
+        decodeText(data) ?? String(decoding: data, as: UTF8.self)
+    }
+
+    private static func sharedSyncURL(for config: MSKeyConfig, storedAt primaryFile: URL) -> URL? {
+        guard let syncURL = resolveSyncURL(from: config.syncConfigPath)?.absoluteURL,
+              syncURL.resolvingSymlinksInPath().standardizedFileURL
+                  != primaryFile.resolvingSymlinksInPath().standardizedFileURL else { return nil }
+        return syncURL
+    }
+
+    private static func usableSyncURL(for config: MSKeyConfig, storedAt primaryFile: URL) -> URL? {
+        guard let syncURL = sharedSyncURL(for: config, storedAt: primaryFile) else { return nil }
+        guard let data = try? Data(contentsOf: syncURL), let text = decodeText(data) else { return syncURL }
+        if jsonObject(text) != nil, !hasConfigKeys(text) { return nil }
+        if String(data: data, encoding: .utf8) == nil {
+            rewriteAsUTF8(text, at: syncURL)
+        }
+        return syncURL
+    }
+
+    private static func rewriteAsUTF8(_ text: String, at url: URL) {
+        let modified = try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]
+        guard (try? Data(text.utf8).write(to: url, options: .atomic)) != nil, let modified else { return }
+        try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
     }
 
     static func syncBaseFile(of primaryFile: URL) -> URL {
+        primaryFile.deletingPathExtension().appendingPathExtension("synced.json")
+    }
+
+    static func legacySyncBaseFile(of primaryFile: URL) -> URL {
         primaryFile.deletingLastPathComponent().appendingPathComponent("\(primaryFile.lastPathComponent).sync-base")
     }
 
-    private static func pendingSyncBase(of primaryFile: URL, syncPath: String) -> String? {
-        guard let data = try? Data(contentsOf: syncBaseFile(of: primaryFile)) else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-        return RustEngine.loadConfig(text)?.syncConfigPath == syncPath ? text : nil
+    private static func migrateSyncBase(of primaryFile: URL, syncPath: String) {
+        let legacy = legacySyncBaseFile(of: primaryFile)
+        guard let data = try? Data(contentsOf: legacy) else { return }
+        let target = syncBaseFile(of: primaryFile)
+        if !FileManager.default.fileExists(atPath: target.path),
+           let base = RustEngine.loadConfig(storedText(data)),
+           base.syncConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)
+               == syncPath.trimmingCharacters(in: .whitespacesAndNewlines),
+           var object = RustEngine.encodeConfig(base).flatMap(jsonObject) {
+            object["unconfirmed_base"] = true
+            guard let body = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+                  (try? body.write(to: target, options: .atomic)) != nil else { return }
+        }
+        try? FileManager.default.removeItem(at: legacy)
+    }
+
+    private static func jsonObject(_ text: String) -> [String: Any]? {
+        let body = strippingByteOrderMark(text)
+        return try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any]
+    }
+
+    private static func strippingByteOrderMark(_ text: String) -> String {
+        text.unicodeScalars.first == "\u{FEFF}" ? String(String.UnicodeScalarView(text.unicodeScalars.dropFirst())) : text
     }
 
     static func hasConfigKeys(_ text: String) -> Bool {
-        let body = text.hasPrefix("\u{FEFF}") ? String(text.unicodeScalars.dropFirst()) : text
-        guard let object = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] else {
-            return false
-        }
+        guard let object = jsonObject(text) else { return false }
         return identifyingKeys.contains { object[$0] != nil }
     }
 
@@ -883,17 +1140,33 @@ public enum MacConfigStore {
             if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 guard hasConfigKeys(raw), let shared = RustEngine.loadConfig(raw) else { return nil }
                 next = RustEngine.keepUserData(in: shared, from: current)
+                next.keepMachineSettings(from: current)
             }
         }
         next.syncConfigPath = url.path
         return next
     }
 
-    private static func setAside(_ data: Data, of file: URL) {
-        let stamp = Int(Date().timeIntervalSince1970)
-        let copy = file.deletingLastPathComponent()
-            .appendingPathComponent("\(file.lastPathComponent).unreadable-\(stamp).bak")
-        try? data.write(to: copy, options: .atomic)
+    private static func setAside(_ data: Data, of file: URL, files: ConfigFileAccess) -> ConfigSaveFailure? {
+        let directory = file.deletingLastPathComponent()
+        let prefix = "\(file.lastPathComponent).unreadable-"
+        let copies = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        guard !copies.contains(where: {
+            $0.lastPathComponent.hasPrefix(prefix) && (try? Data(contentsOf: $0)) == data
+        }) else { return nil }
+        let names = Set(copies.map(\.lastPathComponent))
+        var stamp = Int(Date().timeIntervalSince1970)
+        while names.contains("\(prefix)\(stamp).bak") { stamp += 1 }
+        let copy = directory.appendingPathComponent("\(prefix)\(stamp).bak")
+        do {
+            try files.backUp(data, copy)
+            return nil
+        } catch {
+            return ConfigSaveFailure(
+                path: file.path,
+                reason: "Không sao lưu được tệp cấu hình bị hỏng nên chưa ghi đè: \(error.localizedDescription)"
+            )
+        }
     }
 
     @discardableResult
@@ -925,7 +1198,7 @@ public enum MacConfigStore {
     public static func parseUserDictText(_ content: String) -> [String] {
         var seen = Set<String>()
         var words: [String] = []
-        for rawLine in content.components(separatedBy: .newlines) {
+        for rawLine in strippingByteOrderMark(content).components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") {
                 continue
@@ -967,7 +1240,7 @@ public enum MacConfigStore {
     private static func readImport(from url: URL) -> Result<MSKeyConfig, ConfigImportFailure> {
         guard let text = readText(from: url) else { return .failure(.unreadable) }
         guard hasConfigKeys(text),
-              let config = RustEngine.decodeConfig(text) ?? RustEngine.loadConfig(text) else {
+              let config = RustEngine.loadConfig(text) else {
             return .failure(.notConfig)
         }
         return .success(config)
@@ -1015,7 +1288,7 @@ public enum MacConfigStore {
 
     @available(macOS 13.0, *)
     static func shouldRegisterAtLaunch(autoStart: Bool, isAppBundle: Bool, status: SMAppService.Status) -> Bool {
-        autoStart && isAppBundle && status == .notRegistered
+        autoStart && isAppBundle && (status == .notRegistered || status == .notFound)
     }
 
     @available(macOS 13.0, *)

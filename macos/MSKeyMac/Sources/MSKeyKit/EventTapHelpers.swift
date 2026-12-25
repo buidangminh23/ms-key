@@ -51,7 +51,7 @@ public enum MacKeycode {
 
     public static func isUsableGlobalHotkey(_ combo: HotkeyComboModel) -> Bool {
         guard combo.key_code != 0 else { return false }
-        return combo.ctrl || combo.alt || combo.win_cmd || (0x70...0x83).contains(combo.key_code)
+        return combo.ctrl || combo.alt || combo.win_cmd || (0x70...0x87).contains(combo.key_code)
     }
 
     static func isTypedScalar(_ scalar: UInt32) -> Bool {

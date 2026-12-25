@@ -31,15 +31,10 @@ final class AuditEventTapTests: XCTestCase {
         tap.handleEvent(proxy: proxy, type: event.type, event: event) != nil
     }
 
-    private func focusFrontmostApp(_ tap: EventTapManager) throws -> pid_t {
-        let pid = try XCTUnwrap(frontmostPID(), "no frontmost application")
-        try XCTSkipIf(IsSecureEventInputEnabled(), "secure input is active")
-        tap.updateTypingFocus(MacTypingFocus(pid: pid, appName: "Editor", secureField: false), targetChanged: true)
-        return pid
-    }
-
-    private func frontmostPID() -> pid_t? {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier
+    private func focusEditor(_ tap: EventTapManager) {
+        tap.frontmostPID = { 4242 }
+        tap.isSecureInputEnabled = { false }
+        tap.updateTypingFocus(MacTypingFocus(pid: 4242, appName: "Editor", secureField: false), targetChanged: true)
     }
 
     private func layoutData(_ id: String) throws -> CFData {
@@ -89,11 +84,11 @@ final class AuditEventTapTests: XCTestCase {
         }
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x41)))
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(shift: true, 0x41)))
-        for vk in UInt32(0x70)...0x83 {
+        for vk in UInt32(0x70)...0x87 {
             XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(vk)), "\(vk)")
         }
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x6F)))
-        XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x84)))
+        XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x88)))
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(ctrl: true, 0)))
         XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(0x70)))
         XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(shift: true, 0x7B)))
@@ -110,6 +105,46 @@ final class AuditEventTapTests: XCTestCase {
             tracker.handleKeyDown(preset: .custom, customSwitch: combo(0x70), convertHotkey: HotkeyComboModel(), vk: 0x70, flags: 0),
             .toggleVE
         )
+    }
+
+    func testACombinationAssignedTwiceRunsInTheSharedOrder() {
+        let shared = HotkeyComboModel(ctrl: true, alt: false, shift: true, key_code: 0x75)
+        let other = HotkeyComboModel(ctrl: true, alt: true, shift: false, key_code: 0x51)
+        let flags = control | shift
+        func press(switchTo: HotkeyComboModel, convert: HotkeyComboModel, undo: HotkeyComboModel, selection: HotkeyComboModel) -> HotkeyEventSignal {
+            var tracker = MacHotkeyTracker()
+            return tracker.handleKeyDown(
+                preset: .custom, customSwitch: switchTo, convertHotkey: convert, vk: 0x75, flags: flags,
+                undoHotkey: undo, convertSelectionHotkey: selection
+            )
+        }
+        XCTAssertEqual(press(switchTo: shared, convert: shared, undo: shared, selection: shared), .toggleVE)
+        XCTAssertEqual(press(switchTo: other, convert: shared, undo: shared, selection: shared), .convertClipboard)
+        XCTAssertEqual(press(switchTo: other, convert: other, undo: shared, selection: shared), .undoLastWord)
+        XCTAssertEqual(press(switchTo: other, convert: other, undo: other, selection: shared), .convertSelection)
+        XCTAssertEqual(press(switchTo: other, convert: other, undo: other, selection: other), .none)
+
+        for (preset, vk, held) in [(SwitchPresetKind.altZ, UInt32(0x5A), option), (.ctrlSpace, 0x20, control)] {
+            var tracker = MacHotkeyTracker()
+            let combo = HotkeyComboModel(ctrl: held == control, alt: held == option, shift: false, key_code: vk)
+            XCTAssertEqual(
+                tracker.handleKeyDown(preset: preset, customSwitch: other, convertHotkey: combo, vk: vk, flags: held),
+                .toggleVE
+            )
+        }
+    }
+
+    func testAnUnsetHotkeyNeverMatches() {
+        let unset = HotkeyComboModel(ctrl: true, alt: false, shift: false, key_code: 0)
+        var tracker = MacHotkeyTracker()
+        XCTAssertEqual(
+            tracker.handleKeyDown(
+                preset: .custom, customSwitch: unset, convertHotkey: unset, vk: 0, flags: control,
+                undoHotkey: unset, convertSelectionHotkey: unset
+            ),
+            .none
+        )
+        XCTAssertEqual(unset.displayText, "Chưa đặt")
     }
 
     func testAltZIgnoresShift() {
@@ -185,10 +220,51 @@ final class AuditEventTapTests: XCTestCase {
 
         config.holdEnglishKey = .capsLock
         tap.updateConfig(config)
-        tap.setSystemCapsLock = { _ in XCTFail("hold key must keep its lock state"); return true }
+        let releasedAgain = expectation(description: "caps lock released with a synced hold key")
+        tap.setSystemCapsLock = { on in
+            XCTAssertFalse(on)
+            releasedAgain.fulfill()
+            return true
+        }
         let enabled = engine.isEnabled()
         XCTAssertTrue(passes(tap, try modifier(kVK_CapsLock, flags: caps)))
-        XCTAssertEqual(engine.isEnabled(), enabled)
+        wait(for: [releasedAgain], timeout: 2)
+        XCTAssertEqual(engine.isEnabled(), !enabled)
+    }
+
+    func testCapsLockNeverHoldsEnglish() {
+        var tracker = MacHotkeyTracker()
+        for flags in [caps, 0, caps] {
+            XCTAssertNil(tracker.updateHoldEnglish(holdKey: .capsLock, flags: flags, keyCode: UInt16(kVK_CapsLock)))
+            XCTAssertFalse(tracker.holdEnglishActive)
+        }
+        XCTAssertEqual(tracker.updateHoldEnglish(holdKey: .rightShift, flags: shift | 0x0004, keyCode: UInt16(kVK_RightShift)), true)
+    }
+
+    func testClipboardMacroDoesNotWaitForABusyMainThread() {
+        let queue = DispatchQueue(label: "mskey.test.clipboard")
+        XCTAssertEqual(EventTapManager.clipboardTextForMacro(on: queue) { "đã chép" }, "đã chép")
+        XCTAssertEqual(EventTapManager.clipboardTextForMacro(on: queue) { nil }, "")
+        let gate = DispatchSemaphore(value: 0)
+        queue.async { gate.wait() }
+        XCTAssertEqual(EventTapManager.clipboardTextForMacro(on: queue) { "đã chép" }, "")
+        gate.signal()
+        queue.sync {}
+    }
+
+    func testOnlyCommandCOrXCountsAsTheUsersOwnCopy() {
+        func copies(_ code: Int, _ flags: UInt64, _ text: String?) -> Bool {
+            EventTapManager.isCopyOrCut(keyCode: UInt16(code), flags: flags, scalar: text?.unicodeScalars.first?.value)
+        }
+        XCTAssertTrue(copies(kVK_ANSI_C, command, "c"))
+        XCTAssertTrue(copies(kVK_ANSI_X, command | shift, "X"))
+        XCTAssertTrue(copies(kVK_ANSI_I, command, "c"))
+        XCTAssertTrue(copies(kVK_ANSI_C, command, "с"))
+        XCTAssertTrue(copies(kVK_ANSI_C, command, nil))
+        XCTAssertFalse(copies(kVK_ANSI_C, command, "j"))
+        XCTAssertFalse(copies(kVK_ANSI_V, command, "v"))
+        XCTAssertFalse(copies(kVK_ANSI_C, control, nil))
+        XCTAssertFalse(copies(kVK_ANSI_C, option, "ç"))
     }
 
     func testSuspendedCapturePassesHotkeysThrough() throws {
@@ -230,12 +306,11 @@ final class AuditEventTapTests: XCTestCase {
         config.reeditSurroundingWord = false
         let tap = EventTapManager(rust: RustEngine(), config: config)
         tap.updateConfig(config)
-        let pid = try focusFrontmostApp(tap)
+        focusEditor(tap)
         XCTAssertTrue(passes(tap, try key(kVK_ANSI_X, "x")))
         let composing = tap.isComposingWord
         XCTAssertTrue(passes(tap, try key(kVK_Delete, "\u{7F}")))
         let afterDelete = tap.isComposingWord
-        try XCTSkipIf(frontmostPID() != pid || IsSecureEventInputEnabled(), "focus moved during the test")
         XCTAssertTrue(composing)
         XCTAssertFalse(afterDelete)
     }
@@ -246,9 +321,8 @@ final class AuditEventTapTests: XCTestCase {
         config.holdEnglishKey = .rightCtrl
         let tap = EventTapManager(rust: RustEngine(), config: config)
         tap.updateConfig(config)
-        try XCTSkipIf(MacAppDetector.currentLayoutData() == nil, "no keyboard layout data")
-        tap.updateKeyboardLayout(isUS: true)
-        let pid = try focusFrontmostApp(tap)
+        tap.updateKeyboardLayout(isUS: true, layout: try layoutData("com.apple.keylayout.US"))
+        focusEditor(tap)
         let held = control | 0x2000
         XCTAssertTrue(passes(tap, try modifier(kVK_RightControl, flags: held)))
         let down = try key(kVK_ANSI_H, "\u{8}", flags: held)
@@ -257,7 +331,6 @@ final class AuditEventTapTests: XCTestCase {
         XCTAssertTrue(passes(tap, up))
         let both = try key(kVK_ANSI_H, "\u{8}", flags: held | 0x0001)
         XCTAssertTrue(passes(tap, both))
-        try XCTSkipIf(frontmostPID() != pid || IsSecureEventInputEnabled(), "focus moved during the test")
         XCTAssertFalse(down.flags.contains(.maskControl))
         XCTAssertFalse(up.flags.contains(.maskControl))
         XCTAssertNotEqual(EventTapManager.extractScalar(from: down, keyCode: UInt16(kVK_ANSI_H)), nil)
@@ -351,11 +424,21 @@ final class AuditEventTapTests: XCTestCase {
 
     func testLateCopyIsUndoneUnlessTheUserActedMeanwhile() {
         func needs(_ now: Int, _ action: TimeInterval) -> Bool {
-            EventTapManager.lateCopyNeedsRestore(countBefore: 3, countNow: now, copyPostedAt: 10, lastUserCommand: action)
+            EventTapManager.lateCopyNeedsRestore(countBefore: 3, countNow: now, copyPostedAt: 10, lastUserCopy: action)
         }
         XCTAssertTrue(needs(4, 9))
         XCTAssertFalse(needs(3, 9))
         XCTAssertFalse(needs(4, 11))
+    }
+
+    func testAnObservedCopyIsUndoneOnlyWhileItIsStillOnTheClipboard() {
+        func needs(_ now: Int) -> Bool {
+            EventTapManager.lateCopyNeedsRestore(
+                countBefore: 3, countNow: now, countObserved: 4, copyPostedAt: 10, lastUserCopy: 9
+            )
+        }
+        XCTAssertTrue(needs(4))
+        XCTAssertFalse(needs(5))
     }
 
     func testCopyPollingStopsOnceTheUserIssuesACommand() {

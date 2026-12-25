@@ -20,6 +20,7 @@ final class MSKeyMacTests: XCTestCase {
 
         func typeKey(_ keyCode: CGKeyCode, _ string: String) throws {
             let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true))
+            event.flags = []
             var units = Array(string.utf16)
             event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
             editor.interpretKeyEvents([try XCTUnwrap(NSEvent(cgEvent: event))])
@@ -462,10 +463,13 @@ final class MSKeyMacTests: XCTestCase {
         try JSONEncoder().encode(newer).write(to: shared)
         var stale = adopted
         stale.vietnamese_enabled = false
+        stale.modern_tone.toggle()
         MacConfigStore.save(stale, to: localFile)
         let merged = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
         XCTAssertEqual(merged.macros.map(\.shortcut), ["vn", "hn", "sg"])
-        XCTAssertFalse(merged.vietnamese_enabled)
+        XCTAssertEqual(merged.modern_tone, stale.modern_tone)
+        XCTAssertTrue(merged.vietnamese_enabled)
+        XCTAssertFalse(MacConfigStore.load(from: localFile).vietnamese_enabled)
 
         let notes = dir.appendingPathComponent("notes.json")
         try Data("not a config".utf8).write(to: notes)
