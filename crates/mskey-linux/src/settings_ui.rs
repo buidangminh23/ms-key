@@ -28,7 +28,7 @@ use crate::settings_state::SettingsState;
 pub enum Tint {
     Text,
     Sub,
-    Accent,
+    Selected,
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +87,7 @@ pub struct Chrome {
     pub search: *mut GtkWidget,
     pub nav: *mut GtkWidget,
     pub nav_items: [(*mut GtkWidget, *mut GtkWidget); 6],
+    pub no_page: *mut GtkWidget,
     pub scroller: *mut GtkWidget,
     pub holder: *mut GtkWidget,
     pub fixed_size: Option<(i32, i32)>,
@@ -311,7 +312,7 @@ pub fn paint_icon(slot: &IconSlot, size: i32, dark: bool, vietnamese: bool) {
         match slot.tint {
             Tint::Text => palette.text,
             Tint::Sub => palette.sub,
-            Tint::Accent => palette.accent(vietnamese),
+            Tint::Selected => palette.selected_icon(vietnamese),
         }
     };
     unsafe {

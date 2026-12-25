@@ -293,6 +293,10 @@ impl SettingsState {
         !self.query.trim().is_empty()
     }
 
+    pub fn selected_page(&self) -> Option<Page> {
+        (!self.is_searching()).then_some(self.page)
+    }
+
     pub fn view(&self) -> Vec<GroupView> {
         let input = ViewInput {
             cfg: &self.cfg,

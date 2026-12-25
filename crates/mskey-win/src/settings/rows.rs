@@ -47,7 +47,7 @@ const fn with_buttons(buttons: &'static [Cmd], row: Row) -> Row {
     Row { buttons, ..row }
 }
 
-const SAVING: &str = "Lỗi lưu cài đặt";
+const NO_HEADING: &str = "";
 const G_TRY: &str = "Gõ thử";
 const G_METHOD: &str = "Kiểu gõ";
 const G_ACTIVE: &str = "Đang dùng";
@@ -67,7 +67,7 @@ const G_DATA: &str = "Dữ liệu";
 const G_VERSION: &str = "Phiên bản";
 
 pub static ROWS: &[Row] = &[
-    plain(Typing, SAVING, "Không lưu được cài đặt", Info::SaveError, &[Cmd::RetrySave]),
+    plain(Typing, NO_HEADING, "Chưa lưu được thay đổi", Info::SaveError, &[Cmd::RetrySave]),
     row(Typing, G_TRY, "Gõ thử", "", Kind::Try),
     row(Typing, G_METHOD, "Kiểu gõ", "", Kind::Segments),
     choice(Typing, G_ACTIVE, "Bảng mã", Choice::Charset),
@@ -222,6 +222,7 @@ impl Facts<'_> {
         let about = match row.kind {
             Kind::Plain(Info::MacroFooter) => row.group.to_string(),
             Kind::Plain(Info::MacroUndo) => self.label(row),
+            Kind::Plain(Info::SaveError) => "lưu thay đổi".to_string(),
             _ => row.label.to_string(),
         };
         let label = self.button_label(cmd);

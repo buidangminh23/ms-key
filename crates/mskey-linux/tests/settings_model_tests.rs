@@ -248,7 +248,9 @@ fn a_failed_save_keeps_the_value_and_a_retry_stores_it() {
     let reason = state.save_error.clone().expect("the failure is reported");
     assert!(reason.contains("blocked"), "{reason}");
     let view = state.view();
+    assert_eq!((view[0].title.as_str(), view[0].rows.len()), ("", 1));
     assert_eq!(view[0].rows[0].id, RowId::SaveError);
+    assert_eq!((view[0].rows[0].label.as_str(), &view[0].rows[0].sub), ("Chưa lưu được thay đổi", &reason));
     assert_eq!(view[0].rows[0].buttons[0].action, Action::RetrySave);
     assert_eq!(view[0].rows[0].buttons[0].label, "Thử lại");
 

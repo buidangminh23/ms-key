@@ -89,11 +89,12 @@ pub fn show_search(query: &str) {
 
 pub fn snapshot(win: *mut GtkWidget, file: &Path) -> Result<(), String> {
     pump();
+    let_frames_pass();
+    pump();
     write_surface(win, file)
 }
 
-pub fn snapshot_dialog(dialog: *mut GtkWidget, file: &Path) -> Result<(i32, i32), String> {
-    lay_out_hosted(dialog);
+fn let_frames_pass() {
     let settled = std::time::Instant::now();
     while settled.elapsed() < std::time::Duration::from_millis(40) {
         unsafe {
@@ -103,6 +104,11 @@ pub fn snapshot_dialog(dialog: *mut GtkWidget, file: &Path) -> Result<(i32, i32)
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
+}
+
+pub fn snapshot_dialog(dialog: *mut GtkWidget, file: &Path) -> Result<(i32, i32), String> {
+    lay_out_hosted(dialog);
+    let_frames_pass();
     let size = lay_out_hosted(dialog);
     let name = cstr(&file.to_string_lossy());
     unsafe {

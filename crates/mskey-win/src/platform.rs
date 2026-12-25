@@ -1604,12 +1604,14 @@ mod tests {
         let mut known = LastKnown::nothing();
         let (mut config, _) = load(&path, &mut known);
         config.beep_on_switch = !config.beep_on_switch;
+        let prepared = dir.file("prepared.json");
+        write_config(&prepared, &config_with(&["vn", "cli"], Path::new("")));
         let writer = ConfigLock::acquire(&path);
         assert!(writer.is_held());
         std::thread::scope(|scope| {
             let saving = scope.spawn(|| save_config_at(&path, &config, &mut known).map(drop));
             std::thread::sleep(ConfigLock::WAIT / 4);
-            write_config(&path, &config_with(&["vn", "cli"], Path::new("")));
+            fs::rename(&prepared, &path).unwrap();
             drop(writer);
             saving.join().unwrap().unwrap();
         });

@@ -13,8 +13,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialog_helpers::{
-    create_modal_window, current_palette, handle_ctl_color, make_child, make_edit, make_owner_button,
-    read_window_text, register_tool_class, repaint, run_modal_loop, scale_px, set_cue_banner, window_dpi,
+    create_modal_window, current_palette, handle_ctl_color, make_child, make_edit, make_main_button,
+    make_owner_button, read_window_text, register_tool_class, repaint, run_modal_loop, scale_px, set_cue_banner, window_dpi,
     write_window_text,
 };
 use crate::dialog_kit::{self, ListRow};
@@ -226,7 +226,7 @@ pub unsafe extern "system" fn dict_wnd_proc(
             make_child(hwnd, "STATIC", "Thêm từ không bị khôi phục khi gõ", 0, 32, 28, 456, 20, 0, font, dpi);
             let edit = make_edit(hwnd, "", 32, 52, 356, 32, ID_DICT_EDIT, false, font, dpi);
             set_cue_banner(edit, "Nhập từ cần giữ nguyên");
-            make_owner_button(hwnd, "Thêm từ", 396, 52, 92, 32, ID_DICT_ADD, font, dpi);
+            make_main_button(hwnd, "Thêm từ", 396, 52, 92, 32, ID_DICT_ADD, font, dpi);
             make_owner_button(hwnd, "Thêm từ Esc gần nhất", 32, 92, 176, 32, ID_DICT_ADD_ESC, font, dpi);
             make_owner_button(hwnd, "Xoá mục chọn", 216, 92, 124, 32, ID_DICT_DEL, font, dpi);
             let search_edit = make_edit(hwnd, "", 16, 156, 252, 32, ID_DICT_SEARCH, false, font, dpi);

@@ -10,8 +10,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialog_helpers::{
-    clicked_id, create_modal_window, current_palette, handle_ctl_color, make_child, make_edit, make_owner_button,
-    read_window_text, register_tool_class, run_modal_loop, scale_px, window_dpi, write_window_text,
+    clicked_id, create_modal_window, current_palette, handle_ctl_color, make_child, make_edit, make_main_button,
+    make_owner_button, read_window_text, register_tool_class, run_modal_loop, scale_px, window_dpi, write_window_text,
 };
 use crate::dialog_kit;
 use crate::state::with_state;
@@ -112,7 +112,7 @@ pub unsafe extern "system" fn custom_wnd_proc(
                 edits.push(make_edit(hwnd, s, field_x, y, CUSTOM_FIELD_W, 32, 6510 + idx, false, font, dpi));
             }
             make_owner_button(hwnd, "Mặc định", 16, CUSTOM_BUTTONS_Y, 108, 32, ID_CUST_RESET, font, dpi);
-            make_owner_button(hwnd, "Lưu", 212, CUSTOM_BUTTONS_Y, 92, 32, ID_CUST_SAVE, font, dpi);
+            make_main_button(hwnd, "Lưu", 212, CUSTOM_BUTTONS_Y, 92, 32, ID_CUST_SAVE, font, dpi);
             make_owner_button(hwnd, "Đóng", 316, CUSTOM_BUTTONS_Y, 84, 32, ID_CUST_CLOSE, font, dpi);
             CUSTOM_STATE.with(|c| {
                 *c.borrow_mut() = Some(CustomDlg { font, bg_br, in_br, edits });

@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DeferWindowPos, EndDeferWindowPos, GWL_STYLE, GetClientRect, GetParent,
     GetWindowLongW, IsChild, IsWindowVisible, PostMessageW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, WM_ENABLE, WM_ERASEBKGND,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowLongW, WM_ENABLE, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW, WM_SETTEXT, WS_CHILD, WS_GROUP, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
@@ -171,7 +171,7 @@ pub fn create_all(host: HWND) -> Vec<Ctl> {
             continue;
         }
         let heading = heading_row(idx);
-        if !headings.contains(&heading) {
+        if !row.group.is_empty() && !headings.contains(&heading) {
             headings.push(heading);
             maker.label(row.group, row_id(heading, PART_HEADING), Role::Heading, heading);
         }
@@ -237,16 +237,36 @@ fn fill_combo(hwnd: HWND, items: &[String], selected: usize) {
     }
 }
 
+fn set_tab_stop(hwnd: HWND, on: bool) {
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let wanted = if on { style | WS_TABSTOP } else { style & !WS_TABSTOP };
+    if wanted != style {
+        unsafe { SetWindowLongW(hwnd, GWL_STYLE, wanted as i32) };
+    }
+}
+
+pub fn sync_nav() {
+    let Some((ctls, page, searching)) = with_view(|view| (view.ctls.clone(), view.page, view.searching())) else {
+        return;
+    };
+    for ctl in ctls.iter() {
+        if let Role::Nav(shown) = ctl.role {
+            set_check(ctl.hwnd, shown == page && !searching);
+            set_tab_stop(ctl.hwnd, shown == page);
+        }
+    }
+}
+
 pub fn sync_values() {
-    let Some((ctls, cfg, page, vietnamese, dark)) =
-        with_view(|view| (view.ctls.clone(), view.cfg.clone(), view.page, view.vietnamese, view.pal.dark))
+    sync_nav();
+    let Some((ctls, cfg, vietnamese, dark)) =
+        with_view(|view| (view.ctls.clone(), view.cfg.clone(), view.vietnamese, view.pal.dark))
     else {
         return;
     };
     for ctl in ctls.iter() {
         match ctl.role {
             Role::Switch(toggle) => set_check(ctl.hwnd, toggle.get(&cfg)),
-            Role::Nav(shown) => set_check(ctl.hwnd, shown == page),
             Role::Segment(at) => set_check(ctl.hwnd, Choice::Method.selected(&cfg) == at),
             Role::Combo(choice) => fill_combo(ctl.hwnd, &choice.options(&cfg), choice.selected(&cfg)),
             Role::Mode => {
@@ -291,9 +311,10 @@ pub fn apply(host: HWND, ctls: &[Ctl], plan: &Plan, scroll: i32, dpi: i32) {
     }
     let lost = !focus.is_null() && unsafe { IsChild(host, focus) != 0 && IsWindowVisible(focus) == 0 };
     if lost {
-        let fallback = ctls.iter().find(|ctl| {
+        let selected = ctls.iter().find(|ctl| {
             matches!(ctl.role, Role::Nav(_)) && unsafe { SendMessageW(ctl.hwnd, BM_GETCHECK, 0, 0) } == 1
         });
+        let fallback = selected.or_else(|| ctls.iter().find(|ctl| ctl.role == Role::Search));
         if let Some(ctl) = fallback {
             focus_quietly(ctl.hwnd);
         }
@@ -374,6 +395,19 @@ fn button_state(hwnd: HWND, shown: Option<&str>) -> CtlState {
     }
 }
 
+fn without_native_drawing(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if !is_shown(hwnd) {
+        return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+    }
+    unsafe {
+        DefSubclassProc(hwnd, WM_SETREDRAW, 0, 0);
+        let result = DefSubclassProc(hwnd, msg, wp, lp);
+        DefSubclassProc(hwnd, WM_SETREDRAW, 1, 0);
+        invalidate(hwnd);
+        result
+    }
+}
+
 unsafe extern "system" fn button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return 1,
@@ -390,7 +424,15 @@ unsafe extern "system" fn button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             RemoveWindowSubclass(hwnd, Some(button_proc), 1);
         },
         WM_MOUSEMOVE | WM_MOUSELEAVE => track_hover(hwnd, msg),
-        WM_SETFOCUS => announce_focus(hwnd),
+        WM_SETFOCUS => {
+            announce_focus(hwnd);
+            if with_view(|view| view.searching() && view.is_nav(hwnd)) == Some(true) {
+                unsafe { SendMessageW(hwnd, BM_SETDONTCLICK, 1, 0) };
+                let result = without_native_drawing(hwnd, msg, wp, lp);
+                unsafe { SendMessageW(hwnd, BM_SETDONTCLICK, 0, 0) };
+                return result;
+            }
+        }
         WM_LBUTTONDOWN if unsafe { GetFocus() } != hwnd => unsafe {
             SetFocus(hwnd);
         },
@@ -413,16 +455,7 @@ unsafe extern "system" fn button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             | WM_CAPTURECHANGED
             | WM_UPDATEUISTATE
     ) || (msg == WM_MOUSEMOVE && unsafe { GetCapture() } == hwnd);
-    if !draws || !is_shown(hwnd) {
-        return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
-    }
-    unsafe {
-        DefSubclassProc(hwnd, WM_SETREDRAW, 0, 0);
-        let result = DefSubclassProc(hwnd, msg, wp, lp);
-        DefSubclassProc(hwnd, WM_SETREDRAW, 1, 0);
-        invalidate(hwnd);
-        result
-    }
+    if draws { without_native_drawing(hwnd, msg, wp, lp) } else { unsafe { DefSubclassProc(hwnd, msg, wp, lp) } }
 }
 
 unsafe extern "system" fn combo_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {

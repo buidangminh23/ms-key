@@ -29,7 +29,7 @@ use mskey_linux::settings_page::KEY_FOCUS_CLASS;
 use mskey_linux::settings_pages::{Action, Control, MACRO_OFF, RowId, RowView};
 use mskey_linux::settings_run::ensure_gtk_init;
 use mskey_linux::settings_shot::{
-    click_dialog, dialog_button, dialog_buttons, dialog_entries, dialog_texts, fixture_config, focus_order,
+    click_dialog, descendants, dialog_button, dialog_buttons, dialog_entries, dialog_texts, fixture_config, focus_order,
     focus_with_keyboard, gone_flag, has_class, layout_faults, left_edge, open_state, press_tab, pump, rich_fixture,
     scroll_over, show_page, show_search, size_of, snapshot, snapshot_dialog, type_into, type_sample,
 };
@@ -296,6 +296,77 @@ fn search_shows_live_controls(dir: &TempDir) {
     assert_eq!(unsafe { gtk_window_get_focus(win) }, search);
 }
 
+fn highlighted_pages() -> Vec<Page> {
+    let items = with_app(|app| app.chrome.nav_items).unwrap();
+    Page::ALL
+        .into_iter()
+        .zip(items)
+        .filter(|(_, (radio, _))| unsafe { gtk_toggle_button_get_active(*radio) } != 0)
+        .map(|(page, _)| page)
+        .collect()
+}
+
+fn a_search_leaves_no_page_highlighted(dir: &TempDir) {
+    open(&dir.config(), &fixture_config(), (720, 640));
+    let chrome = with_app(|app| app.chrome).unwrap();
+    let search_for = |query: &str| {
+        type_into(chrome.search, query);
+        pump();
+    };
+    show_page(Page::Hotkeys);
+    assert_eq!(highlighted_pages(), [Page::Hotkeys]);
+    search_for("tự");
+    assert_eq!(highlighted_pages(), []);
+    click(chrome.mode_button);
+    assert_eq!(highlighted_pages(), [], "a refresh during the search brought the highlight back");
+    search_for("");
+    assert_eq!(highlighted_pages(), [Page::Hotkeys]);
+
+    for (index, page) in Page::ALL.into_iter().enumerate() {
+        for last in [page, Page::Tone] {
+            show_page(last);
+            search_for("tự");
+            click(chrome.nav_items[index].0);
+            assert_eq!(entry_text(chrome.search), "");
+            assert_eq!(with_app(|app| (app.state.page, app.state.is_searching())), Some((page, false)));
+            assert_eq!(highlighted_pages(), [page]);
+        }
+    }
+}
+
+fn key_chips_end_where_the_other_controls_end(dir: &TempDir) {
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        set_ui_scale(scale);
+        let at = |length: i32| (f64::from(length) * scale).round() as i32;
+        let win = open(&dir.config(), &fixture_config(), (at(720), at(640)));
+        show_page(Page::Hotkeys);
+        let right = |widget: *mut GtkWidget| {
+            let (left, width) = left_edge(widget, win);
+            left + width
+        };
+        let BoundControl::Switch(switch) = item(RowId::Toggle(Toggle::CapsSwitch)).control else {
+            panic!("the Caps Lock row has no switch");
+        };
+        let edge = right(switch);
+        assert_eq!(right(item(RowId::Converter).buttons[0]), edge, "the button at {scale}");
+        let mut seen = 0;
+        for row in bound() {
+            let BoundControl::Keys(button) = row.control else {
+                continue;
+            };
+            let caps: Vec<*mut GtkWidget> =
+                descendants(button).into_iter().filter(|widget| has_class(*widget, "msk-kbd")).collect();
+            let (first, last) = (caps[0], caps[caps.len() - 1]);
+            assert_eq!(right(last), edge, "{:?} at {scale}", row.id);
+            assert_eq!(right(button), edge + at(4), "{:?} lost its click area at {scale}", row.id);
+            assert_eq!(left_edge(button, win).0, left_edge(first, win).0 - at(4), "{:?} at {scale}", row.id);
+            seen += 1;
+        }
+        assert_eq!(seen, 4);
+    }
+    set_ui_scale(1.0);
+}
+
 fn a_failed_save_adds_a_retry_row(dir: &TempDir) {
     let blocker = dir.0.join("blocked");
     fs::write(&blocker, "not a folder").unwrap();
@@ -311,6 +382,8 @@ fn a_failed_save_adds_a_retry_row(dir: &TempDir) {
     pump();
     let top = bound().remove(0);
     assert_eq!(top.id, RowId::SaveError);
+    assert_eq!(label_text(top.label), "Chưa lưu được thay đổi");
+    assert_eq!(with_app(|app| app.shown[0].title.clone()).as_deref(), Some(""));
     assert!(label_text(top.sub).contains("blocked"), "{}", label_text(top.sub));
     assert_eq!(a11y_name(top.buttons[0]), "Thử lại");
     let BoundControl::Switch(widget) = item(id).control else {
@@ -803,6 +876,8 @@ fn the_settings_window_works_on_a_gtk_display() {
     controls_store_every_field(&dir);
     the_mode_key_theme_and_outside_changes_show_at_once(&dir);
     search_shows_live_controls(&dir);
+    a_search_leaves_no_page_highlighted(&dir);
+    key_chips_end_where_the_other_controls_end(&dir);
     a_failed_save_adds_a_retry_row(&dir);
     focus_goes_through_the_navigation_then_the_page(&dir);
     buttons_that_cannot_act_are_not_dead(&dir);

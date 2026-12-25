@@ -8,13 +8,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_NEXT, VK_PRIOR,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_NEXT, VK_PRIOR,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, IDCANCEL, IDOK, IsChild, IsWindowVisible, MINMAXINFO, MSG, PostMessageW,
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_ACTIVATE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SIZE,
 };
 
 use super::controls::{combo_items, focus_quietly};
@@ -294,7 +294,7 @@ pub fn handle_message(host: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
             Some(0)
         }
         WM_SETTINGS_FOCUS => {
-            if KEYBOARD.get() && unsafe { GetKeyState(i32::from(VK_LBUTTON)) } >= 0 {
+            if KEYBOARD.get() {
                 reveal(host, wp as HWND);
             }
             Some(0)
@@ -334,7 +334,7 @@ pub fn pre_translate(host: HWND, msg: &MSG) -> bool {
         return false;
     }
     match msg.message {
-        WM_LBUTTONDOWN => show_focus(false),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => show_focus(false),
         WM_KEYDOWN => {
             show_focus(true);
             let held = |key: u16| unsafe { GetKeyState(i32::from(key)) } < 0;

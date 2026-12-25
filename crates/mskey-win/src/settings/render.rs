@@ -1,10 +1,11 @@
+use std::cell::Cell;
 use std::path::Path;
 use std::ptr;
 
 use mskey_core::{Config, MacroEntry};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, SetFocus, SetKeyboardState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsChild, IsDialogMessageW, MSG, PM_REMOVE,
     PeekMessageW, PostMessageW, RegisterClassExW, SW_SHOWNA, SendMessageW, SetForegroundWindow, ShowWindow,
@@ -70,9 +71,31 @@ pub fn with_window<T: Send + 'static>(
     })
 }
 
+thread_local! {
+    static HELD: Cell<[u8; 256]> = const { Cell::new([0; 256]) };
+}
+
+fn apply_held_keys() {
+    unsafe { SetKeyboardState(HELD.get().as_ptr()) };
+}
+
+pub fn with_keys<T>(down: &[u16], run: impl FnOnce() -> T) -> T {
+    let mut keys = [0u8; 256];
+    for key in down {
+        keys[*key as usize] = 0x80;
+    }
+    let before = HELD.replace(keys);
+    apply_held_keys();
+    let result = run();
+    HELD.set(before);
+    apply_held_keys();
+    result
+}
+
 pub fn pump(host: HWND) {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        apply_held_keys();
         if super::pre_translate(host, &msg) {
             continue;
         }

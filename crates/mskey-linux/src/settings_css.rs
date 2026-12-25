@@ -12,6 +12,7 @@ pub struct Palette {
     pub off: &'static str,
     pub vi: &'static str,
     pub en: &'static str,
+    pub vi_icon: &'static str,
     pub focus: &'static str,
 }
 
@@ -29,6 +30,7 @@ pub const LIGHT: Palette = Palette {
     off: "#8D887F",
     vi: "#D13438",
     en: "#0067B8",
+    vi_icon: "#D13438",
     focus: "#0067B8",
 };
 
@@ -46,6 +48,7 @@ pub const DARK: Palette = Palette {
     off: "#77726A",
     vi: "#D13438",
     en: "#2B88D8",
+    vi_icon: "#F2777A",
     focus: "#2B88D8",
 };
 
@@ -54,8 +57,8 @@ impl Palette {
         if dark { &DARK } else { &LIGHT }
     }
 
-    pub fn accent(&self, vietnamese: bool) -> &'static str {
-        if vietnamese { self.vi } else { self.en }
+    pub fn selected_icon(&self, vietnamese: bool) -> &'static str {
+        if vietnamese { self.vi_icon } else { self.en }
     }
 
     fn named(&self, name: &str) -> Option<&'static str> {
@@ -125,6 +128,7 @@ const SHEET: &str = r#"
 .msk-win .msk-card, .mskey-window .msk-card { border: 1px solid; border-radius: <12>; }
 .msk-win .msk-card, .mskey-window .msk-card { background-color: @card; border-color: @line; }
 .msk-win .msk-row, .mskey-window .msk-row { min-height: <32>; padding: <6> <16>; }
+.msk-win .msk-row.msk-keyrow { padding-right: <12>; }
 .msk-win .msk-sep, .mskey-window .msk-sep { border-top: 1px solid; }
 .msk-win .msk-sep, .mskey-window .msk-sep { border-top-color: @line; }
 .msk-win .msk-none { color: @sub; }
@@ -277,6 +281,20 @@ mod tests {
             }
             assert!(contrast("#FFFFFF", palette.vi) >= 4.5);
             assert!(contrast(palette.focus, palette.page) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn only_the_dark_vietnamese_navigation_icon_leaves_the_accent() {
+        assert_eq!((LIGHT.selected_icon(true), LIGHT.selected_icon(false)), ("#D13438", "#0067B8"));
+        assert_eq!((DARK.selected_icon(true), DARK.selected_icon(false)), ("#F2777A", "#2B88D8"));
+        assert!(contrast(DARK.selected_icon(true), DARK.sel) >= 4.5);
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            assert_eq!(palette.vi, "#D13438");
+            let css = build_css(dark, 1.0, true);
+            assert!(css.contains(".msk-win .msk-cap { background-color: #D13438;"), "{css}");
+            assert!(css.contains(".msk-win switch:checked { background-color: #D13438; }"), "{css}");
+            assert!(!css.contains("#F2777A"), "{css}");
         }
     }
 

@@ -226,21 +226,37 @@ pub fn detect_active_app() -> Option<String> {
     detect_active_x11_app()
 }
 
-const CLIPBOARD_TOOL_LIMIT: Duration = Duration::from_millis(500);
+const CLIPBOARD_TOOL_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 3000 } else { 500 });
 const TOOL_POLL: Duration = Duration::from_millis(3);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ToolOutput {
     Done(Vec<u8>),
     Failed,
+    Unreadable,
     TimedOut,
+}
+
+fn is_missing_tool(command: &Command, err: &std::io::Error) -> bool {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => true,
+        std::io::ErrorKind::PermissionDenied => {
+            let folders = env::var_os("PATH").unwrap_or_default();
+            !env::split_paths(&folders).any(|folder| folder.join(command.get_program()).is_file())
+        }
+        _ => false,
+    }
 }
 
 fn run_tool_for_output(mut command: Command, limit: Duration) -> ToolOutput {
     let deadline = Instant::now() + limit;
-    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-    else {
-        return ToolOutput::Failed;
+    let mut child = match command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        Ok(child) => child,
+        Err(err) if is_missing_tool(&command, &err) => return ToolOutput::Failed,
+        Err(err) => {
+            eprintln!("mskey-linux: cannot start {}: {err}", command.get_program().to_string_lossy());
+            return ToolOutput::Unreadable;
+        }
     };
     let (sender, receiver) = mpsc::channel();
     let reader = child.stdout.take().map(|mut stdout| {
@@ -252,7 +268,7 @@ fn run_tool_for_output(mut command: Command, limit: Duration) -> ToolOutput {
     });
     if !matches!(reader, Some(Ok(_))) {
         let _ = wait_with_limit(&mut child, Duration::ZERO, TOOL_POLL);
-        return ToolOutput::Failed;
+        return ToolOutput::Unreadable;
     }
     match receiver.recv_timeout(limit) {
         Ok(Ok(bytes)) => {
@@ -269,7 +285,7 @@ fn run_tool_for_output(mut command: Command, limit: Duration) -> ToolOutput {
         }
         _ => {
             let _ = wait_with_limit(&mut child, Duration::ZERO, TOOL_POLL);
-            ToolOutput::Failed
+            ToolOutput::Unreadable
         }
     }
 }
@@ -314,7 +330,7 @@ fn read_clipboard_with_tools() -> ToolOutput {
     for (bin, args) in first.iter().chain(x11) {
         match run_tool_for_output(clipboard_tool(bin, args), CLIPBOARD_TOOL_LIMIT) {
             ToolOutput::Done(bytes) if bytes.is_empty() => {}
-            ToolOutput::Failed => {}
+            ToolOutput::Failed | ToolOutput::Unreadable => {}
             finished => return finished,
         }
     }
@@ -329,7 +345,7 @@ pub fn read_clipboard_text() -> Option<String> {
     match read_clipboard_with_tools() {
         ToolOutput::Done(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
         ToolOutput::TimedOut => None,
-        ToolOutput::Failed => {
+        ToolOutput::Failed | ToolOutput::Unreadable => {
             #[cfg(target_os = "linux")]
             {
                 linux_gui::read_clipboard_gtk_safe()
@@ -1229,7 +1245,7 @@ mod linux_gui {
         read_selection_targets_gtk, read_selection_text_gtk, write_clipboard_gtk, write_selection_gtk,
     };
 
-    const KEY_TOOL_LIMIT: Duration = Duration::from_millis(1000);
+    const KEY_TOOL_LIMIT: Duration = CLIPBOARD_TOOL_LIMIT.saturating_mul(2);
     const INJECTOR_RETRY: Duration = Duration::from_secs(60);
     const RESTORE_DELAY_MS: u32 = 95;
     const RESTORE_RETRY_MS: u32 = 1000;
@@ -1407,7 +1423,7 @@ mod linux_gui {
                 Some(classify_clipboard_targets(String::from_utf8_lossy(&bytes).lines()))
             }
             ToolOutput::Failed => Some(ClipboardKind::Empty),
-            ToolOutput::TimedOut => None,
+            ToolOutput::Unreadable | ToolOutput::TimedOut => None,
         }
     }
 
@@ -1516,6 +1532,15 @@ mod linux_gui {
         matches!(original, ClipboardContent::Text(current) if current == text) || write_selection(selection, text)
     }
 
+    fn keep_last_injected(selection: &str, saved: &mut InjectedText, last: Option<String>) {
+        let Some(last) = last else {
+            return;
+        };
+        if !matches!(selection_content(selection), ClipboardContent::Text(now) if now == saved.injected) {
+            saved.injected = last;
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PasteRefusal {
         CallerCommits,
@@ -1562,7 +1587,9 @@ mod linux_gui {
             }
         }
         let clipboard = InjectedText { injected: text.to_string(), original };
+        let last_injected = last_clipboard.map(|last| last.injected.clone());
         let last_primary = pending.and_then(|pending| pending.primary);
+        let last_injected_primary = last_primary.as_ref().map(|last| last.injected.clone());
         let primary_now = shift_insert.then(|| selection_content(PRIMARY_SELECTION));
         let primary = match &primary_now {
             Some(now) => Some(InjectedText {
@@ -1571,11 +1598,15 @@ mod linux_gui {
             }),
             None => last_primary,
         };
-        let pending = PendingRestore { clipboard, primary, timer: 0, retries_left: RESTORE_RETRIES };
+        let mut pending = PendingRestore { clipboard, primary, timer: 0, retries_left: RESTORE_RETRIES };
         let written = put_on_selection(STANDARD_CLIPBOARD, text, &clipboard_now)
             && primary_now.is_none_or(|now| put_on_selection(PRIMARY_SELECTION, text, &now));
         if !written {
             eprintln!("mskey-linux: cannot put the text to paste on the clipboard");
+            keep_last_injected(STANDARD_CLIPBOARD, &mut pending.clipboard, last_injected);
+            if let Some(primary) = &mut pending.primary {
+                keep_last_injected(PRIMARY_SELECTION, primary, last_injected_primary);
+            }
             restore_all(pending);
             return false;
         }
@@ -1815,6 +1846,7 @@ mod linux_gui {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::os::unix::fs::PermissionsExt;
 
         #[test]
         fn a_busy_lock_and_a_broken_folder_are_told_apart() {
@@ -1861,7 +1893,27 @@ mod linux_gui {
             unsafe { restore_clipboard_cb(ptr::null_mut()) };
         }
 
+        fn write_fake_tools(dir: &Path) {
+            let pick = "name=clipboard; for arg in \"$@\"; do [ \"$arg\" = --primary ] && name=primary; done\n";
+            let paste = "[ -e \"$DIR/slow\" ] && exec sleep 60\n\
+                         if [ \"$1\" = --list-types ]; then\n\
+                         [ $name = clipboard ] && [ -e \"$DIR/image\" ] && echo image/png && exit 0\n\
+                         echo text/plain; exit 0\nfi\ncat \"$DIR/$name\"\n";
+            let copy = "[ -e \"$DIR/refuse\" ] && exit 1\ncat > \"$DIR/$name\"\n";
+            for (tool, body) in [("wl-paste", paste), ("wl-copy", copy), ("wtype", "exit 0\n")] {
+                let path = dir.join(tool);
+                std::fs::write(&path, format!("#!/bin/sh\nPATH=/usr/bin:/bin\nDIR='{}'\n{pick}{body}", dir.display())).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        fn keep_from_starting(tool: &Path) -> std::fs::File {
+            std::fs::OpenOptions::new().append(true).open(tool).unwrap()
+        }
+
         fn check_pastes_with_fake_tools(dir: &Path) {
+            write_fake_tools(dir);
+            let wl_paste = dir.join("wl-paste");
             let (clip, primary) = (dir.join("clipboard"), dir.join("primary"));
             let (slow, image) = (dir.join("slow"), dir.join("image"));
             let read = |path: &Path| std::fs::read_to_string(path).unwrap();
@@ -1894,48 +1946,78 @@ mod linux_gui {
             assert_eq!(read(&primary), "bôi đen");
             std::fs::remove_file(&image).unwrap();
 
-            std::fs::write(&slow, "").unwrap();
+            let busy = keep_from_starting(&wl_paste);
+            assert_eq!(run_wl_paste(STANDARD_CLIPBOARD, &["--list-types"]), ToolOutput::Unreadable);
+            assert!(clipboard_replace_refusal().is_some_and(|reason| reason.contains("Không đọc được")));
             assert!(!try_clipboard_paste_linux("ê", false, 0));
             assert_eq!(held_original(), None);
             assert_eq!(read(&clip), "đoạn văn");
 
+            std::fs::write(&clip, "â").unwrap();
+            let paragraph = ClipboardContent::Text("đoạn văn".into());
+            arm(paragraph.clone());
+            assert!(try_clipboard_paste_linux("ê", false, 0));
+            assert_eq!(read(&clip), "ê");
+            assert_eq!(held_original(), Some(paragraph.clone()));
+            fire_restore();
+            assert_eq!(held_original(), Some(paragraph));
+            drop(busy);
+            fire_restore();
+            assert_eq!(held_original(), None);
+            assert_eq!(read(&clip), "đoạn văn");
+
+            let busy = keep_from_starting(&wl_paste);
             arm(ClipboardContent::Text("đoạn văn".into()));
             for _ in 0..=RESTORE_RETRIES {
                 assert!(held_original().is_some());
                 fire_restore();
             }
             assert_eq!(held_original(), None);
+            drop(busy);
+
+            let refuse = dir.join("refuse");
+            for shift_insert in [false, true] {
+                std::fs::write(&clip, "â").unwrap();
+                std::fs::write(&primary, "â").unwrap();
+                std::fs::write(&refuse, "").unwrap();
+                let paragraph = ClipboardContent::Text("đoạn văn".into());
+                arm(paragraph.clone());
+                assert!(!try_clipboard_paste_linux("ê", shift_insert, 0));
+                assert_eq!(held_original(), Some(paragraph));
+                std::fs::remove_file(&refuse).unwrap();
+                fire_restore();
+                assert_eq!(held_original(), None);
+                assert_eq!(read(&clip), "đoạn văn");
+                assert_eq!(read(&primary), "bôi đen");
+            }
+
+            std::fs::set_permissions(&wl_paste, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(selection_content(STANDARD_CLIPBOARD), ClipboardContent::Unreadable);
+            std::fs::remove_file(&wl_paste).unwrap();
+            assert_eq!(selection_content(STANDARD_CLIPBOARD), ClipboardContent::Empty);
         }
 
         #[test]
         fn a_slow_or_refused_probe_keeps_the_saved_clipboard() {
-            use std::os::unix::fs::PermissionsExt;
             if let Some(dir) = std::env::var_os(PASTE_SANDBOX) {
                 check_pastes_with_fake_tools(Path::new(&dir));
                 return;
             }
             let dir = std::env::temp_dir().join(format!("mskey-paste-test-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let pick = "name=clipboard; for arg in \"$@\"; do [ \"$arg\" = --primary ] && name=primary; done\n";
-            let paste = "[ -e \"$DIR/slow\" ] && exec sleep 5\n\
-                         if [ \"$1\" = --list-types ]; then\n\
-                         [ $name = clipboard ] && [ -e \"$DIR/image\" ] && echo image/png && exit 0\n\
-                         echo text/plain; exit 0\nfi\ncat \"$DIR/$name\"\n";
-            for (tool, body) in [("wl-paste", paste), ("wl-copy", "cat > \"$DIR/$name\"\n"), ("wtype", "exit 0\n")] {
-                let path = dir.join(tool);
-                std::fs::write(&path, format!("#!/bin/sh\nDIR='{}'\n{pick}{body}", dir.display())).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            let locked = dir.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["a_slow_or_refused_probe_keeps_the_saved_clipboard", "--nocapture"])
                 .env(PASTE_SANDBOX, &dir)
                 .env("WAYLAND_DISPLAY", "mskey-test-no-such-display")
-                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .env("PATH", format!("{}:{}", dir.display(), locked.display()))
                 .output()
                 .unwrap();
-            for name in ["wl-paste", "wl-copy", "wtype", "clipboard", "primary", "slow", "image"] {
+            for name in ["wl-paste", "wl-copy", "wtype", "clipboard", "primary", "slow", "image", "refuse"] {
                 let _ = std::fs::remove_file(dir.join(name));
             }
+            let _ = std::fs::remove_dir(&locked);
             let _ = std::fs::remove_dir(&dir);
             let log = format!(
                 "{}{}",

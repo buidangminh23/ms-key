@@ -19,10 +19,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::canvas::{Canvas, Shape, text_width};
-use crate::dialog_helpers::{combo_index, current_palette, read_window_text, scale_px, window_dpi};
+use crate::dialog_helpers::{combo_index, current_palette, is_main_button, read_window_text, scale_px, window_dpi};
 use crate::dialog_kit::*;
 use crate::platform::to_wide;
-use crate::theme::{ThemePalette, apply_combo_theme, draw_owner_button};
+use crate::theme::{ThemePalette, apply_combo_theme, paint_button, paint_main_button};
 
 #[allow(clippy::too_many_arguments)]
 pub fn make_combo(
@@ -226,7 +226,14 @@ pub fn handle_draw_item(
     match item.CtlType {
         ODT_BUTTON => {
             let text = read_window_text(item.hwndItem);
-            draw_owner_button(item, &text, pal, font, dpi, backdrop(dialog, item.hwndItem, pal));
+            let (mut canvas, behind) = (canvas()?, backdrop(dialog, item.hwndItem, pal));
+            if is_main_button(item.hwndItem) {
+                let strong = surface_of(dialog)?.strong;
+                paint_main_button(&mut canvas, &text, item.itemState, pal, strong, dpi, behind);
+            } else {
+                paint_button(&mut canvas, &text, item.itemState, pal, font, dpi, behind);
+            }
+            canvas.present(item.hDC, rc.left, rc.top);
         }
         ODT_COMBOBOX if item.itemState & ODS_COMBOBOXEDIT == 0 && item.itemID != u32::MAX => {
             let mut canvas = canvas()?;
@@ -282,6 +289,7 @@ mod tests {
         });
         let surface = Surface {
             dpi: 96,
+            strong: ptr::null_mut(),
             small: ptr::null_mut(),
             chip: ptr::null_mut(),
             icon: ptr::null_mut(),

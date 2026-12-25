@@ -173,6 +173,15 @@ fn a_failed_save_shows_one_row_and_keeps_the_new_value() {
             assert!(placed(retry), "{page:?}");
             let banner = with_view(|view| view.plan.texts.iter().any(|(_, text)| text == "Đĩa đầy")).unwrap();
             assert!(banner, "{page:?}");
+            let first = with_view(|view| {
+                let row = view.ctl_of(retry).unwrap().row;
+                let place = |part: u16| view.plan.place_of(super::layout::row_id(row, part));
+                let heading = place(super::layout::PART_HEADING).is_some();
+                (heading, place(super::layout::PART_LABEL).unwrap(), place(super::layout::PART_SUB).unwrap())
+            });
+            let (heading, label, reason) = first.unwrap();
+            assert!(!heading, "{page:?} the row needs no group heading");
+            assert!(label.bottom <= reason.top, "{page:?}");
         }
         let mut shot = capture(host);
         save(&mut shot, "extra-save-failure-light-100");
@@ -217,6 +226,7 @@ fn search_finds_rows_without_accents_and_escape_returns_to_the_page() {
         assert!(!placed(Role::Empty));
         let titles: Vec<String> = with_view(|view| view.plan.texts.iter().map(|(_, text)| text.clone()).collect()).unwrap();
         assert!(titles.iter().any(|title| title.starts_with("Gõ tắt · ")), "{titles:?}");
+        assert_eq!(selected_pages(), []);
         let before = config().macro_enabled;
         click(host, Role::Switch(Toggle::MacroEnabled));
         assert_eq!(config().macro_enabled, !before);
@@ -239,6 +249,49 @@ fn search_finds_rows_without_accents_and_escape_returns_to_the_page() {
         assert!(placed(Role::Switch(Toggle::ModernTone)) && !placed(Role::Empty));
         search(host, "");
         assert!(placed(Role::Combo(Choice::Mechanism)));
+    });
+}
+
+fn selected_pages() -> Vec<Page> {
+    Page::ALL.into_iter().filter(|page| checked(Role::Nav(*page))).collect()
+}
+
+#[test]
+fn no_page_is_selected_while_searching_and_a_click_on_one_opens_it() {
+    with_window("MSKeyTestSettingsSearchNav", light(), 96, (720, 640), |host| {
+        activate(host);
+        open_page(host, Page::Compat);
+        focus(host, ctl(Role::Search).hwnd);
+        for (typed, selected) in [("go tat", vec![]), ("   ", vec![Page::Compat]), ("go", vec![]), ("", vec![Page::Compat])] {
+            search(host, typed);
+            assert_eq!(selected_pages(), selected, "{typed:?}");
+        }
+
+        search(host, "go tat");
+        refresh(host);
+        assert_eq!(selected_pages(), []);
+        press(host, VK_TAB);
+        assert_eq!(focused_role(), Some(Role::Nav(Page::Compat)));
+        assert_eq!(read_window_text(ctl(Role::Search).hwnd), "go tat", "passing over the navigation keeps the search");
+        press(host, VK_TAB);
+        assert_eq!(focused_role(), Some(Role::Theme));
+        press(host, VK_TAB);
+        assert!(matches!(focused_role(), Some(Role::Button(_) | Role::Switch(_))), "{:?}", focused_role());
+
+        for page in [Page::Compat, Page::Tones] {
+            search(host, "go tat");
+            click(host, Role::Nav(page));
+            assert_eq!(read_window_text(ctl(Role::Search).hwnd), "");
+            assert_eq!((selected_pages(), with_view(|view| view.page)), (vec![page], Some(page)));
+        }
+        search(host, "go tat");
+        focus(host, ctl(Role::Nav(Page::Tones)).hwnd);
+        press(host, VK_DOWN);
+        assert_eq!((selected_pages(), read_window_text(ctl(Role::Search).hwnd)), (vec![Page::Macros], String::new()));
+
+        focus(host, ctl(Role::Switch(Toggle::MacroEnabled)).hwnd);
+        search(host, "khong co gi");
+        assert_eq!(focused_role(), Some(Role::Search));
     });
 }
 

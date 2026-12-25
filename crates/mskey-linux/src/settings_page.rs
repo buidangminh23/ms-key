@@ -275,6 +275,9 @@ fn plain_row(view: &RowView, row: usize, parts: &mut PageParts) -> (*mut GtkWidg
         pack(side, *widget, false);
         unsafe { gtk_label_set_mnemonic_widget(label, *widget) };
     }
+    if matches!(control, BoundControl::Keys(_)) && view.buttons.is_empty() {
+        add_class(holder, "msk-keyrow");
+    }
     let buttons: Vec<*mut GtkWidget> =
         view.buttons.iter().enumerate().map(|(part, button)| make_button(button, row, part, &mut parts.icons)).collect();
     for button in &buttons {

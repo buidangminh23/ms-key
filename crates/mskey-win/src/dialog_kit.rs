@@ -60,6 +60,7 @@ pub const LEFT: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 #[derive(Clone)]
 pub struct Surface {
     pub dpi: i32,
+    pub strong: HFONT,
     pub small: HFONT,
     pub chip: HFONT,
     pub icon: HFONT,
@@ -89,11 +90,12 @@ pub fn open(dialog: HWND, dpi: i32, cards: &[[i32; 4]], lines: &[[i32; 4]]) {
     close(dialog);
     let surface = Surface {
         dpi,
+        strong: create_ui_font(scale_px(14, dpi), true),
         small: create_ui_font(scale_px(12, dpi), false),
         chip: create_ui_font(scale_px(12, dpi), false),
         icon: raw_font(icon_face(), scale_px(10, dpi), 400),
         cards: scaled(cards, dpi),
-        lines: scaled(lines, dpi),
+        lines: scaled(lines, dpi).into_iter().map(|rc| RECT { bottom: rc.top + (dpi / 96).max(1), ..rc }).collect(),
     };
     SURFACES.with(|all| all.borrow_mut().push((dialog as usize, surface)));
 }
@@ -104,7 +106,7 @@ pub fn close(dialog: HWND) {
         all.iter().position(|(known, _)| *known == dialog as usize).map(|at| all.remove(at).1)
     });
     if let Some(surface) = closed {
-        for font in [surface.small, surface.chip, surface.icon] {
+        for font in [surface.strong, surface.small, surface.chip, surface.icon] {
             unsafe { DeleteObject(font) };
         }
     }
@@ -193,7 +195,7 @@ fn span_of(control: HWND) -> Option<Span> {
         return None;
     };
     let visible = height / each.max(1);
-    (visible > 0 && total > visible).then_some(Span { total, visible, top: top.clamp(0, total - visible) })
+    (visible > 0 && total > visible).then(|| Span { total, visible, top: top.clamp(0, total - visible) })
 }
 
 fn set_top(control: HWND, wanted: i32) {
@@ -372,7 +374,7 @@ pub fn make_edit(
     let (side, height) = (s(10), s(h));
     let line = line_height(font).clamp(1, height);
     let top = if multiline { s(8).min(height / 4) } else { (height - line) / 2 };
-    let inner = if multiline { height - top * 2 } else { line };
+    let inner = if multiline { ((height - top * 2) / line).max(1) * line } else { line };
     let style = if multiline { ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL } else { ES_AUTOHSCROLL } as u32;
     let rc = RECT { left: s(x) + side, top: s(y) + top, right: s(x) + s(w) - side, bottom: s(y) + top + inner };
     let hwnd = create(parent, "EDIT", text, WS_TABSTOP | style, rc, id, font);

@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::canvas::text_width;
 use crate::dialog_helpers::{
     clicked_id, combo_index, create_modal_window, current_palette, format_hotkey, handle_ctl_color, make_child,
-    make_combo, make_edit, make_owner_button, read_window_text, register_tool_class, run_modal_loop,
+    make_combo, make_edit, make_main_button, make_owner_button, read_window_text, register_tool_class, run_modal_loop,
     run_modal_loop_with_focus, scale_px, window_dpi, write_window_text,
 };
 use crate::dialog_kit;
@@ -144,7 +144,7 @@ pub unsafe extern "system" fn conv_wnd_proc(
             let edit = make_edit(hwnd, "", 16, 160, 448, 140, ID_CONV_INPUT, true, font, dpi);
             dialog_kit::set_cue_banner(edit, "Dán hoặc gõ văn bản cần chuyển");
             make_owner_button(hwnd, "Đọc Clipboard", 16, 316, 128, 32, ID_CONV_READ, font, dpi);
-            make_owner_button(hwnd, "Chuyển & Chép", 152, 316, 152, 32, ID_CONV_RUN, font, dpi);
+            make_main_button(hwnd, "Chuyển & Chép", 152, 316, 152, 32, ID_CONV_RUN, font, dpi);
             make_owner_button(hwnd, "Đóng", 380, 316, 84, 32, ID_CONV_CLOSE, font, dpi);
             CONV_STATE.with(|c| {
                 *c.borrow_mut() =

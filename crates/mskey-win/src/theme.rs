@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, SetWindowTheme,
+    ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, SetWindowTheme,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{HCURSOR, IDC_ARROW, LoadCursorW, SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 
@@ -40,6 +40,7 @@ pub struct ThemePalette {
     pub button_bg: COLORREF,
     pub button_border: COLORREF,
     pub danger_badge: COLORREF,
+    pub nav_badge: COLORREF,
     pub pick_bg: COLORREF,
     pub pick_text: COLORREF,
     pub pick_border: COLORREF,
@@ -48,6 +49,10 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub fn mode_accent(&self, vietnamese: bool) -> COLORREF {
         if vietnamese { self.danger_badge } else { self.accent }
+    }
+
+    pub fn nav_accent(&self, vietnamese: bool) -> COLORREF {
+        if vietnamese { self.nav_badge } else { self.accent }
     }
 }
 
@@ -114,6 +119,7 @@ pub fn palette_of(dark: bool) -> ThemePalette {
             button_bg: hex(0x1C1B1A),
             button_border: hex(0x3A3835),
             danger_badge: hex(0xD13438),
+            nav_badge: hex(0xF2777A),
             pick_bg: hex(0x33312E),
             pick_text: hex(0xF2F0EC),
             pick_border: hex(0x55514B),
@@ -137,6 +143,7 @@ pub fn palette_of(dark: bool) -> ThemePalette {
             button_bg: hex(0xF6F5F3),
             button_border: hex(0xDEDBD5),
             danger_badge: hex(0xD13438),
+            nav_badge: hex(0xD13438),
             pick_bg: hex(0xE3E0DA),
             pick_text: hex(0x1F1D1A),
             pick_border: hex(0xC9C5BD),
@@ -183,6 +190,7 @@ pub fn high_contrast_palette(colors: &SystemColors) -> ThemePalette {
         button_bg: colors.window,
         button_border: colors.text,
         danger_badge: colors.highlight,
+        nav_badge: colors.highlight,
         pick_bg: colors.highlight,
         pick_text: colors.highlight_text,
         pick_border: colors.text,
@@ -297,22 +305,6 @@ pub fn draw_round_box(hdc: HDC, rc: &RECT, diameter: i32, fill: COLORREF, border
     canvas.present(hdc, rc.left, rc.top);
 }
 
-pub fn draw_owner_button(
-    item: &DRAWITEMSTRUCT,
-    text: &str,
-    pal: ThemePalette,
-    font: HFONT,
-    dpi: i32,
-    backdrop: COLORREF,
-) {
-    let rc = item.rcItem;
-    let Some(mut canvas) = Canvas::new(rc.right - rc.left, rc.bottom - rc.top) else {
-        return;
-    };
-    paint_button(&mut canvas, text, item.itemState, pal, font, dpi, backdrop);
-    canvas.present(item.hDC, rc.left, rc.top);
-}
-
 pub fn paint_button(
     canvas: &mut Canvas,
     text: &str,
@@ -337,6 +329,30 @@ pub fn paint_button(
     canvas.text(text, label, font, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+pub fn paint_main_button(
+    canvas: &mut Canvas,
+    text: &str,
+    state: u32,
+    pal: ThemePalette,
+    font: HFONT,
+    dpi: i32,
+    backdrop: COLORREF,
+) {
+    let (width, height) = (canvas.width(), canvas.height());
+    canvas.fill(backdrop);
+    let mut shape = Shape::new(0, 0, width, height, 8 * dpi / 96);
+    if state & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+        let ring = (2 * dpi / 96).max(2) as f32;
+        canvas.shape(shape, pal.accent);
+        canvas.shape(shape.inset(ring), backdrop);
+        shape = shape.inset(ring * 2.0);
+    }
+    canvas.shape(shape, if state & ODS_SELECTED != 0 { pal.subtle_text } else { pal.text });
+    let padding = (4 * dpi / 96).max(2);
+    let label = RECT { left: padding, top: 0, right: width - padding, bottom: height };
+    canvas.text(text, label, font, pal.window_bg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,7 +372,9 @@ mod tests {
         assert_eq!((light.switch_off, dark.switch_off), (hex(0x8D887F), hex(0x77726A)));
         for pal in [light, dark] {
             assert_eq!(pal.mode_accent(true), hex(0xD13438));
+            assert_eq!(pal.nav_accent(false), pal.accent);
         }
+        assert_eq!((light.nav_accent(true), dark.nav_accent(true)), (hex(0xD13438), hex(0xF2777A)));
         assert_eq!((light.mode_accent(false), dark.mode_accent(false)), (hex(0x0067B8), hex(0x2B88D8)));
     }
 
@@ -378,6 +396,7 @@ mod tests {
             assert_eq!(ink, colors.text);
         }
         assert_eq!((pal.mode_accent(true), pal.mode_accent(false)), (colors.highlight, colors.highlight));
+        assert_eq!((pal.nav_accent(true), pal.nav_accent(false)), (colors.highlight, colors.highlight));
         assert_eq!((pal.pick_bg, pal.pick_text), (colors.highlight, colors.highlight_text));
         let light = high_contrast_palette(&SystemColors { window: colors.text, text: colors.window, ..colors });
         assert!(!light.dark);
@@ -418,6 +437,25 @@ mod tests {
             assert_eq!(canvas.rgb_at(42, 0), to_rgb(pal.button_border));
             assert_eq!(canvas.rgb_at(3, 16), to_rgb(pal.button_bg));
             unsafe { DeleteObject(font) };
+        }
+    }
+
+    #[test]
+    fn the_main_button_is_filled_and_keeps_a_visible_focus_ring() {
+        for pal in [palette_of(false), palette_of(true)] {
+            let to_rgb = |color: COLORREF| (color as u8, (color >> 8) as u8, (color >> 16) as u8);
+            let paint = |state: u32| {
+                let mut canvas = Canvas::new(84, 32).unwrap();
+                paint_main_button(&mut canvas, "", state, pal, ptr::null_mut(), 96, pal.window_bg);
+                canvas
+            };
+            let (mut idle, mut focused, mut pressed) = (paint(0), paint(ODS_FOCUS), paint(ODS_SELECTED));
+            assert_eq!(idle.rgb_at(0, 0), to_rgb(pal.window_bg));
+            assert_eq!((idle.rgb_at(42, 1), idle.rgb_at(42, 16)), (to_rgb(pal.text), to_rgb(pal.text)));
+            assert_eq!(focused.rgb_at(42, 1), to_rgb(pal.accent));
+            assert_eq!(focused.rgb_at(42, 3), to_rgb(pal.window_bg));
+            assert_eq!(focused.rgb_at(42, 16), to_rgb(pal.text));
+            assert_eq!(pressed.rgb_at(42, 16), to_rgb(pal.subtle_text));
         }
     }
 }

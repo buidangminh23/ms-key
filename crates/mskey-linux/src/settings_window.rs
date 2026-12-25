@@ -14,7 +14,7 @@ use crate::gtk_ffi::{
     g_type_check_instance_is_a, gtk_switch_get_type, gtk_window_get_focus_visible,
     gtk_radio_button_new_from_widget, gtk_scrolled_window_get_vadjustment, gtk_scrolled_window_new,
     gtk_scrolled_window_set_policy, gtk_toggle_button_set_active, gtk_toggle_button_set_mode, gtk_widget_destroy,
-    gtk_widget_grab_focus, gtk_widget_hide, gtk_widget_set_hexpand, gtk_widget_set_valign,
+    gtk_widget_grab_focus, gtk_widget_hide, gtk_widget_set_hexpand, gtk_widget_set_no_show_all, gtk_widget_set_valign,
     gtk_widget_set_size_request, gtk_widget_set_tooltip_text, gtk_widget_set_vexpand, gtk_widget_show_all,
     gtk_window_get_focus, gtk_window_new, gtk_window_set_default_size, gtk_window_set_position,
     gtk_window_set_title, gtk_window_set_titlebar,
@@ -183,6 +183,9 @@ fn build_chrome(offscreen: Option<(i32, i32)>) -> Chrome {
         nav_items[index] = build_nav_item(nav_items[0].0, page, index);
         pack(nav, nav_items[index].0, false);
     }
+    let no_page = track(unsafe { gtk_radio_button_new_from_widget(nav_items[0].0) });
+    unsafe { gtk_widget_set_no_show_all(no_page, 1) };
+    pack(nav, no_page, false);
     pack(body, nav, false);
 
     let scroller = track(unsafe { gtk_scrolled_window_new(ptr::null_mut(), ptr::null_mut()) });
@@ -236,6 +239,7 @@ fn build_chrome(offscreen: Option<(i32, i32)>) -> Chrome {
         search,
         nav,
         nav_items,
+        no_page,
         scroller,
         holder,
         fixed_size: offscreen,
@@ -262,9 +266,12 @@ fn sync_chrome(app: &mut App) {
     set_a11y_name(chrome.theme_button, theme_hint);
     let hint = cstr(theme_hint);
     unsafe { gtk_widget_set_tooltip_text(chrome.theme_button, hint.as_ptr()) };
-    let selected = Page::ALL.iter().position(|page| *page == app.state.page).unwrap_or(0);
+    let selected = Page::ALL
+        .iter()
+        .position(|page| Some(*page) == app.state.selected_page())
+        .map_or(chrome.no_page, |index| chrome.nav_items[index].0);
     while_syncing(|| unsafe {
-        gtk_toggle_button_set_active(chrome.nav_items[selected].0, 1);
+        gtk_toggle_button_set_active(selected, 1);
         if read_entry(chrome.search) != app.state.query {
             let query = cstr(&app.state.query);
             gtk_entry_set_text(chrome.search, query.as_ptr());
@@ -275,7 +282,7 @@ fn sync_chrome(app: &mut App) {
 fn paint_icons(app: &App) {
     let vietnamese = app.state.cfg.vietnamese_enabled;
     for (index, page) in Page::ALL.into_iter().enumerate() {
-        let tint = if page == app.state.page { Tint::Accent } else { Tint::Sub };
+        let tint = if Some(page) == app.state.selected_page() { Tint::Selected } else { Tint::Sub };
         let slot = IconSlot { image: app.chrome.nav_items[index].1, name: page.icon(), tint };
         paint_icon(&slot, NAV_ICON, app.dark, vietnamese);
     }

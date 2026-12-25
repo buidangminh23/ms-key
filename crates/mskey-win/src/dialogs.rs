@@ -14,8 +14,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialog_helpers::{
-    clicked_id, create_modal_window, current_palette, handle_ctl_color, make_child, make_edit, make_owner_button,
-    read_window_text, register_tool_class, run_modal_loop, run_modal_loop_with_focus, scale_px, set_cue_banner,
+    clicked_id, create_modal_window, current_palette, handle_ctl_color, make_child, make_edit, make_main_button,
+    make_owner_button, read_window_text, register_tool_class, run_modal_loop, run_modal_loop_with_focus, scale_px, set_cue_banner,
     window_dpi, write_window_text,
 };
 use crate::dialog_kit::{self, ListRow};
@@ -367,7 +367,7 @@ pub unsafe extern "system" fn macro_wnd_proc(
             let val_edit = make_edit(hwnd, "", 180, 52, 308, 32, ID_MAC_VAL, false, font, dpi);
             set_cue_banner(val_edit, EXPANSION_HINT);
             dialog_kit::add_tip(hwnd, val_edit, EXPANSION_TIP);
-            make_owner_button(hwnd, "Thêm / Sửa", 32, 92, 110, 32, ID_MAC_ADD, font, dpi);
+            make_main_button(hwnd, "Thêm / Sửa", 32, 92, 110, 32, ID_MAC_ADD, font, dpi);
             make_owner_button(hwnd, "Bật / Tắt", 150, 92, 92, 32, ID_MAC_TOGGLE, font, dpi);
             make_owner_button(hwnd, "Xoá mục", 250, 92, 92, 32, ID_MAC_DEL, font, dpi);
             let search_edit = make_edit(hwnd, "", 16, 156, 252, 32, ID_MAC_SEARCH, false, font, dpi);
@@ -454,6 +454,11 @@ pub fn suggest_profile_name(name: &str) {
     PROF_INIT_TEXT.with(|text| *text.borrow_mut() = name.to_string());
 }
 
+#[cfg(test)]
+pub fn take_profile_name() -> Option<String> {
+    PROF_RESULT.with(|result| result.borrow_mut().take())
+}
+
 pub fn prompt_profile_name_dialog(parent: HWND, current: &str) -> Option<String> {
     PROF_RESULT.with(|r| *r.borrow_mut() = None);
     PROF_INIT_TEXT.with(|t| *t.borrow_mut() = current.to_string());
@@ -488,7 +493,7 @@ pub unsafe extern "system" fn profile_wnd_proc(
             make_child(hwnd, "STATIC", "Tên hồ sơ", 0, 32, 28, 296, 20, 0, font, dpi);
             let edit = make_edit(hwnd, &init, 32, 52, 296, 32, ID_PROF_EDIT, false, font, dpi);
             set_cue_banner(edit, "vd: Lập trình, Soạn thảo");
-            make_owner_button(hwnd, "Lưu", 168, 116, 84, 32, ID_PROF_OK, font, dpi);
+            make_main_button(hwnd, "Lưu", 168, 116, 84, 32, ID_PROF_OK, font, dpi);
             make_owner_button(hwnd, "Huỷ", 260, 116, 84, 32, ID_PROF_CANCEL, font, dpi);
             PROF_STATE.with(|c| {
                 *c.borrow_mut() = Some(ProfileDlg {

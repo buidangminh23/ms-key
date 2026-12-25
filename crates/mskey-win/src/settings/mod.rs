@@ -192,6 +192,14 @@ impl View {
         scope_of(self.page, &self.query)
     }
 
+    pub fn searching(&self) -> bool {
+        matches!(self.scope(), Scope::Search(_))
+    }
+
+    pub fn is_nav(&self, hwnd: HWND) -> bool {
+        self.ctls.iter().any(|ctl| ctl.hwnd == hwnd && matches!(ctl.role, Role::Nav(_)))
+    }
+
     pub fn ctl(&self, id: u16) -> Option<Ctl> {
         self.ctls.iter().find(|ctl| ctl.id == id).copied()
     }
@@ -402,6 +410,7 @@ fn search_changed(host: HWND, typed: String) {
         changed
     });
     if changed == Some(true) {
+        controls::sync_nav();
         relayout(host);
         redraw(host);
     }

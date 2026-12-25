@@ -195,7 +195,10 @@ fn rows_that_depend_on_the_state_come_and_go() {
     for page in Page::ALL {
         let first = &sections(&Scope::Page(page), &failing)[0];
         assert_eq!(first.rows, [0], "{page:?}");
+        assert_eq!((first.title.as_str(), ROWS[0].label), ("", "Chưa lưu được thay đổi"));
         assert_eq!(failing.sub(&ROWS[0]), "đĩa đầy");
+        assert_eq!(failing.button_label(Cmd::RetrySave), "Thử lại");
+        assert_eq!(failing.button_name(Cmd::RetrySave, &ROWS[0]), "Thử lại lưu thay đổi");
     }
     assert!(failing.shows(&ROWS[row_index(Kind::Plain(Info::MacroUndo)).unwrap()]));
     assert!(!facts(&cfg, &update).shows_button(Cmd::DeleteProfile));

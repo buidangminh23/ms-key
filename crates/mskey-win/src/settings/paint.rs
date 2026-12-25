@@ -125,7 +125,7 @@ impl Painter<'_> {
         } else {
             self.hover(8);
         }
-        let icon_ink = if self.state.checked { view.pal.mode_accent(view.vietnamese) } else { view.pal.subtle_text };
+        let icon_ink = if self.state.checked { view.pal.nav_accent(view.vietnamese) } else { view.pal.subtle_text };
         self.label(page_glyph(page), rect(s(12), 0, s(18), self.height), view.fonts.icon, icon_ink, CENTERED);
         let font = if self.state.checked { view.fonts.strong } else { view.fonts.text };
         let left = s(42);

@@ -4,21 +4,21 @@ use mskey_core::{Config, HotkeyAction, MacroEntry, ThemeMode};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetGlyphIndicesW, MapWindowPoints, SelectObject};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyboardState, SetFocus, SetKeyboardState, VK_CONTROL, VK_RETURN, VK_TAB,
+    GetFocus, SetFocus, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDPREV, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect, PostMessageW, SWP_FRAMECHANGED,
-    SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, WM_ACTIVATE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
+    GW_HWNDPREV, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect, MSG, PostMessageW,
+    SWP_FRAMECHANGED, SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, WM_ACTIVATE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WS_THICKFRAME,
 };
 
 use super::model::{Choice, Cmd, Page, ROWS, Toggle, one_line};
 use super::paint::page_glyph;
-use super::render::{activate, capture, fixture, focus, press, pump, save, with_window};
+use super::render::{activate, capture, fixture, focus, press, pump, save, with_keys, with_window};
 use super::tests::{
     check_layout, checked, click, config, ctl, focused_role, light, page_of, placed, scaled, search, takes_focus,
 };
-use super::{Role, client_size, open_page, refresh, scroll_to, try_field, with_view};
+use super::{Role, client_size, open_page, pre_translate, refresh, scroll_to, try_field, with_view};
 use crate::dialog_helpers::read_window_text;
 use crate::platform::{note_save_outcome, to_wide};
 use crate::state::with_state;
@@ -367,20 +367,40 @@ fn control_f_goes_to_the_search_box_from_anywhere() {
         activate(host);
         open_page(host, Page::System);
         focus(host, ctl(Role::Switch(Toggle::Beep)).hwnd);
-        let mut keys = [0u8; 256];
-        unsafe { GetKeyboardState(keys.as_mut_ptr()) };
-        let before = keys;
-        press(host, b'F' as u16);
-        assert_eq!(focused_role(), Some(Role::Switch(Toggle::Beep)), "F alone does nothing");
-        keys[VK_CONTROL as usize] = 0x80;
-        unsafe {
-            SetKeyboardState(keys.as_ptr());
-            PostMessageW(GetFocus(), WM_KEYDOWN, b'F' as WPARAM, 0);
+        let mut key: MSG = unsafe { std::mem::zeroed() };
+        (key.hwnd, key.message, key.wParam) = (unsafe { GetFocus() }, WM_KEYDOWN, b'F' as WPARAM);
+        for (down, taken) in [(vec![], false), (vec![VK_CONTROL, VK_MENU], false), (vec![VK_CONTROL], true)] {
+            assert_eq!(with_keys(&down, || pre_translate(host, &key)), taken, "{down:?}");
+            let expected = if taken { Role::Search } else { Role::Switch(Toggle::Beep) };
+            assert_eq!(focused_role(), Some(expected), "{down:?}");
         }
-        pump(host);
-        unsafe { SetKeyboardState(before.as_ptr()) };
-        assert_eq!(focused_role(), Some(Role::Search));
         assert_eq!(with_view(|view| view.page), Some(Page::System));
+    });
+}
+
+#[test]
+fn shift_tab_walks_back_through_the_window() {
+    with_window("MSKeyTestSettingsShiftTab", light(), 96, (720, 640), |host| {
+        activate(host);
+        focus(host, ctl(Role::Search).hwnd);
+        press(host, VK_TAB);
+        assert_eq!(focused_role(), Some(Role::Nav(Page::Typing)));
+        with_keys(&[VK_SHIFT], || press(host, VK_TAB));
+        assert_eq!(focused_role(), Some(Role::Search));
+    });
+}
+
+#[test]
+fn keyboard_focus_is_revealed_while_the_mouse_button_is_held() {
+    with_window("MSKeyTestSettingsHeldButton", light(), 96, (640, 480), |host| {
+        activate(host);
+        open_page(host, Page::System);
+        focus(host, ctl(Role::Search).hwnd);
+        press(host, VK_TAB);
+        let button = ctl(Role::Button(Cmd::CheckUpdate)).hwnd;
+        with_keys(&[VK_LBUTTON], || focus(host, button));
+        let (rc, (_, height)) = (rect_in_host(host, button), client_size(host));
+        assert!(rc.top >= 0 && rc.bottom <= height, "{}..{} in {height}", rc.top, rc.bottom);
     });
 }
 
@@ -445,6 +465,24 @@ fn every_page_icon_exists_in_both_icon_fonts() {
             windows_sys::Win32::Graphics::Gdi::DeleteObject(font);
         }
     }
+}
+
+#[test]
+fn the_selected_page_icon_is_lighter_than_the_red_of_the_dark_theme() {
+    let cfg = Config { theme: ThemeMode::Dark, ..fixture() };
+    with_window("MSKeyTestSettingsNavIcon", cfg, 96, (720, 640), |host| {
+        let pal = palette_for(ThemeMode::Dark);
+        open_page(host, Page::System);
+        let mut shot = capture(host);
+        let nav = rect_in_host(host, ctl(Role::Nav(Page::System)).hwnd);
+        assert!(accent_pixels(&mut shot, &nav, 0, to_rgb(pal.nav_accent(true))) > 0);
+        assert_eq!(accent_pixels(&mut shot, &nav, 0, to_rgb(pal.mode_accent(true))), 0);
+        let cap = rect_in_host(host, ctl(Role::Mode).hwnd);
+        assert!(accent_pixels(&mut shot, &cap, 0, to_rgb(pal.mode_accent(true))) > 400);
+        assert!(checked(Role::Switch(Toggle::AutoStart)));
+        let switch = rect_in_host(host, ctl(Role::Switch(Toggle::AutoStart)).hwnd);
+        assert!(accent_pixels(&mut shot, &switch, 0, to_rgb(pal.mode_accent(true))) > 100);
+    });
 }
 
 fn accent_pixels(shot: &mut crate::canvas::Canvas, rc: &RECT, around: i32, accent: (u8, u8, u8)) -> usize {

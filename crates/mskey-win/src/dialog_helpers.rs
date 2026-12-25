@@ -14,10 +14,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateWindowExW,
-    DLGC_BUTTON, DispatchMessageW, GW_OWNER, GetDlgCtrlID, GetLastActivePopup, GetMessageW, GetNextDlgTabItem,
-    GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsChild,
+    DLGC_BUTTON, DispatchMessageW, GW_OWNER, GWL_USERDATA, GetDlgCtrlID, GetLastActivePopup, GetMessageW, GetNextDlgTabItem,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsChild,
     IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, WINDOWPOS, WM_CLOSE, WM_COMMAND, WM_GETDLGCODE, WM_NCDESTROY, WM_SETFONT,
     WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -32,7 +32,21 @@ pub fn scale_px(px: i32, dpi: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCED_DPI: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn force_dpi(dpi: Option<i32>) {
+    FORCED_DPI.set(dpi);
+}
+
 pub fn window_dpi(hwnd: HWND) -> i32 {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_DPI.get() {
+        return forced;
+    }
     let d = unsafe { GetDpiForWindow(hwnd) };
     if d == 0 { 96 } else { d as i32 }
 }
@@ -350,6 +364,29 @@ pub fn make_owner_button(
         font,
         dpi,
     )
+}
+
+const MAIN_ACTION: i32 = 1;
+
+#[allow(clippy::too_many_arguments)]
+pub fn make_main_button(
+    parent: HWND,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+    font: HFONT,
+    dpi: i32,
+) -> HWND {
+    let button = make_owner_button(parent, text, x, y, w, h, id, font, dpi);
+    unsafe { SetWindowLongW(button, GWL_USERDATA, MAIN_ACTION) };
+    button
+}
+
+pub fn is_main_button(button: HWND) -> bool {
+    unsafe { GetWindowLongW(button, GWL_USERDATA) == MAIN_ACTION }
 }
 
 pub fn read_window_text(hwnd: HWND) -> String {

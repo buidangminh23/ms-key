@@ -133,10 +133,14 @@ impl Builder<'_> {
     fn section(&mut self, section: &Section, left: i32, right: i32, top: i32) -> i32 {
         let first = section.rows[0];
         let lines = self.view.lines;
-        let id = row_id(heading_row(first), PART_HEADING);
-        self.plan.place(id, left, top, right - left - self.s(40), lines.heading);
-        self.plan.text(id, section.title.clone());
-        let card_top = top + lines.heading + self.s(8);
+        let card_top = if section.title.is_empty() {
+            top
+        } else {
+            let id = row_id(heading_row(first), PART_HEADING);
+            self.plan.place(id, left, top, right - left - self.s(40), lines.heading);
+            self.plan.text(id, section.title.clone());
+            top + lines.heading + self.s(8)
+        };
         let mut y = card_top + 1;
         for (at, row) in section.rows.iter().enumerate() {
             if at > 0 {
@@ -298,7 +302,8 @@ pub fn plan(view: &View, client_width: i32) -> Plan {
     let left = s(NAV_WIDTH) + s(24);
     let right = (client_width - s(24)).max(left + s(240));
     builder.plan.place(ID_THEME, right - s(28), s(18), s(28), s(28));
-    let mut y = s(24);
+    let untitled = found.first().is_some_and(|section| section.title.is_empty());
+    let mut y = if untitled { s(54) } else { s(24) };
     for section in &found {
         y = builder.section(section, left, right, y) + s(24);
     }
