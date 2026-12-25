@@ -42,10 +42,13 @@ public final class EventTapManager: @unchecked Sendable {
     private var clipboardCache: PendingClipboard?
     private var selectionGeneration: UInt64 = 0
     private var lastUserCommandUptime: TimeInterval = 0
+    private var lastUserCopyUptime: TimeInterval = 0
     private var captureSuspended = false
     private var keyboardLayout: CFData?
     private var holdStrippedKeys: Set<UInt16> = []
     var setSystemCapsLock: @Sendable (Bool) -> Bool = MacCapsLock.setSystemState
+    var frontmostPID: @Sendable () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var isSecureInputEnabled: @Sendable () -> Bool = { IsSecureEventInputEnabled() }
     private let selectionQueue = DispatchQueue(label: "mskey.selection-convert")
     public var onSyncUI: (@Sendable (Bool, String, Bool) -> Void)?
     public var onConvertClipboard: (@Sendable () -> Void)?
@@ -244,8 +247,7 @@ public final class EventTapManager: @unchecked Sendable {
     }
 
     @MainActor
-    func updateKeyboardLayout(isUS: Bool) {
-        let layout = MacAppDetector.currentLayoutData()
+    func updateKeyboardLayout(isUS: Bool, layout: CFData? = MacAppDetector.currentLayoutData()) {
         lock.lock()
         defer { lock.unlock() }
         keyboardLayout = layout
@@ -377,6 +379,7 @@ public final class EventTapManager: @unchecked Sendable {
 
             var copied: String?
             var countAfterCopy = prep.3
+            var abandoned = false
             for _ in 0..<100 where self.isCurrentSelection(generation) {
                 usleep(10_000)
                 let poll = self.runOnMainSync { () -> (Int, String?) in
@@ -385,18 +388,20 @@ public final class EventTapManager: @unchecked Sendable {
                     return (count, count == prep.3 ? nil : pb.string(forType: .string))
                 }
                 let outcome = self.copyPollOutcome(countBefore: prep.3, countNow: poll.0, copyPostedAt: copyPostedAt)
-                if outcome == .abandoned { return }
-                if outcome == .captured {
+                if outcome == .abandoned { abandoned = true }
+                if poll.0 != prep.3 {
                     countAfterCopy = poll.0
                     copied = poll.1
                     break
                 }
             }
 
-            if countAfterCopy == prep.3 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) {
+            if abandoned || countAfterCopy == prep.3 {
+                let observed = countAfterCopy == prep.3 ? nil : countAfterCopy
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(observed == nil ? 1 : 0)) {
                     self.restoreAfterLateCopy(
-                        prep.2, countBefore: prep.3, copyPostedAt: copyPostedAt, generation: generation
+                        prep.2, countBefore: prep.3, countObserved: observed,
+                        copyPostedAt: copyPostedAt, generation: generation
                     )
                 }
                 return
@@ -475,11 +480,10 @@ public final class EventTapManager: @unchecked Sendable {
     }
 
     static func lateCopyNeedsRestore(
-        countBefore: Int, countNow: Int, copyPostedAt: TimeInterval, lastUserCommand: TimeInterval
+        countBefore: Int, countNow: Int, countObserved: Int? = nil,
+        copyPostedAt: TimeInterval, lastUserCopy: TimeInterval
     ) -> Bool {
-        copyPollOutcome(
-            countBefore: countBefore, countNow: countNow, copyPostedAt: copyPostedAt, lastUserCommand: lastUserCommand
-        ) == .captured
+        lastUserCopy < copyPostedAt && countNow != countBefore && countNow == countObserved ?? countNow
     }
 
     enum CopyPollOutcome: Equatable {
@@ -504,18 +508,35 @@ public final class EventTapManager: @unchecked Sendable {
     }
 
     private func restoreAfterLateCopy(
-        _ saved: [[(String, Data)]], countBefore: Int, copyPostedAt: TimeInterval, generation: UInt64
+        _ saved: [[(String, Data)]], countBefore: Int, countObserved: Int?,
+        copyPostedAt: TimeInterval, generation: UInt64
     ) {
         let pb = NSPasteboard.general
         lock.lock()
         let needed = selectionGeneration == generation
             && pendingClipboard == nil
             && Self.lateCopyNeedsRestore(
-                countBefore: countBefore, countNow: pb.changeCount,
-                copyPostedAt: copyPostedAt, lastUserCommand: lastUserCommandUptime
+                countBefore: countBefore, countNow: pb.changeCount, countObserved: countObserved,
+                copyPostedAt: copyPostedAt, lastUserCopy: lastUserCopyUptime
             )
         lock.unlock()
         if needed { PasteboardSnapshot.restore(saved, to: pb) }
+    }
+
+    static func isCopyOrCut(keyCode: UInt16, flags: UInt64, scalar: UInt32?) -> Bool {
+        guard flags & CGEventFlags.maskCommand.rawValue != 0 else { return false }
+        if let letter = scalar.flatMap(UnicodeScalar.init), letter.isASCII, letter.properties.isAlphabetic {
+            return ["c", "x"].contains(letter.properties.lowercaseMapping)
+        }
+        return Int(keyCode) == kVK_ANSI_C || Int(keyCode) == kVK_ANSI_X
+    }
+
+    private func noteUserCommandInsideLock(_ event: CGEvent, keyCode: UInt16) {
+        lastUserCommandUptime = ProcessInfo.processInfo.systemUptime
+        let scalar = Self.extractScalar(from: event, keyCode: keyCode)
+        if Self.isCopyOrCut(keyCode: keyCode, flags: event.flags.rawValue, scalar: scalar) {
+            lastUserCopyUptime = lastUserCommandUptime
+        }
     }
 
     private var hasPendingClipboard: Bool {
@@ -589,7 +610,7 @@ public final class EventTapManager: @unchecked Sendable {
         let sig = hotkeys.handleFlagsChanged(
             preset: config.switch_preset,
             flags: flags,
-            quickCapslockSwitch: config.quickCapslockSwitch && config.holdEnglishKey != .capsLock,
+            quickCapslockSwitch: config.quickCapslockSwitch,
             keyCode: keyCode
         )
         let releasesCapsLock = sig == .toggleVE && Int(keyCode) == kVK_CapsLock && event.flags.contains(.maskAlphaShift)
@@ -680,8 +701,8 @@ public final class EventTapManager: @unchecked Sendable {
         }
 
         let targetPID = pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let secureInput = IsSecureEventInputEnabled()
+        let frontPID = frontmostPID()
+        let secureInput = isSecureInputEnabled()
 
         lock.lock()
         if let holdState = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: nil) {
@@ -733,7 +754,7 @@ public final class EventTapManager: @unchecked Sendable {
             rust.resetAll()
             markBufferInactive(gate)
             if flags & Self.commandModifierMask != 0 {
-                lastUserCommandUptime = ProcessInfo.processInfo.systemUptime
+                noteUserCommandInsideLock(event, keyCode: keyCode)
             }
             lock.unlock()
             if let s = pendingAppSync {
@@ -788,7 +809,7 @@ public final class EventTapManager: @unchecked Sendable {
             if hasAccelMod {
                 rust.resetWord()
                 markBufferInactive("accel")
-                lastUserCommandUptime = ProcessInfo.processInfo.systemUptime
+                noteUserCommandInsideLock(event, keyCode: keyCode)
             }
             lock.unlock()
             if let s = pendingAppSync {
@@ -883,7 +904,7 @@ public final class EventTapManager: @unchecked Sendable {
         } else if let scalar = Self.extractScalar(from: event, keyCode: keyCode) {
             if rust.needsClipboard(for: scalar) {
                 lock.unlock()
-                let clip = runOnMainSync { NSPasteboard.general.string(forType: .string) ?? "" }
+                let clip = Self.clipboardTextForMacro()
                 lock.lock()
                 rust.setClipboardText(clip)
             }
@@ -971,7 +992,7 @@ public final class EventTapManager: @unchecked Sendable {
     private func traceFlagsChanged(_ event: CGEvent, keyCode: UInt16, hidden: Bool, hold: Bool?) {
         let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
         let injected = sourcePID != 0 ? 1 : 0
-        if hidden || IsSecureEventInputEnabled() {
+        if hidden || isSecureInputEnabled() {
             TypingTrace.record("key", "\(TypingTrace.hiddenKey) fl inj=\(injected) -> pass")
             return
         }
@@ -1146,6 +1167,13 @@ public final class EventTapManager: @unchecked Sendable {
 
     static let clipboardWaitMs = 150
     static let clipboardCacheSeconds = 30
+
+    static func clipboardTextForMacro(
+        on queue: DispatchQueue = .main,
+        read: @escaping @Sendable () -> String? = { NSPasteboard.general.string(forType: .string) }
+    ) -> String {
+        MainWork.run(waitMs: clipboardWaitMs, on: queue) { _ in read() } ?? ""
+    }
 
     private func emitViaPasteboard(_ text: String, delayMs: Int, proxy: CGEventTapProxy) -> Bool {
         let injected = MainWork.run(waitMs: Self.clipboardWaitMs) { ticket in

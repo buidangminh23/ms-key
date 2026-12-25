@@ -315,10 +315,8 @@ public struct MacHotkeyTracker: Sendable {
 
     private func computeHoldEnglish(holdKey: HoldEnglishKey, flags: UInt64, keyCode: UInt16?) -> Bool {
         switch holdKey {
-        case .none:
+        case .none, .capsLock:
             return false
-        case .capsLock:
-            return (flags & UInt64(CGEventFlags.maskAlphaShift.rawValue)) != 0
         case .rightShift:
             return resolveHoldModifier(
                 flagOn: (flags & UInt64(CGEventFlags.maskShift.rawValue)) != 0,
