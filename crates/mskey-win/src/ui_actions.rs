@@ -26,23 +26,50 @@ pub fn edit_config(change: impl FnOnce(&mut Config) -> bool) -> Option<Config> {
             cfg
         })
     })?;
-    save_config(&edited);
+    save_config();
     Some(edited)
 }
 
-pub fn replace_config(next: Config) {
-    let (main, startup_changed, effective) = with_state(|st| {
-        let startup_changed = startup_differs(st.engine.config(), &next);
-        st.engine.update_config(next.clone());
-        (st.main_window(), startup_changed, st.effective_vietnamese())
-    });
-    save_config(&next);
-    if startup_changed {
-        sync_startup_setting_in_background(next.auto_start, next.run_as_admin);
+fn swap_derived_config<E>(derive: impl Fn(&Config) -> Result<Config, E>) -> Result<(Config, Config), E> {
+    loop {
+        let before = with_state(|st| st.engine.config().clone());
+        let after = derive(&before)?;
+        if with_state(|st| st.swap_config(&before, &after)) {
+            return Ok((before, after));
+        }
     }
-    crate::ui_paint::rebuild_theme_resources(main);
+}
+
+pub fn rebuild_config<E>(derive: impl Fn(&Config) -> Result<Config, E>) -> Result<Config, E> {
+    let (before, after) = swap_derived_config(derive)?;
+    finish_config_change(&before, &after);
+    Ok(after)
+}
+
+pub fn replace_config(before: &Config, next: &Config) -> bool {
+    let replaced = with_state(|st| st.swap_config(before, next));
+    if replaced {
+        finish_config_change(before, next);
+    }
+    replaced
+}
+
+fn finish_config_change(before: &Config, after: &Config) {
+    let (main, effective) = with_state(|st| (st.main_window(), st.effective_vietnamese()));
+    save_config();
+    if startup_differs(before, after) {
+        sync_startup_setting_in_background(after.auto_start, after.run_as_admin);
+    }
     crate::ui_osd::update_caret_osd(effective);
-    crate::ui_paint::refresh_ui_and_tray(main);
+    crate::ui::refresh_ui_and_tray(main);
+}
+
+pub fn show_reloaded_config(main: HWND) {
+    crate::ui_osd::update_caret_osd(with_state(|st| st.effective_vietnamese()));
+    crate::dialogs::refresh_open_macros();
+    crate::ui_extras::refresh_open_dict();
+    crate::dialog_helpers::retheme_open_dialogs(main);
+    crate::ui::refresh_ui_and_tray(main);
 }
 
 pub fn startup_differs(before: &Config, after: &Config) -> bool {
@@ -172,14 +199,10 @@ pub fn warn_about_file(owner: HWND, what: &str, path: &Path, reason: &str) {
 fn import_config_file(
     owner: HWND,
     path: &Path,
-    import: impl FnOnce(&Config) -> Result<Config, String>,
+    import: impl Fn(&Config) -> Result<Config, String>,
 ) -> bool {
-    let current = with_state(|st| st.engine.config().clone());
-    match import(&current) {
-        Ok(next) => {
-            replace_config(next);
-            true
-        }
+    match rebuild_config(import) {
+        Ok(_) => true,
         Err(reason) => {
             warn_about_file(owner, "Không nhập được tệp, cấu hình hiện tại được giữ nguyên.", path, &reason);
             false
@@ -377,6 +400,53 @@ mod tests {
         assert_eq!(restored.macros, current.macros);
         assert_eq!(restored.user_dict_words, current.user_dict_words);
         assert_eq!(restored.input_method, Config::default().input_method);
+    }
+
+    #[test]
+    fn a_change_landing_during_an_import_or_a_restore_is_kept() {
+        let _state = crate::state::lock_test_state(customised());
+        let change_once = |pending: &std::cell::Cell<bool>, change: fn(&mut Config)| {
+            if pending.replace(false) {
+                with_state(|st| {
+                    let seen = st.engine.config().clone();
+                    let mut outside = seen.clone();
+                    change(&mut outside);
+                    assert!(st.swap_config(&seen, &outside));
+                });
+            }
+        };
+        let pending = std::cell::Cell::new(true);
+        let (before, after) = swap_derived_config(|current| {
+            change_once(&pending, |cfg| cfg.quick_telex = !cfg.quick_telex);
+            overlay_backup(current, &Config::default(), r#"{"beep_on_switch":true}"#)
+        })
+        .unwrap();
+        assert_eq!(before, Config { quick_telex: !customised().quick_telex, ..customised() });
+        assert_eq!(after.quick_telex, before.quick_telex);
+        assert_eq!(with_state(|st| st.engine.config().clone()), after);
+
+        let pending = std::cell::Cell::new(true);
+        let (_, restored) = swap_derived_config(|current| {
+            change_once(&pending, |cfg| cfg.user_dict_words.push("zalo".into()));
+            Ok::<_, String>(restored_defaults(current))
+        })
+        .unwrap();
+        assert_eq!(restored.user_dict_words, ["kubectl", "zalo"]);
+        assert_eq!(with_state(|st| st.engine.config().clone()), restored);
+    }
+
+    #[test]
+    fn a_config_built_from_an_older_one_is_refused() {
+        let _state = crate::state::lock_test_state(customised());
+        assert!(!replace_config(&Config::default(), &Config::default()));
+        assert_eq!(with_state(|st| st.engine.config().clone()), customised());
+    }
+
+    #[test]
+    fn a_refused_import_changes_nothing() {
+        let _state = crate::state::lock_test_state(customised());
+        assert_eq!(rebuild_config(|_| Err("bad")), Err("bad"));
+        assert_eq!(with_state(|st| st.engine.config().clone()), customised());
     }
 
     #[test]

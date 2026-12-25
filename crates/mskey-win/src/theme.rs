@@ -1,35 +1,54 @@
 use std::ptr;
+use std::sync::OnceLock;
 
 use mskey_core::ThemeMode;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, FillRect, HDC, HFONT, LineTo,
-    MoveToEx, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC,
+    CreateFontW, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, FillRect, GetSysColor,
+    GetTextFaceW, HDC, HFONT, SelectObject,
 };
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, SetWindowTheme};
-use windows_sys::Win32::UI::WindowsAndMessaging::{HCURSOR, IDC_ARROW, LoadCursorW};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, SetWindowTheme,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{HCURSOR, IDC_ARROW, LoadCursorW, SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 
+use crate::canvas::{Canvas, Shape};
 use crate::platform::to_wide;
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePalette {
     pub dark: bool,
     pub window_bg: COLORREF,
+    pub nav_bg: COLORREF,
     pub card_bg: COLORREF,
     pub input_bg: COLORREF,
     pub border: COLORREF,
     pub text: COLORREF,
     pub subtle_text: COLORREF,
+    pub hover: COLORREF,
+    pub selected: COLORREF,
+    pub key_bg: COLORREF,
+    pub key_border: COLORREF,
+    pub switch_off: COLORREF,
     pub accent: COLORREF,
     pub button_bg: COLORREF,
     pub button_border: COLORREF,
-    pub tab_inactive_bg: COLORREF,
     pub danger_badge: COLORREF,
+    pub pick_bg: COLORREF,
+    pub pick_text: COLORREF,
+    pub pick_border: COLORREF,
+}
+
+impl ThemePalette {
+    pub fn mode_accent(&self, vietnamese: bool) -> COLORREF {
+        if vietnamese { self.danger_badge } else { self.accent }
+    }
 }
 
 pub fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -71,42 +90,129 @@ fn query_apps_use_light_theme() -> bool {
     if q == 0 { data != 0 } else { true }
 }
 
-pub fn palette_for(mode: ThemeMode) -> ThemePalette {
-    if resolve_is_dark(mode) {
+fn hex(value: u32) -> COLORREF {
+    rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+pub fn palette_of(dark: bool) -> ThemePalette {
+    if dark {
         ThemePalette {
             dark: true,
-            window_bg: rgb(17, 21, 29),
-            card_bg: rgb(26, 32, 43),
-            input_bg: rgb(33, 42, 57),
-            border: rgb(52, 63, 81),
-            text: rgb(237, 242, 250),
-            subtle_text: rgb(163, 178, 200),
-            accent: rgb(105, 176, 255),
-            button_bg: rgb(33, 42, 57),
-            button_border: rgb(97, 116, 144),
-            tab_inactive_bg: rgb(23, 28, 38),
-            danger_badge: rgb(185, 43, 58),
+            window_bg: hex(0x1C1B1A),
+            nav_bg: hex(0x151413),
+            card_bg: hex(0x262523),
+            input_bg: hex(0x1C1B1A),
+            border: hex(0x3A3835),
+            text: hex(0xF2F0EC),
+            subtle_text: hex(0xABA69D),
+            hover: hex(0x2B2927),
+            selected: hex(0x33312E),
+            key_bg: hex(0x33312E),
+            key_border: hex(0x55514B),
+            switch_off: hex(0x77726A),
+            accent: hex(0x2B88D8),
+            button_bg: hex(0x1C1B1A),
+            button_border: hex(0x3A3835),
+            danger_badge: hex(0xD13438),
+            pick_bg: hex(0x33312E),
+            pick_text: hex(0xF2F0EC),
+            pick_border: hex(0x55514B),
         }
     } else {
         ThemePalette {
             dark: false,
-            window_bg: rgb(241, 245, 251),
-            card_bg: rgb(255, 255, 255),
-            input_bg: rgb(255, 255, 255),
-            border: rgb(213, 223, 237),
-            text: rgb(22, 33, 51),
-            subtle_text: rgb(79, 96, 120),
-            accent: rgb(0, 91, 171),
-            button_bg: rgb(255, 255, 255),
-            button_border: rgb(138, 157, 184),
-            tab_inactive_bg: rgb(230, 237, 247),
-            danger_badge: rgb(185, 43, 58),
+            window_bg: hex(0xF6F5F3),
+            nav_bg: hex(0xECEAE6),
+            card_bg: hex(0xFFFFFF),
+            input_bg: hex(0xF6F5F3),
+            border: hex(0xDEDBD5),
+            text: hex(0x1F1D1A),
+            subtle_text: hex(0x66625B),
+            hover: hex(0xE3E0DA),
+            selected: hex(0xFFFFFF),
+            key_bg: hex(0xFFFFFF),
+            key_border: hex(0xC9C5BD),
+            switch_off: hex(0x8D887F),
+            accent: hex(0x0067B8),
+            button_bg: hex(0xF6F5F3),
+            button_border: hex(0xDEDBD5),
+            danger_badge: hex(0xD13438),
+            pick_bg: hex(0xE3E0DA),
+            pick_text: hex(0x1F1D1A),
+            pick_border: hex(0xC9C5BD),
         }
     }
 }
 
-pub fn accent_ink(pal: ThemePalette) -> COLORREF {
-    if pal.dark { rgb(13, 26, 44) } else { rgb(255, 255, 255) }
+#[derive(Clone, Copy)]
+pub struct SystemColors {
+    pub window: COLORREF,
+    pub text: COLORREF,
+    pub gray: COLORREF,
+    pub highlight: COLORREF,
+    pub highlight_text: COLORREF,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_CONTRAST: std::cell::Cell<Option<SystemColors>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn force_high_contrast(colors: Option<SystemColors>) {
+    FORCED_CONTRAST.set(colors);
+}
+
+pub fn high_contrast_palette(colors: &SystemColors) -> ThemePalette {
+    let luminance = |color: COLORREF| (color & 0xFF) * 3 + ((color >> 8) & 0xFF) * 6 + ((color >> 16) & 0xFF);
+    ThemePalette {
+        dark: luminance(colors.window) < luminance(colors.text),
+        window_bg: colors.window,
+        nav_bg: colors.window,
+        card_bg: colors.window,
+        input_bg: colors.window,
+        border: colors.text,
+        text: colors.text,
+        subtle_text: colors.text,
+        hover: colors.window,
+        selected: colors.window,
+        key_bg: colors.window,
+        key_border: colors.text,
+        switch_off: colors.gray,
+        accent: colors.highlight,
+        button_bg: colors.window,
+        button_border: colors.text,
+        danger_badge: colors.highlight,
+        pick_bg: colors.highlight,
+        pick_text: colors.highlight_text,
+        pick_border: colors.text,
+    }
+}
+
+fn high_contrast_colors() -> Option<SystemColors> {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_CONTRAST.get() {
+        return Some(forced);
+    }
+    let mut state: HIGHCONTRASTW = unsafe { std::mem::zeroed() };
+    state.cbSize = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    let known = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, state.cbSize, &mut state as *mut _ as *mut _, 0) };
+    (known != 0 && state.dwFlags & HCF_HIGHCONTRASTON != 0).then(|| unsafe {
+        SystemColors {
+            window: GetSysColor(COLOR_WINDOW),
+            text: GetSysColor(COLOR_WINDOWTEXT),
+            gray: GetSysColor(COLOR_GRAYTEXT),
+            highlight: GetSysColor(COLOR_HIGHLIGHT),
+            highlight_text: GetSysColor(COLOR_HIGHLIGHTTEXT),
+        }
+    })
+}
+
+pub fn palette_for(mode: ThemeMode) -> ThemePalette {
+    match high_contrast_colors() {
+        Some(colors) => high_contrast_palette(&colors),
+        None => palette_of(resolve_is_dark(mode)),
+    }
 }
 
 pub fn arrow_cursor() -> HCURSOR {
@@ -132,26 +238,46 @@ pub fn apply_combo_theme(hwnd: HWND, dark: bool) {
     }
 }
 
-pub fn create_ui_font(height_px: i32, bold: bool) -> HFONT {
-    let name = to_wide("Segoe UI");
+pub const UI_FACE: &str = "Segoe UI";
+const SEMIBOLD_FACE: &str = "Segoe UI Semibold";
+
+pub fn raw_font(face: &str, height_px: i32, weight: i32) -> HFONT {
+    let name = to_wide(face);
+    unsafe { CreateFontW(-height_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, name.as_ptr()) }
+}
+
+pub fn face_of(font: HFONT) -> String {
+    let mut name = [0u16; 64];
     unsafe {
-        CreateFontW(
-            -height_px,
-            0,
-            0,
-            0,
-            if bold { 600 } else { 400 },
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            name.as_ptr(),
-        )
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let previous = SelectObject(dc, font);
+        let len = GetTextFaceW(dc, name.len() as i32, name.as_mut_ptr());
+        SelectObject(dc, previous);
+        DeleteDC(dc);
+        String::from_utf16_lossy(&name[..(len.max(1) - 1) as usize])
     }
+}
+
+pub fn has_face(face: &str) -> bool {
+    let probe = raw_font(face, 16, 400);
+    let found = face_of(probe);
+    unsafe { DeleteObject(probe) };
+    found == face
+}
+
+pub fn icon_face() -> &'static str {
+    static FACE: OnceLock<&'static str> = OnceLock::new();
+    FACE.get_or_init(|| if has_face("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
+}
+
+pub fn strong_face() -> (&'static str, i32) {
+    static FACE: OnceLock<(&'static str, i32)> = OnceLock::new();
+    *FACE.get_or_init(|| if has_face(SEMIBOLD_FACE) { (SEMIBOLD_FACE, 600) } else { (UI_FACE, 700) })
+}
+
+pub fn create_ui_font(height_px: i32, strong: bool) -> HFONT {
+    let (face, weight) = if strong { strong_face() } else { (UI_FACE, 400) };
+    raw_font(face, height_px, weight)
 }
 
 pub fn fill_solid(hdc: HDC, rc: &RECT, color: COLORREF) {
@@ -162,191 +288,136 @@ pub fn fill_solid(hdc: HDC, rc: &RECT, color: COLORREF) {
     }
 }
 
-pub fn draw_round_box(
-    hdc: HDC,
-    rc: &RECT,
-    radius: i32,
-    fill: COLORREF,
-    border: COLORREF,
-) {
-    unsafe {
-        let br = CreateSolidBrush(fill);
-        let pen = CreatePen(PS_SOLID, 1, border);
-        let old_br = SelectObject(hdc, br);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
-    }
-}
-
-pub fn draw_checkbox(
-    hdc: HDC,
-    rc: &RECT,
-    label: &str,
-    checked: bool,
-    pal: ThemePalette,
-    font: HFONT,
-    dpi: i32,
-) {
-    let box_sz = (16 * dpi / 96).max(14);
-    let cy = (rc.top + rc.bottom) / 2;
-    let bx = RECT {
-        left: rc.left,
-        top: cy - box_sz / 2,
-        right: rc.left + box_sz,
-        bottom: cy + box_sz / 2,
+pub fn draw_round_box(hdc: HDC, rc: &RECT, diameter: i32, fill: COLORREF, border: COLORREF) {
+    let Some(mut canvas) = Canvas::over(hdc, rc) else {
+        return;
     };
-    let fill = if checked { pal.accent } else { pal.input_bg };
-    let border = if checked { pal.accent } else { pal.button_border };
-    draw_round_box(hdc, &bx, 4, fill, border);
-    if checked {
-        unsafe {
-            let pen = CreatePen(PS_SOLID, (2 * dpi / 96).max(1), accent_ink(pal));
-            let old = SelectObject(hdc, pen);
-            let x1 = bx.left + box_sz / 4;
-            let y1 = cy;
-            let x2 = bx.left + (box_sz * 7) / 16;
-            let y2 = cy + box_sz / 4;
-            let x3 = bx.right - box_sz / 5;
-            let y3 = cy - box_sz / 4;
-            MoveToEx(hdc, x1, y1, ptr::null_mut());
-            LineTo(hdc, x2, y2);
-            LineTo(hdc, x3, y3);
-            SelectObject(hdc, old);
-            DeleteObject(pen);
-        }
-    }
-    unsafe {
-        let old_font = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, pal.text);
-        let mut tx = RECT {
-            left: bx.right + (8 * dpi / 96),
-            top: rc.top,
-            right: rc.right,
-            bottom: rc.bottom,
-        };
-        let mut w = to_wide(label);
-        DrawTextW(
-            hdc,
-            w.as_mut_ptr(),
-            -1,
-            &mut tx,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(hdc, old_font);
-    }
-}
-
-pub fn draw_radio(
-    hdc: HDC,
-    rc: &RECT,
-    label: &str,
-    selected: bool,
-    pal: ThemePalette,
-    font: HFONT,
-    dpi: i32,
-) {
-    let sz = (16 * dpi / 96).max(14);
-    let cy = (rc.top + rc.bottom) / 2;
-    let cx = rc.left + sz / 2;
-    unsafe {
-        let pen = CreatePen(
-            PS_SOLID,
-            1,
-            if selected { pal.accent } else { pal.button_border },
-        );
-        let br = CreateSolidBrush(pal.input_bg);
-        let old_pen = SelectObject(hdc, pen);
-        let old_br = SelectObject(hdc, br);
-        Ellipse(hdc, cx - sz / 2, cy - sz / 2, cx + sz / 2, cy + sz / 2);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
-
-        if selected {
-            let dot = CreateSolidBrush(pal.accent);
-            let npen = CreatePen(PS_SOLID, 1, pal.accent);
-            let op = SelectObject(hdc, npen);
-            let ob = SelectObject(hdc, dot);
-            let r = (sz / 4).max(4);
-            Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
-            SelectObject(hdc, ob);
-            SelectObject(hdc, op);
-            DeleteObject(dot);
-            DeleteObject(npen);
-        }
-
-        let old_font = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT as i32);
-        SetTextColor(hdc, pal.text);
-        let mut tx = RECT {
-            left: rc.left + sz + (8 * dpi / 96),
-            top: rc.top,
-            right: rc.right,
-            bottom: rc.bottom,
-        };
-        let mut w = to_wide(label);
-        DrawTextW(
-            hdc,
-            w.as_mut_ptr(),
-            -1,
-            &mut tx,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(hdc, old_font);
-    }
+    let shape = Shape::new(0, 0, canvas.width(), canvas.height(), diameter / 2);
+    canvas.boxed(shape, fill, border);
+    canvas.present(hdc, rc.left, rc.top);
 }
 
 pub fn draw_owner_button(
     item: &DRAWITEMSTRUCT,
     text: &str,
-    primary: bool,
     pal: ThemePalette,
     font: HFONT,
     dpi: i32,
+    backdrop: COLORREF,
 ) {
-    let pressed = (item.itemState & ODS_SELECTED) != 0;
-    let (fill, border, fg) = if primary {
-        let fill = if pressed { pal.text } else { pal.accent };
-        (fill, fill, accent_ink(pal))
-    } else {
-        let fill = if pressed { pal.tab_inactive_bg } else { pal.button_bg };
-        (fill, pal.button_border, pal.text)
+    let rc = item.rcItem;
+    let Some(mut canvas) = Canvas::new(rc.right - rc.left, rc.bottom - rc.top) else {
+        return;
     };
-    draw_round_box(item.hDC, &item.rcItem, 8 * dpi / 96, fill, border);
-    unsafe {
-        let old_font = SelectObject(item.hDC, font);
-        SetBkMode(item.hDC, TRANSPARENT as i32);
-        SetTextColor(item.hDC, fg);
-        let mut w = to_wide(text);
-        let padding = (4 * dpi / 96).max(2);
-        let mut tx = RECT { left: item.rcItem.left + padding, right: item.rcItem.right - padding, ..item.rcItem };
-        DrawTextW(
-            item.hDC,
-            w.as_mut_ptr(),
-            -1,
-            &mut tx,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-        SelectObject(item.hDC, old_font);
-    }
-    draw_item_focus(item, dpi);
+    paint_button(&mut canvas, text, item.itemState, pal, font, dpi, backdrop);
+    canvas.present(item.hDC, rc.left, rc.top);
 }
 
-pub fn draw_item_focus(item: &DRAWITEMSTRUCT, dpi: i32) {
-    if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
-        let inset = (2 * dpi / 96).max(2);
-        let rc = RECT {
-            left: item.rcItem.left + inset,
-            top: item.rcItem.top + inset,
-            right: item.rcItem.right - inset,
-            bottom: item.rcItem.bottom - inset,
+pub fn paint_button(
+    canvas: &mut Canvas,
+    text: &str,
+    state: u32,
+    pal: ThemePalette,
+    font: HFONT,
+    dpi: i32,
+    backdrop: COLORREF,
+) {
+    let pressed = state & ODS_SELECTED != 0;
+    let focused = state & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS;
+    let (width, height) = (canvas.width(), canvas.height());
+    canvas.fill(backdrop);
+    let shape = Shape::new(0, 0, width, height, 8 * dpi / 96);
+    canvas.boxed(shape, if pressed { pal.border } else { pal.button_bg }, pal.button_border);
+    if focused {
+        canvas.ring(shape, (2 * dpi / 96).max(2) as f32, pal.accent);
+    }
+    let padding = (4 * dpi / 96).max(2);
+    let label = RECT { left: padding, top: 0, right: width - padding, bottom: height };
+    let ink = if state & ODS_DISABLED != 0 { pal.subtle_text } else { pal.text };
+    canvas.text(text, label, font, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_palettes_use_the_approved_colours() {
+        let (light, dark) = (palette_of(false), palette_of(true));
+        assert_eq!((light.window_bg, dark.window_bg), (hex(0xF6F5F3), hex(0x1C1B1A)));
+        assert_eq!((light.nav_bg, dark.nav_bg), (hex(0xECEAE6), hex(0x151413)));
+        assert_eq!((light.card_bg, dark.card_bg), (hex(0xFFFFFF), hex(0x262523)));
+        assert_eq!((light.border, dark.border), (hex(0xDEDBD5), hex(0x3A3835)));
+        assert_eq!((light.text, dark.text), (hex(0x1F1D1A), hex(0xF2F0EC)));
+        assert_eq!((light.subtle_text, dark.subtle_text), (hex(0x66625B), hex(0xABA69D)));
+        assert_eq!((light.hover, dark.hover), (hex(0xE3E0DA), hex(0x2B2927)));
+        assert_eq!((light.selected, dark.selected), (hex(0xFFFFFF), hex(0x33312E)));
+        assert_eq!((light.key_border, dark.key_border), (hex(0xC9C5BD), hex(0x55514B)));
+        assert_eq!((light.switch_off, dark.switch_off), (hex(0x8D887F), hex(0x77726A)));
+        for pal in [light, dark] {
+            assert_eq!(pal.mode_accent(true), hex(0xD13438));
+        }
+        assert_eq!((light.mode_accent(false), dark.mode_accent(false)), (hex(0x0067B8), hex(0x2B88D8)));
+    }
+
+    #[test]
+    fn high_contrast_colours_replace_the_whole_palette() {
+        let colors = SystemColors {
+            window: rgb(0, 0, 0),
+            text: rgb(255, 255, 255),
+            gray: rgb(0, 255, 0),
+            highlight: rgb(0, 255, 255),
+            highlight_text: rgb(0, 0, 1),
         };
-        unsafe { DrawFocusRect(item.hDC, &rc) };
+        let pal = high_contrast_palette(&colors);
+        assert!(pal.dark);
+        for surface in [pal.window_bg, pal.nav_bg, pal.card_bg, pal.input_bg, pal.button_bg, pal.key_bg] {
+            assert_eq!(surface, colors.window);
+        }
+        for ink in [pal.text, pal.subtle_text, pal.border, pal.key_border] {
+            assert_eq!(ink, colors.text);
+        }
+        assert_eq!((pal.mode_accent(true), pal.mode_accent(false)), (colors.highlight, colors.highlight));
+        assert_eq!((pal.pick_bg, pal.pick_text), (colors.highlight, colors.highlight_text));
+        let light = high_contrast_palette(&SystemColors { window: colors.text, text: colors.window, ..colors });
+        assert!(!light.dark);
+    }
+
+    #[test]
+    fn strong_text_uses_a_real_semibold_face() {
+        use crate::canvas::text_width;
+        let strong = create_ui_font(14, true);
+        let (face, weight) = strong_face();
+        assert_eq!(face_of(strong), face);
+        if has_face(SEMIBOLD_FACE) {
+            assert_eq!((face, weight), (SEMIBOLD_FACE, 600));
+            let smeared = raw_font(UI_FACE, 14, 600);
+            let sample = "Dấu và chính tả";
+            assert!(text_width(sample, strong) < text_width(sample, smeared));
+            unsafe { DeleteObject(smeared) };
+        }
+        let plain = create_ui_font(14, false);
+        assert_eq!(face_of(plain), UI_FACE);
+        unsafe {
+            DeleteObject(strong);
+            DeleteObject(plain);
+        }
+    }
+
+    #[test]
+    fn a_dialog_button_has_clean_corners_and_no_special_outline() {
+        for pal in [palette_of(false), palette_of(true)] {
+            let font = create_ui_font(14, false);
+            let mut canvas = Canvas::new(84, 32).unwrap();
+            canvas.fill(rgb(240, 240, 240));
+            paint_button(&mut canvas, "Lưu", 0, pal, font, 96, pal.card_bg);
+            let to_rgb = |color: COLORREF| (color as u8, (color >> 8) as u8, (color >> 16) as u8);
+            for (x, y) in [(0, 0), (83, 0), (0, 31), (83, 31)] {
+                assert_eq!(canvas.rgb_at(x, y), to_rgb(pal.card_bg), "{x},{y}");
+            }
+            assert_eq!(canvas.rgb_at(42, 0), to_rgb(pal.button_border));
+            assert_eq!(canvas.rgb_at(3, 16), to_rgb(pal.button_bg));
+            unsafe { DeleteObject(font) };
+        }
     }
 }

@@ -19,7 +19,7 @@ fn run_platform(args: &[String]) -> i32 {
         sync_autostart_from_config();
         ensure_ibus_daemon_running();
         return match login_task(&load_config()) {
-            LoginTask::OpenSettings => mskey_linux::gtk_ui::run_setup_ui(None),
+            LoginTask::OpenSettings => mskey_linux::settings_run::run_setup_ui(None),
             LoginTask::AnnounceUpdate => {
                 mskey_linux::linux_extra::announce_new_release_at_login();
                 0
@@ -28,14 +28,30 @@ fn run_platform(args: &[String]) -> i32 {
         };
     }
     if args.iter().any(|a| a == "--convert") {
-        return mskey_linux::gtk_ui::run_converter_only();
+        return mskey_linux::settings_run::run_converter_only();
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--render-settings") {
+        let Some(dir) = args.get(pos + 1) else {
+            eprintln!("mskey-linux: --render-settings needs a folder");
+            return 2;
+        };
+        return match mskey_linux::settings_shot::render_all(std::path::Path::new(dir)) {
+            Ok(count) => {
+                println!("rendered={count}");
+                0
+            }
+            Err(err) => {
+                eprintln!("mskey-linux: {err}");
+                1
+            }
+        };
     }
     if let Some(pos) = args.iter().position(|a| a == "--verify-smoke") {
         let out = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("smoke_linux.txt");
-        return mskey_linux::gtk_ui::run_setup_ui(Some(out));
+        return mskey_linux::settings_run::run_setup_ui(Some(out));
     }
     sync_autostart_from_config();
-    mskey_linux::gtk_ui::run_setup_ui(None)
+    mskey_linux::settings_run::run_setup_ui(None)
 }
 
 #[cfg(not(target_os = "linux"))]

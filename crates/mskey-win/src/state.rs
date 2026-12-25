@@ -16,6 +16,7 @@ pub const WM_APP_UPDATE_CARET_OSD: u32 = 0x8008;
 pub const WM_APP_UPDATE_RESULT: u32 = 0x8009;
 pub const WM_APP_SAVE_CONFIG: u32 = 0x800A;
 pub const WM_APP_CONVERT_CLIPBOARD: u32 = 0x800B;
+pub const WM_APP_CONFIG_RELOADED: u32 = 0x800E;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AltTap {
@@ -280,6 +281,23 @@ impl AppState {
         self.engine.set_vietnamese_enabled(enabled);
     }
 
+    pub fn swap_config(&mut self, expected: &Config, next: &Config) -> bool {
+        let current = self.engine.config();
+        if current != expected {
+            return false;
+        }
+        let types_differently = current.vietnamese_enabled != next.vietnamese_enabled
+            || current.input_method != next.input_method
+            || current.charset != next.charset
+            || current.custom_keymap != next.custom_keymap;
+        self.engine.update_config(next.clone());
+        if types_differently {
+            self.ctrl_shift = Default::default();
+            self.engine.reset_all();
+        }
+        true
+    }
+
     pub fn update_keyboard_relayed(&mut self, relayed: bool) -> bool {
         if relayed == self.keyboard_relayed {
             return false;
@@ -393,6 +411,33 @@ mod tests {
         assert!(!st.forget_unseen_keys(true));
         assert!(st.caps_lock_on);
         test_keys::set_caps_lock(false);
+    }
+
+    #[test]
+    fn a_reloaded_config_never_replaces_a_newer_change() {
+        let mut st = AppState::new(Config::default());
+        let seen = st.engine.config().clone();
+        let next = Config { beep_on_switch: !seen.beep_on_switch, ..seen.clone() };
+        st.set_user_vietnamese(!seen.vietnamese_enabled);
+        assert!(!st.swap_config(&seen, &next));
+        assert_eq!(st.engine.config().beep_on_switch, seen.beep_on_switch);
+
+        let seen = st.engine.config().clone();
+        assert!(st.swap_config(&seen, &next));
+        assert_eq!(*st.engine.config(), next);
+    }
+
+    #[test]
+    fn a_reloaded_config_drops_the_word_only_when_typing_changes() {
+        let mut st = AppState::new(Config::default());
+        let seen = st.engine.config().clone();
+        st.engine.process_key('t');
+        let louder = Config { beep_on_switch: !seen.beep_on_switch, ..seen.clone() };
+        assert!(st.swap_config(&seen, &louder));
+        assert_eq!(st.engine.current_word(), "t");
+        let vni = Config { input_method: mskey_core::InputMethod::Vni, ..louder.clone() };
+        assert!(st.swap_config(&louder, &vni));
+        assert_eq!(st.engine.current_word(), "");
     }
 
     #[test]

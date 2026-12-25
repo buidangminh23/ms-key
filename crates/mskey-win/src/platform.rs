@@ -12,15 +12,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use mskey_core::Config;
+use mskey_core::{Config, ConfigLock};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, LocalFree,
+    CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_SHARE_READ, FindCloseChangeNotification, FindFirstChangeNotificationW,
+    FindNextChangeNotification,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
@@ -30,8 +35,8 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CreateMutexW, GetCurrentProcess, GetCurrentThreadId, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -40,12 +45,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, PostMessageW, SW_SHOWNORMAL,
 };
 
-use crate::state::WM_APP_OPEN_MAIN;
+use crate::state::{WM_APP_CONFIG_RELOADED, WM_APP_OPEN_MAIN, with_state};
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const RELAUNCH_WAIT_ATTEMPTS: u32 = 160;
 const CONFIG_READ_ATTEMPTS: u32 = 10;
 const CONFIG_READ_PAUSE: Duration = Duration::from_millis(100);
+const CONFIG_SETTLE: Duration = Duration::from_millis(100);
+const CONFIG_WATCH_RETRY: Duration = Duration::from_secs(5);
 const LAST_SAVE_WAIT: Duration = Duration::from_secs(3);
 const LAST_SYNC_WAIT: Duration = Duration::from_millis(1500);
 
@@ -250,8 +257,8 @@ impl LastKnown {
 
 static LAST_KNOWN: Mutex<LastKnown> = Mutex::new(LastKnown::nothing());
 static SAVE_FAILURE_SHOWN: AtomicBool = AtomicBool::new(false);
-static SAVE_QUEUE: JobQueue<Config> =
-    JobQueue::new("mskey-config-save", store_config, |_, _| {});
+static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static SAVE_QUEUE: JobQueue<()> = JobQueue::new("mskey-config-save", store_config, |_, _| {});
 static SYNC_QUEUE: SyncQueue = new_sync_queue();
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -291,6 +298,7 @@ fn load_config_at(
     attempts: u32,
     pause: Duration,
 ) -> (Config, Option<io::Error>) {
+    let _lock = ConfigLock::acquire(path);
     let stored = match read_stored_config(path, attempts, pause) {
         Ok(stored) => stored,
         Err(err) => {
@@ -318,23 +326,47 @@ fn load_config_at(
     (config, None)
 }
 
-pub fn save_config(cfg: &Config) {
-    SAVE_QUEUE.push(cfg.clone());
+pub fn save_config() {
+    if cfg!(test) {
+        return;
+    }
+    SAVE_QUEUE.push(());
 }
 
-fn store_config(cfg: Config) {
+pub fn save_error() -> Option<String> {
+    locked(&SAVE_ERROR).clone()
+}
+
+pub fn note_save_outcome(error: Option<String>) -> bool {
+    let mut slot = locked(&SAVE_ERROR);
+    let changed = *slot != error;
+    *slot = error;
+    changed
+}
+
+fn announce_save_outcome(error: Option<String>) -> bool {
+    let main = with_state(|st| st.main_hwnd) as windows_sys::Win32::Foundation::HWND;
+    if note_save_outcome(error) && !main.is_null() {
+        unsafe { PostMessageW(main, crate::state::WM_APP_SYNC_UI, 0, 0) };
+    }
+    !main.is_null() && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(main) } != 0
+}
+
+fn store_config((): ()) {
     let path = config_file_path();
-    let stored = save_config_at(&path, &cfg, &mut locked(&LAST_KNOWN));
+    let stored = save_current_config_at(&path, &LAST_KNOWN, current_config);
     match stored {
         Ok(push) => {
             SAVE_FAILURE_SHOWN.store(false, Ordering::Release);
+            announce_save_outcome(None);
             if let Some(push) = push {
                 SYNC_QUEUE.push(push);
             }
         }
         Err(err) => {
             crate::crash::log_error(&format!("cannot write {}: {err}", path.display()));
-            if first_failure(&SAVE_FAILURE_SHOWN) {
+            let shown_in_window = announce_save_outcome(Some(err.to_string()));
+            if !shown_in_window && first_failure(&SAVE_FAILURE_SHOWN) {
                 warn_in_background(format!(
                     "Không lưu được cấu hình. Thay đổi vừa rồi sẽ mất khi MS Key đóng.\n\n{}\n{err}",
                     path.display()
@@ -348,11 +380,150 @@ fn first_failure(shown: &AtomicBool) -> bool {
     !shown.swap(true, Ordering::AcqRel)
 }
 
+fn current_config() -> Config {
+    with_state(|st| st.engine.config().clone())
+}
+
+fn save_current_config_at(
+    path: &Path,
+    known: &Mutex<LastKnown>,
+    current: impl FnOnce() -> Config,
+) -> io::Result<Option<SyncPush>> {
+    let mut known = locked(known);
+    save_config_at(path, &current(), &mut known)
+}
+
+#[derive(Debug)]
+struct Reloaded {
+    before: Config,
+    after: Config,
+    has_unsaved_changes: bool,
+}
+
+fn reload_config_at(
+    path: &Path,
+    known: &Mutex<LastKnown>,
+    current: impl Fn() -> Config,
+    swap: impl Fn(&Config, &Config) -> bool,
+) -> io::Result<Option<Reloaded>> {
+    let mut known = locked(known);
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if known.file.as_ref() == Some(&bytes) {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let (Some(base), Some((stored, false))) = (known.settings.clone(), Config::load_json(&text)) else {
+        return Ok(None);
+    };
+    loop {
+        let before = current();
+        let Some((after, _)) = merge_into_unseen_config(&before, &base, &text)
+            .and_then(|merged| Config::load_json(&merged))
+        else {
+            return Ok(None);
+        };
+        if swap(&before, &after) {
+            let has_unsaved_changes = after != stored;
+            let settings = stored.to_json_pretty().ok();
+            *known = LastKnown { settings, file: Some(bytes), detached: false };
+            return Ok(Some(Reloaded { before, after, has_unsaved_changes }));
+        }
+    }
+}
+
+fn take_outside_changes() -> io::Result<()> {
+    let swap = |before: &Config, after: &Config| with_state(|st| st.swap_config(before, after));
+    let reloaded = reload_config_at(&config_file_path(), &LAST_KNOWN, current_config, swap)?;
+    let Some(Reloaded { before, after, has_unsaved_changes }) = reloaded else {
+        return Ok(());
+    };
+    if has_unsaved_changes {
+        save_config();
+    }
+    if before == after {
+        return Ok(());
+    }
+    if crate::ui_actions::startup_differs(&before, &after) {
+        sync_startup_setting_in_background(after.auto_start, after.run_as_admin);
+    }
+    let window = with_state(|st| st.main_window());
+    if !window.is_null() && unsafe { PostMessageW(window, WM_APP_CONFIG_RELOADED, 0, 0) } == 0 {
+        crate::crash::log_error("cannot show the settings changed by another program");
+    }
+    Ok(())
+}
+
+fn watch_folder(folder: &Path, mut check: impl FnMut() -> bool) -> io::Result<()> {
+    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+    let changes = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+    let watch = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, changes) };
+    if watch == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut ended = Ok(());
+    while check() {
+        let changed = unsafe { WaitForSingleObject(watch, INFINITE) } == WAIT_OBJECT_0;
+        std::thread::sleep(CONFIG_SETTLE);
+        if !changed || unsafe { FindNextChangeNotification(watch) } == 0 {
+            ended = Err(io::Error::last_os_error());
+            break;
+        }
+    }
+    unsafe { FindCloseChangeNotification(watch) };
+    ended
+}
+
+fn follow_config_file() {
+    let path = config_file_path();
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let unreadable = AtomicBool::new(false);
+    let unwatched = AtomicBool::new(false);
+    let check = || {
+        for attempt in 1..=CONFIG_READ_ATTEMPTS {
+            match take_outside_changes() {
+                Ok(()) => {
+                    unreadable.store(false, Ordering::Relaxed);
+                    break;
+                }
+                Err(_) if attempt < CONFIG_READ_ATTEMPTS => std::thread::sleep(CONFIG_READ_PAUSE),
+                Err(err) => {
+                    if first_failure(&unreadable) {
+                        crate::crash::log_error(&format!("cannot read {}: {err}", path.display()));
+                    }
+                }
+            }
+        }
+        true
+    };
+    loop {
+        let watched = fs::create_dir_all(folder).and_then(|()| watch_folder(folder, check));
+        if let Err(err) = watched
+            && first_failure(&unwatched)
+        {
+            crate::crash::log_error(&format!("cannot watch {}: {err}", folder.display()));
+        }
+        std::thread::sleep(CONFIG_WATCH_RETRY);
+        check();
+    }
+}
+
+pub fn watch_config_file() {
+    let watcher = std::thread::Builder::new().name("mskey-config-watch".into()).spawn(follow_config_file);
+    if let Err(err) = watcher {
+        crate::crash::log_error(&format!("cannot watch the settings file: {err}"));
+    }
+}
+
 fn save_config_at(
     path: &Path,
     cfg: &Config,
     known: &mut LastKnown,
 ) -> io::Result<Option<SyncPush>> {
+    let _lock = ConfigLock::acquire(path);
     let json = cfg.to_json_pretty()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -577,6 +748,9 @@ pub fn relaunch_as_admin(show: bool) -> bool {
 }
 
 pub fn sync_startup_setting_in_background(auto_start: bool, run_as_admin: bool) {
+    if cfg!(test) {
+        return;
+    }
     queue_startup_sync(auto_start, run_as_admin, TaskPolicy::CreateOrRefresh);
 }
 
@@ -1237,6 +1411,210 @@ mod tests {
         config.sync_config_path.clear();
         save_config_at(&path, &config, &mut known).unwrap();
         assert_eq!(load(&path, &mut LastKnown::nothing()).0.sync_config_path, "");
+    }
+
+    struct RunningApp {
+        path: PathBuf,
+        known: Mutex<LastKnown>,
+        memory: Mutex<Config>,
+    }
+
+    impl RunningApp {
+        fn start(path: PathBuf) -> Self {
+            let mut known = LastKnown::nothing();
+            let (config, _) = load(&path, &mut known);
+            Self { path, known: Mutex::new(known), memory: Mutex::new(config) }
+        }
+
+        fn config(&self) -> Config {
+            locked(&self.memory).clone()
+        }
+
+        fn swap(&self, before: &Config, after: &Config) -> bool {
+            let mut memory = locked(&self.memory);
+            let unchanged = *memory == *before;
+            if unchanged {
+                *memory = after.clone();
+            }
+            unchanged
+        }
+
+        fn reload(&self) -> io::Result<Option<Reloaded>> {
+            reload_config_at(&self.path, &self.known, || self.config(), |a, b| self.swap(a, b))
+        }
+
+        fn save(&self) {
+            save_current_config_at(&self.path, &self.known, || self.config()).unwrap();
+        }
+
+        fn stored(&self) -> Config {
+            load(&self.path, &mut LastKnown::nothing()).0
+        }
+    }
+
+    #[test]
+    fn a_change_from_another_program_reaches_the_running_app() {
+        let dir = Scratch::new("reload");
+        let path = dir.file("config.json");
+        write_config(&path, &config_with(&["vn", "old"], Path::new("")));
+        let app = RunningApp::start(path.clone());
+        assert!(app.reload().unwrap().is_none());
+
+        let mut edited = config_with(&["vn", "cli"], Path::new(""));
+        edited.modern_tone = !edited.modern_tone;
+        edited.sync_config_path = dir.file("shared.json").to_string_lossy().into_owned();
+        write_config(&path, &edited);
+        let reloaded = app.reload().unwrap().unwrap();
+        assert!(!reloaded.has_unsaved_changes);
+        assert_eq!(app.config(), edited);
+        assert!(app.reload().unwrap().is_none());
+
+        locked(&app.memory).beep_on_switch ^= true;
+        app.save();
+        assert_eq!(app.stored(), app.config());
+        assert_eq!(app.stored().macros, edited.macros);
+        assert!(app.reload().unwrap().is_none());
+    }
+
+    #[test]
+    fn reloading_keeps_changes_that_are_not_saved_yet() {
+        let dir = Scratch::new("reload-unsaved");
+        let path = dir.file("config.json");
+        write_config(&path, &config_with(&["vn"], Path::new("")));
+        let app = RunningApp::start(path.clone());
+        let beep = !app.config().beep_on_switch;
+        locked(&app.memory).beep_on_switch = beep;
+        locked(&app.memory).macros.extend(config_with(&["mine"], Path::new("")).macros);
+
+        let mut edited = config_with(&["vn", "cli"], Path::new(""));
+        edited.modern_tone = !edited.modern_tone;
+        write_config(&path, &edited);
+        assert!(app.reload().unwrap().unwrap().has_unsaved_changes);
+        let merged = app.config();
+        assert_eq!((merged.beep_on_switch, merged.modern_tone), (beep, edited.modern_tone));
+        for shortcut in ["vn", "cli", "mine"] {
+            assert!(merged.macros.iter().any(|entry| entry.shortcut == shortcut), "{shortcut}");
+        }
+        app.save();
+        assert_eq!(app.stored(), merged);
+        assert!(app.reload().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_change_made_while_the_file_is_merged_is_not_lost() {
+        let dir = Scratch::new("reload-race");
+        let path = dir.file("config.json");
+        write_config(&path, &config_with(&["vn"], Path::new("")));
+        let app = RunningApp::start(path.clone());
+        let beep = !app.config().beep_on_switch;
+        write_config(&path, &config_with(&["vn", "cli"], Path::new("")));
+        let interrupted = AtomicBool::new(false);
+        let swap = |before: &Config, after: &Config| {
+            if first_failure(&interrupted) {
+                locked(&app.memory).beep_on_switch = beep;
+            }
+            app.swap(before, after)
+        };
+        let reloaded = reload_config_at(&path, &app.known, || app.config(), swap).unwrap().unwrap();
+        assert!(reloaded.has_unsaved_changes);
+        assert_eq!(app.config().beep_on_switch, beep);
+        assert_eq!(app.config().macros.len(), 2);
+    }
+
+    #[test]
+    fn a_save_waiting_during_a_reload_writes_the_reloaded_settings() {
+        let dir = Scratch::new("reload-save");
+        let path = dir.file("config.json");
+        write_config(&path, &config_with(&["vn"], Path::new("")));
+        let app = RunningApp::start(path.clone());
+        let known = locked(&app.known);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| app.save());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            locked(&app.memory).beep_on_switch ^= true;
+            drop(known);
+            waiting.join().unwrap();
+        });
+        assert_eq!(app.stored(), app.config());
+    }
+
+    #[test]
+    fn a_missing_or_half_written_file_leaves_the_running_app_alone() {
+        let dir = Scratch::new("reload-broken");
+        let path = dir.file("config.json");
+        write_config(&path, &config_with(&["vn"], Path::new("")));
+        let app = RunningApp::start(path.clone());
+        let before = app.config();
+        for raw in ["", "{\"macros\": [", r#"{"send_delay_ms": "x"}"#] {
+            fs::write(&path, raw).unwrap();
+            assert!(app.reload().unwrap().is_none(), "{raw}");
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(app.reload().unwrap().is_none());
+        assert_eq!(app.config(), before);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "bak")).count(), 0);
+    }
+
+    #[test]
+    fn settings_that_were_unreadable_at_start_arrive_later() {
+        let dir = Scratch::new("reload-late");
+        let path = dir.file("config.json");
+        let stored = config_with(&["vn"], &dir.file("shared.json"));
+        write_config(&path, &stored);
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let app = RunningApp::start(path);
+        assert!(locked(&app.known).detached);
+        assert!(app.reload().is_err());
+        drop(lock);
+        assert!(app.reload().unwrap().is_some());
+        assert_eq!(app.config(), stored);
+        assert!(!locked(&app.known).detached);
+    }
+
+    #[test]
+    fn the_folder_watcher_sees_a_replaced_file() {
+        let dir = Scratch::new("watch");
+        let path = dir.file("config.json");
+        write_config(&path, &Config::default());
+        let folder = dir.0.clone();
+        let watched = path.clone();
+        let (seen, wait_seen) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            watch_folder(&folder, || {
+                let bytes = fs::read(&watched).unwrap_or_default();
+                let more = bytes != b"done";
+                seen.send(bytes).unwrap();
+                more
+            })
+        });
+        let first = wait_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(first, fs::read(&path).unwrap());
+        write_file_atomically(&path, b"done").unwrap();
+        while wait_seen.recv_timeout(Duration::from_secs(10)).unwrap() != b"done" {}
+        watcher.join().unwrap().unwrap();
+        assert!(watch_folder(&dir.file("missing"), || true).is_err());
+    }
+
+    #[test]
+    fn a_save_waits_for_another_program_that_is_writing() {
+        let dir = Scratch::new("save-lock");
+        let path = dir.file("config.json");
+        write_config(&path, &config_with(&["vn"], Path::new("")));
+        let mut known = LastKnown::nothing();
+        let (mut config, _) = load(&path, &mut known);
+        config.beep_on_switch = !config.beep_on_switch;
+        let writer = ConfigLock::acquire(&path);
+        assert!(writer.is_held());
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| save_config_at(&path, &config, &mut known).map(drop));
+            std::thread::sleep(ConfigLock::WAIT / 4);
+            write_config(&path, &config_with(&["vn", "cli"], Path::new("")));
+            drop(writer);
+            saving.join().unwrap().unwrap();
+        });
+        assert_eq!(shortcuts_in(&path), ["vn", "cli"]);
+        assert_eq!(load(&path, &mut LastKnown::nothing()).0.beep_on_switch, config.beep_on_switch);
     }
 
     #[test]

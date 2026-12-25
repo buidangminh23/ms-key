@@ -1342,7 +1342,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
     let mut decision = with_state(|st| {
         track_modifiers(st, vk, is_down);
         let hold_key = st.engine.config().hold_english_key;
-        if crate::ui_extras::is_typing_preview(fg_now) || st.keyboard_relayed {
+        if crate::settings::try_field::is_active(fg_now) || st.keyboard_relayed {
             st.ctrl_shift = CtrlShiftTap::Idle;
             track_caps_lock_key(st, vk, is_down);
             return KeyDecision::Pass;
@@ -1409,8 +1409,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
     }
     if fx.notify_hwnd.is_null() {
         if fx.should_save {
-            let cfg = with_state(|st| st.engine.config().clone());
-            crate::platform::save_config(&cfg);
+            crate::platform::save_config();
         }
         if fx.post_convert_clipboard {
             let charset = with_state(|st| st.engine.config().charset);

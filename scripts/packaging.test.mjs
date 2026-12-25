@@ -78,7 +78,9 @@ test('the .deb declares its glibc requirement and only advertises what it ships'
   assert.match(plain, /^Depends: libc6 \(>= 2\.\d+(\.\d+)?\), /m);
   assert.doesNotMatch(plain, /fcitx5/i);
   const full = packageLinux(t, { fcitx5: true }).control;
-  assert.match(full, /^Recommends: .*\bfcitx5\b/m);
+  assert.match(full, /^Suggests: fcitx5$/m);
+  assert.match(full, /^Recommends: xdotool, wtype, pkexec \| policykit-1$/m);
+  assert.doesNotMatch(full, /^(Pre-Depends|Depends|Recommends): .*fcitx5/mi);
   assert.match(full, /IBus and Fcitx5/);
 });
 

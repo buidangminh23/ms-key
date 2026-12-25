@@ -2,9 +2,10 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use mskey_core::{
-    CaseTransform, Config, ConvertEncoding, MacroEntry, convert_with_encoding,
+    CaseTransform, Config, ConfigLock, ConvertEncoding, MacroEntry, convert_with_encoding,
     converter::normalize_nfd_to_nfc, detect_convert_encoding, dict, syllable,
 };
 use serde_json::{Map, Value};
@@ -19,6 +20,8 @@ use crate::io_util::{
     ByteFallback, DecodedInput, read_encoding_input, read_utf8_input, replace_file_atomically,
     strip_bom, write_text_output,
 };
+
+const CONFIG_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 struct WordCheckResult {
     word: String,
@@ -288,6 +291,7 @@ fn run_macros_import(args: &[String]) -> Result<ExitCode, String> {
     let mut config_path: Option<String> = None;
     let mut file_path: Option<String> = None;
     let mut replace = false;
+    let mut allow_empty = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -306,34 +310,61 @@ fn run_macros_import(args: &[String]) -> Result<ExitCode, String> {
                 replace = true;
                 i += 1;
             }
+            "--allow-empty" => {
+                allow_empty = true;
+                i += 1;
+            }
             _ => return Err(format!("unexpected argument '{arg}' for macros import")),
         }
     }
 
+    if allow_empty && !replace {
+        return Err("--allow-empty can only be used with --replace".to_string());
+    }
     let Some(cfg_path) = config_path else {
         return Err("missing --config PATH for macros import".to_string());
     };
     if cfg_path == "-" {
         return Err("--config cannot be '-' for macros import".to_string());
     }
-    let raw_config = read_utf8_input(Some(&cfg_path))?;
-    parse_config(&cfg_path, &raw_config)?;
+    parse_config(&cfg_path, &read_utf8_input(Some(&cfg_path))?)?;
     let raw_macros = read_utf8_input(file_path.as_deref())?;
     let imported = Config::parse_macro_text(strip_bom(&raw_macros));
-    if imported.is_empty() {
+    let clear = allow_empty && has_no_macro_lines(&raw_macros);
+    if imported.is_empty() && !clear {
+        let hint = if replace && !allow_empty {
+            "; to remove every macro, import an empty file with --replace --allow-empty"
+        } else {
+            ""
+        };
         return Err(format!(
-            "no macros found in the input (expected 'shortcut:expansion' lines); '{cfg_path}' was left unchanged"
+            "no macros found in the input (expected 'shortcut:expansion' lines); '{cfg_path}' was left unchanged{hint}"
         ));
     }
-    let updated = config_with_macros(&raw_config, &imported, replace)
-        .map_err(|err| format!("failed to update config '{cfg_path}': {err}"))?;
-    replace_file_atomically(Path::new(&cfg_path), &updated)?;
-    let count = imported.len();
-    write_text_output(None, &format!("Imported {count} macro(s) into {cfg_path}\n"))?;
+    {
+        let _lock = ConfigLock::acquire_within(Path::new(&cfg_path), CONFIG_LOCK_WAIT);
+        let raw_config = read_utf8_input(Some(&cfg_path))?;
+        let updated = config_with_macros(&raw_config, &imported, replace)
+            .map_err(|err| format!("failed to update config '{cfg_path}': {err}"))?;
+        replace_file_atomically(Path::new(&cfg_path), &updated)?;
+    }
+    let summary = if imported.is_empty() {
+        format!("Removed all macros from {cfg_path}\n")
+    } else {
+        format!("Imported {} macro(s) into {cfg_path}\n", imported.len())
+    };
+    write_text_output(None, &summary)?;
     if let Some(warning) = running_app_warning(Path::new(&cfg_path)) {
         let _ = writeln!(std::io::stderr().lock(), "warning: {warning}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn has_no_macro_lines(raw: &str) -> bool {
+    strip_bom(raw)
+        .lines()
+        .map(str::trim)
+        .all(|line| line.is_empty() || line.starts_with(['#', ';']))
 }
 
 fn collect_check_tokens(in_path: Option<&str>, word_args: &[String]) -> Result<Vec<String>, String> {

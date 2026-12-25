@@ -86,6 +86,22 @@ impl HotkeyCombo {
         ..Self::DEFAULT_CLIPBOARD_CONVERT
     };
 
+    pub const ALT_Z: Self = Self {
+        ctrl: false,
+        alt: true,
+        shift: false,
+        win_cmd: false,
+        key_code: 0x5A,
+    };
+
+    pub const CTRL_SPACE: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        win_cmd: false,
+        key_code: 0x20,
+    };
+
     const UNSET: Self = Self {
         ctrl: false,
         alt: false,
@@ -425,27 +441,30 @@ impl Config {
 
     pub fn hotkey_for(&self, action: HotkeyAction) -> Option<HotkeyCombo> {
         let combo = match action {
-            HotkeyAction::SwitchLanguage => match self.switch_preset {
-                SwitchPreset::Custom => self.stored_hotkey(action),
-                SwitchPreset::AltZ => HotkeyCombo {
-                    ctrl: false,
-                    alt: true,
-                    shift: false,
-                    win_cmd: false,
-                    key_code: 0x5A,
-                },
-                SwitchPreset::CtrlSpace => HotkeyCombo {
-                    ctrl: true,
-                    alt: false,
-                    shift: false,
-                    win_cmd: false,
-                    key_code: 0x20,
-                },
-                SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => return None,
-            },
+            HotkeyAction::SwitchLanguage => return self.switch_preset_combo(self.switch_preset),
             _ => self.stored_hotkey(action),
         };
         (combo.key_code != 0).then_some(combo)
+    }
+
+    pub fn switch_preset_combo(&self, preset: SwitchPreset) -> Option<HotkeyCombo> {
+        let combo = match preset {
+            SwitchPreset::Custom => self.custom_switch_hotkey,
+            SwitchPreset::AltZ => HotkeyCombo::ALT_Z,
+            SwitchPreset::CtrlSpace => HotkeyCombo::CTRL_SPACE,
+            SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => return None,
+        };
+        (combo.key_code != 0).then_some(combo)
+    }
+
+    pub fn switch_preset_conflict(&self, preset: SwitchPreset) -> Option<HotkeyAction> {
+        let combo = self.switch_preset_combo(preset)?;
+        self.hotkey_conflict(HotkeyAction::SwitchLanguage, combo)
+    }
+
+    pub fn switch_preset_refusal(&self, preset: SwitchPreset, shown: &str) -> Option<String> {
+        let combo = self.switch_preset_combo(preset)?;
+        self.hotkey_refusal(HotkeyAction::SwitchLanguage, combo, shown)
     }
 
     pub fn hotkey_conflict(&self, action: HotkeyAction, combo: HotkeyCombo) -> Option<HotkeyAction> {
@@ -461,6 +480,10 @@ impl Config {
         shown: &str,
     ) -> Option<String> {
         self.hotkey_conflict(action, combo).map(|owner| {
+            let shown = match shown.trim() {
+                "" => "này",
+                shown => shown,
+            };
             format!(
                 "Tổ hợp {shown} đang được dùng cho “{}”. Hãy chọn tổ hợp khác.",
                 owner.label()

@@ -12,7 +12,7 @@ use mskey_core::update::{
     is_newer_version, parse_github_release_json, parse_sha256sums, preferred_linux_asset,
     sha256_file, verify_sha256_match,
 };
-use mskey_core::{Config, MacroEntry};
+use mskey_core::{Config, Engine, MacroEntry};
 use serde_json::Value;
 
 use crate::config_store::{current_exe_path, detect_active_x11_app};
@@ -302,7 +302,7 @@ fn write_clipboard_cli_cmd(bin: &str, args: &[&str], text: &str) -> bool {
     write_tool_input(clipboard_tool(bin, args), text, CLIPBOARD_TOOL_LIMIT)
 }
 
-fn is_wayland_session() -> bool {
+pub fn is_wayland_session() -> bool {
     env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
@@ -505,7 +505,65 @@ pub fn import_evkey_over(current: &Config, content: &str) -> Result<Config, Stri
     Ok(next)
 }
 
-pub fn merge_imported_macros(macros: &mut Vec<MacroEntry>, imported: Vec<MacroEntry>) {
+fn word_break_in(shortcut: &str) -> Option<char> {
+    shortcut.chars().find(|ch| Engine::is_word_delimiter(*ch))
+}
+
+pub fn store_macro(macros: &mut Vec<MacroEntry>, shortcut: &str, expansion: String) -> Result<(), char> {
+    if let Some(idx) = MacroEntry::find_typed(macros, shortcut, |_| true) {
+        macros[idx].expansion = expansion;
+        macros[idx].enabled = true;
+        return Ok(());
+    }
+    if let Some(ch) = word_break_in(shortcut) {
+        return Err(ch);
+    }
+    macros.push(MacroEntry { shortcut: shortcut.to_string(), expansion, enabled: true });
+    Ok(())
+}
+
+pub fn refused_shortcut_message(ch: char) -> String {
+    let shown = if ch.is_whitespace() { "khoảng trắng".to_string() } else { format!("“{ch}”") };
+    format!(
+        "Từ viết tắt không được chứa {shown}, vì ký tự này kết thúc từ đang gõ nên mục gõ tắt sẽ không bao giờ chạy. Hãy chỉ dùng chữ và số, ví dụ brb hoặc dc1."
+    )
+}
+
+fn refused_list(refused: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut names = refused.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("\n");
+    if refused.len() > SHOWN {
+        names.push_str(&format!("\n… và {} mục khác", refused.len() - SHOWN));
+    }
+    names
+}
+
+pub fn macro_import_message(total: usize, refused: &[String]) -> String {
+    let added = format!("Đã nhập {} mục gõ tắt.", total - refused.len());
+    if refused.is_empty() {
+        return added;
+    }
+    format!(
+        "{added}\n\nĐã bỏ qua {} mục có khoảng trắng hoặc dấu câu trong từ viết tắt, vì các mục này không bao giờ chạy:\n\n{}",
+        refused.len(),
+        refused_list(refused)
+    )
+}
+
+pub const NO_MACROS_IN_FILE: &str = "Tệp này không có mục gõ tắt nào.";
+
+pub fn import_macro_text(macros: &mut Vec<MacroEntry>, raw: &str) -> (bool, String) {
+    let entries = Config::parse_macro_text(raw);
+    if entries.is_empty() {
+        return (false, NO_MACROS_IN_FILE.to_string());
+    }
+    let total = entries.len();
+    let refused = merge_imported_macros(macros, entries);
+    (true, macro_import_message(total, &refused))
+}
+
+pub fn merge_imported_macros(macros: &mut Vec<MacroEntry>, imported: Vec<MacroEntry>) -> Vec<String> {
+    let mut refused = Vec::new();
     for entry in imported {
         let key = MacroEntry::key(&entry.shortcut);
         match macros.iter_mut().find(|m| MacroEntry::key(&m.shortcut) == key) {
@@ -513,9 +571,11 @@ pub fn merge_imported_macros(macros: &mut Vec<MacroEntry>, imported: Vec<MacroEn
                 existing.expansion = entry.expansion;
                 existing.enabled &= entry.enabled;
             }
+            None if word_break_in(&entry.shortcut).is_some() => refused.push(entry.shortcut),
             None => macros.push(entry),
         }
     }
+    refused
 }
 
 pub fn expansion_to_entry_text(expansion: &str) -> String {
@@ -699,6 +759,14 @@ fn send_desktop_notification(title: &str, body: &str) -> bool {
         )
 }
 
+pub fn notify_in_background(body: String) {
+    std::thread::spawn(move || {
+        if !send_desktop_notification("MS Key", &body) {
+            eprintln!("mskey-linux: {body}");
+        }
+    });
+}
+
 pub fn announce_new_release_at_login() {
     for attempt in 0..LOGIN_CHECK_ATTEMPTS {
         if attempt > 0 {
@@ -782,7 +850,7 @@ pub fn download_and_verify_linux_update(
     if !verify_sha256_match(&sums, &asset.name, &actual_sha) {
         let _ = fs::remove_file(&file_path);
         return Err(format!(
-            "Sai mã SHA-256 cho {}. Tệp đã bị xóa.",
+            "Sai mã SHA-256 cho {}. Tệp đã bị xoá.",
             asset.name
         ));
     }
@@ -900,7 +968,7 @@ fn restart_ibus_in_background() {
 fn installer_failure(status: Option<ExitStatus>, detail: &str, limit: Duration) -> String {
     let reason = match status.and_then(|s| s.code()) {
         None if status.is_none() => format!("Cập nhật quá {} phút nên đã dừng", limit.as_secs() / 60),
-        Some(126) => "Đã hủy cấp quyền cập nhật".to_string(),
+        Some(126) => "Đã huỷ cấp quyền cập nhật".to_string(),
         Some(127) => "Máy chưa cho phép cập nhật không cần mật khẩu".to_string(),
         Some(code) => format!("Trình cập nhật dừng với mã {code}"),
         None => "Trình cập nhật bị dừng đột ngột".to_string(),
@@ -1326,38 +1394,66 @@ mod linux_gui {
         all
     }
 
-    fn selection_content(selection: &str) -> ClipboardContent {
-        if !is_wayland_session() {
-            let Some(targets) = read_selection_targets_gtk(selection) else {
-                return ClipboardContent::Unreadable;
-            };
-            return match classify_clipboard_targets(targets.iter().map(String::as_str)) {
-                ClipboardKind::Empty => ClipboardContent::Empty,
-                ClipboardKind::Other => ClipboardContent::Other,
-                ClipboardKind::Text => read_selection_text_gtk(selection)
-                    .map_or(ClipboardContent::Unreadable, ClipboardContent::Text),
-            };
+    fn run_wl_paste(selection: &str, args: &[&str]) -> ToolOutput {
+        run_tool_for_output(
+            clipboard_tool("wl-paste", &wl_selection_args(selection, args)),
+            CLIPBOARD_TOOL_LIMIT,
+        )
+    }
+
+    fn listed_kind(listing: ToolOutput) -> Option<ClipboardKind> {
+        match listing {
+            ToolOutput::Done(bytes) => {
+                Some(classify_clipboard_targets(String::from_utf8_lossy(&bytes).lines()))
+            }
+            ToolOutput::Failed => Some(ClipboardKind::Empty),
+            ToolOutput::TimedOut => None,
         }
-        let run = |args: &[&str]| {
-            run_tool_for_output(
-                clipboard_tool("wl-paste", &wl_selection_args(selection, args)),
-                CLIPBOARD_TOOL_LIMIT,
-            )
-        };
-        let offered = match run(&["--list-types"]) {
-            ToolOutput::Done(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            ToolOutput::Failed => return ClipboardContent::Empty,
-            ToolOutput::TimedOut => return ClipboardContent::Unreadable,
-        };
-        match classify_clipboard_targets(offered.lines()) {
-            ClipboardKind::Empty => ClipboardContent::Empty,
-            ClipboardKind::Other => ClipboardContent::Other,
-            ClipboardKind::Text => match run(&["--no-newline", "--type", "text"]) {
-                ToolOutput::Done(bytes) => {
-                    ClipboardContent::Text(String::from_utf8_lossy(&bytes).into_owned())
-                }
-                _ => ClipboardContent::Unreadable,
-            },
+    }
+
+    fn selection_kind(selection: &str) -> Option<ClipboardKind> {
+        if is_wayland_session() {
+            return listed_kind(run_wl_paste(selection, &["--list-types"]));
+        }
+        let targets = read_selection_targets_gtk(selection)?;
+        Some(classify_clipboard_targets(targets.iter().map(String::as_str)))
+    }
+
+    fn selection_text(selection: &str) -> Option<String> {
+        if !is_wayland_session() {
+            return read_selection_text_gtk(selection);
+        }
+        match run_wl_paste(selection, &["--no-newline", "--type", "text"]) {
+            ToolOutput::Done(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => None,
+        }
+    }
+
+    fn selection_content(selection: &str) -> ClipboardContent {
+        match selection_kind(selection) {
+            None => ClipboardContent::Unreadable,
+            Some(ClipboardKind::Empty) => ClipboardContent::Empty,
+            Some(ClipboardKind::Other) => ClipboardContent::Other,
+            Some(ClipboardKind::Text) => {
+                selection_text(selection).map_or(ClipboardContent::Unreadable, ClipboardContent::Text)
+            }
+        }
+    }
+
+    pub fn clipboard_replace_refusal() -> Option<&'static str> {
+        let mut kind = selection_kind(STANDARD_CLIPBOARD);
+        if kind == Some(ClipboardKind::Empty) && is_wayland_session() {
+            let xclip = clipboard_tool("xclip", &["-o", "-selection", "clipboard", "-t", "TARGETS"]);
+            kind = listed_kind(run_tool_for_output(xclip, CLIPBOARD_TOOL_LIMIT));
+        }
+        match kind {
+            Some(ClipboardKind::Empty | ClipboardKind::Text) => None,
+            Some(ClipboardKind::Other) => Some(
+                "Clipboard đang chứa ảnh, tệp, ô bảng tính hoặc dữ liệu khác không phải văn bản thuần, nên MS Key không chuyển mã vùng chọn để tránh làm mất dữ liệu đó. Hãy dán dữ liệu ra nơi khác, chép một đoạn chữ rồi thử lại.",
+            ),
+            None => Some(
+                "Không đọc được clipboard, nên MS Key không chuyển mã vùng chọn để tránh làm mất dữ liệu trong đó. Hãy thử lại sau ít giây.",
+            ),
         }
     }
 
@@ -1853,7 +1949,7 @@ mod linux_gui {
 
 #[cfg(target_os = "linux")]
 pub use linux_gui::{
-    acquire_setup_lock, apply_clipboard_paste_linux, ensure_gtk_init, flush_gtk_events,
+    acquire_setup_lock, apply_clipboard_paste_linux, clipboard_replace_refusal, ensure_gtk_init, flush_gtk_events,
     hide_linux_caret_hud, show_linux_caret_hud, show_linux_switch_osd, trigger_copy_keystroke,
     try_clipboard_paste_linux,
 };
@@ -1920,6 +2016,7 @@ mod tests {
         assert_eq!(classify_clipboard_targets(["text/html", "text/plain"]), ClipboardKind::Text);
         assert_eq!(classify_clipboard_targets(["TARGETS", "image/png"]), ClipboardKind::Other);
         assert_eq!(classify_clipboard_targets(["text/plain", "text/uri-list"]), ClipboardKind::Other);
+        assert_eq!(classify_clipboard_targets(["UTF8_STRING", "text/plain", "image/png"]), ClipboardKind::Other);
         assert_eq!(classify_clipboard_targets(["application/pdf"]), ClipboardKind::Other);
     }
 
@@ -2003,11 +2100,44 @@ mod tests {
     #[test]
     fn importing_macros_does_not_switch_disabled_ones_on() {
         let mut macros = vec![entry("vn", "cũ", false), entry("hn", "Hà Nội", true)];
-        merge_imported_macros(&mut macros, vec![entry("VN", "mới", true), entry("sg", "Sài Gòn", true)]);
+        let imported = vec![entry("VN", "mới", true), entry("sg", "Sài Gòn", true)];
+        assert!(merge_imported_macros(&mut macros, imported).is_empty());
         assert_eq!(
             macros,
             vec![entry("vn", "mới", false), entry("hn", "Hà Nội", true), entry("sg", "Sài Gòn", true)]
         );
+    }
+
+    #[test]
+    fn a_shortcut_that_can_never_expand_is_refused() {
+        let mut macros = vec![entry("Đc", "cũ", false), entry("@@", "cũ", false)];
+        assert_eq!(store_macro(&mut macros, "a@b", "x".into()), Err('@'));
+        assert_eq!(store_macro(&mut macros, "a b", "x".into()), Err(' '));
+        assert_eq!(macros.len(), 2);
+        assert_eq!(store_macro(&mut macros, "đc", "địa chỉ".into()), Ok(()));
+        assert_eq!(store_macro(&mut macros, "@@", "mới".into()), Ok(()));
+        assert_eq!(macros, [entry("Đc", "địa chỉ", true), entry("@@", "mới", true)]);
+        assert_eq!(store_macro(&mut macros, "dc1", "x".into()), Ok(()));
+        assert_eq!(macros.len(), 3);
+        assert!(refused_shortcut_message(' ').contains("chứa khoảng trắng,"));
+        assert!(refused_shortcut_message('@').contains("chứa “@”,"));
+    }
+
+    #[test]
+    fn imported_shortcuts_with_a_delimiter_are_skipped_and_listed() {
+        let mut macros = vec![entry("@@", "cũ", true)];
+        let imported = vec![entry("@@", "mới", true), entry("thêm", "x", true), entry("a@b", "x", true)];
+        let refused = merge_imported_macros(&mut macros, imported);
+        assert_eq!(refused, ["a@b"]);
+        assert_eq!(macros, [entry("@@", "mới", true), entry("thêm", "x", true)]);
+        let message = macro_import_message(3, &refused);
+        assert!(message.starts_with("Đã nhập 2 mục") && message.contains("bỏ qua 1 mục"), "{message}");
+        assert!(message.ends_with("\n\na@b"), "{message}");
+        assert_eq!(macro_import_message(3, &[]), "Đã nhập 3 mục gõ tắt.");
+        let many: Vec<String> = (0..12).map(|n| format!("k {n}")).collect();
+        let message = macro_import_message(12, &many);
+        assert!(message.contains("k 9") && !message.contains("k 10"), "{message}");
+        assert!(message.ends_with("… và 2 mục khác"), "{message}");
     }
 
     #[test]
@@ -2143,7 +2273,7 @@ mod installer_tests {
     #[test]
     fn a_refused_authorization_is_explained() {
         let err = install_with_helper_command("9.9.9", fake("exit 126"), Duration::from_secs(5)).unwrap_err();
-        assert!(err.contains("hủy"));
+        assert!(err.contains("huỷ"));
     }
 
     #[test]

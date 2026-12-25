@@ -1,7 +1,12 @@
 use std::env;
 use std::process::Command;
 
+const FALLBACK_LIBS: [&str; 8] =
+    ["gtk-3", "gdk-3", "atk-1.0", "cairo", "gdk_pixbuf-2.0", "gio-2.0", "gobject-2.0", "glib-2.0"];
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }
@@ -17,7 +22,7 @@ fn main() {
             }
             return;
         }
-    for lib in ["gtk-3", "gdk-3", "gio-2.0", "gobject-2.0", "glib-2.0"] {
+    for lib in FALLBACK_LIBS {
         println!("cargo:rustc-link-lib={lib}");
     }
 }

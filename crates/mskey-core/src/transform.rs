@@ -209,13 +209,15 @@ pub fn try_apply_d_stroke(
     free_tone: bool,
     spelling_check: bool,
     allow_fjwz: bool,
+    key_is_letter: bool,
 ) -> TransformOutcome {
     if chars.is_empty() {
         return TransformOutcome::Ignored;
     }
-    let stroked_abbreviation =
-        chars.len() > 1 && matches!(chars[0], 'đ' | 'Đ') && is_consonant_abbreviation(chars);
-    if !is_d_or_d_stroke(chars[0]) || stroked_abbreviation {
+    let is_abbreviation = chars.len() > 1 && is_consonant_abbreviation(chars);
+    let stroked_abbreviation = is_abbreviation && matches!(chars[0], 'đ' | 'Đ');
+    let vowelless_word = is_abbreviation && key_is_letter;
+    if !is_d_or_d_stroke(chars[0]) || stroked_abbreviation || vowelless_word {
         return try_apply_abbreviation_d_stroke(chars);
     }
     if !free_tone && chars.len() > 1 {

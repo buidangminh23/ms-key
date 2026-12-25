@@ -109,10 +109,26 @@ fn message(owner: HWND, body: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), flags) }
 }
 
+#[cfg(not(test))]
 pub fn warn(owner: HWND, body: &str) {
     let title = to_wide("MS Key");
     let body = to_wide(body);
     unsafe { MessageBoxW(owner, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub fn warn(_owner: HWND, body: &str) {
+    WARNINGS.with(|shown| shown.borrow_mut().push(body.to_string()));
+}
+
+#[cfg(test)]
+pub fn take_warnings() -> Vec<String> {
+    WARNINGS.with(|shown| std::mem::take(&mut *shown.borrow_mut()))
 }
 
 fn reveal(path: &Path) {

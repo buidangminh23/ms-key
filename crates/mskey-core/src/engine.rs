@@ -380,6 +380,10 @@ impl Engine {
     }
 
     pub fn process_key(&mut self, ch: char) -> EngineAction {
+        if let Some(typed_keys) = self.end_viqr_escape(ch) {
+            let action = self.process_key(ch);
+            return Self::append_action(typed_keys, action, ch);
+        }
         if self.should_handle_as_delimiter(ch) {
             return self.process_delimiter(ch);
         }
@@ -390,13 +394,6 @@ impl Engine {
         if self.display.is_empty() {
             self.last_esc_word = None;
             self.leading_delim = prev_delim;
-        }
-        if std::mem::take(&mut self.viqr_escape_pending)
-            && self.config.smart_code_bypass
-            && !self.bypass_until_whitespace
-        {
-            self.bypass_until_whitespace = true;
-            self.bypass_span = 1;
         }
         if !self.is_vietnamese_active() {
             return self.process_key_when_disabled(ch);
@@ -419,9 +416,16 @@ impl Engine {
         }
         let effective_ch = self.apply_auto_capitalize(ch);
         let old_display = self.display.clone();
-        if self.config.smart_code_bypass && self.should_trigger_word_bypass(effective_ch) {
+        let keeps_word =
+            effective_ch.is_ascii_digit() && self.keeps_composed_word_before_digit();
+        let is_plain_digit = keeps_word
+            && classify_key(effective_ch, &self.config) == KeyRole::Normal
+            && self.raw.iter().any(char::is_ascii_alphabetic);
+        if is_plain_digit
+            || (self.config.smart_code_bypass && self.should_trigger_word_bypass(effective_ch))
+        {
             self.word_bypassed = true;
-            if effective_ch.is_ascii_digit() && self.keeps_composed_word_before_digit() {
+            if keeps_word {
                 self.reset_pending_keys();
             } else if self.raw.iter().all(|c| c.is_ascii()) {
                 self.show_raw();
@@ -510,7 +514,7 @@ impl Engine {
                         self.restore_spelling(prev.transformed);
                         self.had_transform = prev.had_transform;
                     }
-                    self.word_bypassed = self.looks_like_code_word();
+                    self.word_bypassed = self.stays_bypassed();
                 }
             }
             return EngineAction::PassThrough;
@@ -536,7 +540,7 @@ impl Engine {
         if self.display.is_empty() {
             self.clear_active_word();
         } else if self.word_bypassed {
-            self.word_bypassed = self.looks_like_code_word();
+            self.word_bypassed = self.stays_bypassed();
             self.had_transform = self.display != self.raw;
         } else {
             self.had_transform = self.display != self.raw;
@@ -572,6 +576,10 @@ impl Engine {
     }
 
     pub fn process_delimiter(&mut self, delimiter: char) -> EngineAction {
+        if let Some(typed_keys) = self.end_viqr_escape(delimiter) {
+            let action = self.process_delimiter(delimiter);
+            return Self::append_action(typed_keys, action, delimiter);
+        }
         self.stashed_undo_display = None;
         self.bracket_undo = None;
         let active_vietnamese = self.is_vietnamese_active();
@@ -601,6 +609,74 @@ impl Engine {
         let action = self.commit_delimiter(delimiter, active_vietnamese, triggers_code_bypass);
         self.viqr_escape_pending = viqr_escape;
         action
+    }
+
+    fn end_viqr_escape(&mut self, next: char) -> Option<(usize, String)> {
+        if !self.viqr_escape_pending || Self::is_viqr_mark(next) {
+            return None;
+        }
+        self.viqr_escape_pending = false;
+        if !self.config.smart_code_bypass {
+            return None;
+        }
+        self.bypass_until_whitespace = true;
+        self.bypass_span = 1;
+        self.typed_keys_before_backslash()
+    }
+
+    fn append_action(
+        (backspaces, mut text): (usize, String),
+        action: EngineAction,
+        typed: char,
+    ) -> EngineAction {
+        match action {
+            EngineAction::PassThrough => text.push(typed),
+            EngineAction::Replace { backspaces: erased, text: added } => {
+                for _ in 0..erased {
+                    text.pop();
+                }
+                text.push_str(&added);
+            }
+        }
+        EngineAction::Replace { backspaces, text }
+    }
+
+    fn typed_keys_before_backslash(&mut self) -> Option<(usize, String)> {
+        if !self.can_pop_history {
+            return None;
+        }
+        let charset = self.config.charset;
+        let last = self.history.back_mut()?;
+        if last.showing_raw
+            || last.delimiter != '\\'
+            || last.transformed.chars == last.raw
+            || !last.raw.iter().all(char::is_ascii)
+        {
+            return None;
+        }
+        last.showing_raw = true;
+        let mut text: String = last.raw.iter().collect();
+        text.push('\\');
+        Some((encoded_len(charset, &last.transformed.chars) + 1, text))
+    }
+
+    pub(crate) fn restores_typed_keys(&self, composed: &[char]) -> bool {
+        let Some((_, typed)) = self.raw.split_last() else {
+            return false;
+        };
+        self.config.auto_restore_wrong_word
+            && should_auto_restore(
+                &self.config,
+                composed,
+                &composed.iter().collect::<String>(),
+                &typed.iter().collect::<String>(),
+                RevertState {
+                    keep_spelling: self.should_keep_reverted_spelling(),
+                    circumflex: self.escaped_circumflex(),
+                    tone_removed: self.has_escape(EscapedKey::RemovedTone),
+                },
+                ' ',
+            )
     }
 
     fn replace_escape_backslash(&mut self, mark: char) -> EngineAction {
@@ -955,6 +1031,25 @@ impl Engine {
                 && self.raw.iter().any(char::is_ascii_digit))
     }
 
+    fn stays_bypassed(&self) -> bool {
+        self.looks_like_code_word() || self.has_digit_after_composed_word()
+    }
+
+    fn has_digit_after_composed_word(&self) -> bool {
+        self.display.iter().zip(&self.char_raw_starts).enumerate().any(|(index, (&ch, &start))| {
+            ch.is_ascii_digit()
+                && classify_key(ch, &self.config) == KeyRole::Normal
+                && self.raw.get(..start).is_some_and(|typed| {
+                    typed.iter().any(char::is_ascii_alphabetic)
+                        && is_composed_vietnamese_word(
+                            &self.config,
+                            &self.display[..index],
+                            &typed.iter().collect::<String>(),
+                        )
+                })
+        })
+    }
+
     fn should_trigger_delimiter_bypass(&self, delimiter: char) -> bool {
         match delimiter {
             '_' | '@' => true,
@@ -997,7 +1092,7 @@ impl Engine {
         self.reset_pending_keys();
     }
 
-    fn show_raw(&mut self) {
+    pub(crate) fn show_raw(&mut self) {
         self.display.clone_from(&self.raw);
         self.char_raw_starts = (0..self.raw.len()).collect();
         self.escapes.clear();

@@ -835,6 +835,31 @@ void openConverter() {
     fcitx::startProcess({"mskey-linux", "--convert"});
 }
 
+bool isConfigUnusable(const std::string &path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) {
+        return errno != ENOENT;
+    }
+    return (!S_ISREG(st.st_mode) || st.st_size > 0) && normalizeConfig(path).empty();
+}
+
+void notifyDefaultsInUse(const std::string &path) {
+    const std::string body = "Không đọc được tệp cấu hình " + path
+        + ". MS Key đang dùng cài đặt mặc định và chưa thay đổi tệp này."
+          " Hãy kiểm tra quyền truy cập và nội dung của tệp.";
+    fcitx::startProcess({
+        "/bin/sh",
+        "-c",
+        "notify-send -a 'MS Key' -i mskey 'MS Key' \"$1\" 2>/dev/null"
+        " || gdbus call --session --dest org.freedesktop.Notifications"
+        " --object-path /org/freedesktop/Notifications"
+        " --method org.freedesktop.Notifications.Notify"
+        " 'MS Key' 0 mskey 'MS Key' \"$1\" '[]' '{}' 10000 >/dev/null 2>&1",
+        "mskey-notice",
+        body,
+    });
+}
+
 void playSwitchBeep() {
     fcitx::startProcess({
         "/bin/sh",
@@ -1025,6 +1050,9 @@ void MsKeyEngine::refreshConfig(bool force) {
     if (rejected && !configRejected_) {
         FCITX_WARN() << "MS Key: an unreadable configuration file was skipped (" << primary
                      << (syncPath_.empty() ? "" : ", ") << syncPath_ << ")";
+    }
+    if (!configSeen_ && isConfigUnusable(primary)) {
+        notifyDefaultsInUse(primary);
     }
     configSeen_ = true;
     configRejected_ = rejected;

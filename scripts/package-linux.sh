@@ -81,12 +81,13 @@ fi
 INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | cut -f1)"
 ELF_FILES=("${DEB_ROOT}/usr/bin/mskey-linux")
 RECOMMENDS="xdotool, wtype, pkexec | policykit-1"
+SUGGESTS_LINE=""
 FRAMEWORKS="IBus"
 if [ "${HAS_FCITX5}" = "1" ]; then
     while IFS= read -r -d '' addon; do
         ELF_FILES+=("${addon}")
     done < <(find "${DEB_ROOT}/usr" -type f -name mskey.so -print0)
-    RECOMMENDS="xdotool, wtype, fcitx5, pkexec | policykit-1"
+    SUGGESTS_LINE=$'\nSuggests: fcitx5'
     FRAMEWORKS="IBus and Fcitx5"
 fi
 GLIBC_MIN="$(objdump -T "${ELF_FILES[@]}" | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sed 's/^GLIBC_//' | sort -uV | tail -n1)"
@@ -101,7 +102,7 @@ Architecture: ${ARCH}
 Maintainer: Bui Dang Minh <buidangminh23@gmail.com>
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6 (>= ${GLIBC_MIN}), ibus, curl, libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0
-Recommends: ${RECOMMENDS}
+Recommends: ${RECOMMENDS}${SUGGESTS_LINE}
 Homepage: https://github.com/buidangminh23/ms-key
 Description: Vietnamese Unicode input method for ${FRAMEWORKS}
  MS Key is a lightweight Vietnamese input method engine for ${FRAMEWORKS} with

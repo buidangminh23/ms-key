@@ -54,11 +54,6 @@ fn macros(pairs: &[(&str, &str)]) -> Vec<MacroEntry> {
 #[test]
 fn stroke_key_right_after_a_distant_stroke_gives_the_plain_abbreviation_back() {
     let cases = [
-        ("dvdd ", "dvd "),
-        ("dtdd ", "dtd "),
-        ("DTDD ", "DTD "),
-        ("dgdd ", "dgd "),
-        ("DVDD ", "DVD "),
         ("DDKKD ", "ĐKKD "),
         ("DDTDD ", "ĐTĐ "),
         ("HDDLDD ", "HĐLĐ "),

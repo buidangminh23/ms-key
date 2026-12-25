@@ -169,6 +169,13 @@ impl MonitorSpot {
         (x, y, w, h)
     }
 
+    pub fn fit(&self, w: i32, h: i32) -> (i32, i32) {
+        match self.work {
+            Some(work) => (w.min(work.right - work.left), h.min(work.bottom - work.top)),
+            None => (w, h),
+        }
+    }
+
     pub fn center(&self, w: i32, h: i32) -> (i32, i32) {
         let Some(work) = self.work else {
             return (0, 0);

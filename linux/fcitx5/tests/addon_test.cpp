@@ -798,12 +798,46 @@ void configurationFiles(Bench &bench) {
         const std::string saved = bench.readFile(bench.configPath());
         bench.expect("the merge is saved", saved.find("\"input_method\": \"Vni\"") != std::string::npos ? "saved" : saved, "saved");
         bench.play(client, "<ctrl+shift>");
-        const bool sent = bench.readFile(shared).find("\"vietnamese_enabled\": false") != std::string::npos;
-        bench.expect("a mode switch reaches the shared file", sent ? "sent" : "not sent", "sent");
+        const std::string english = "\"vietnamese_enabled\": false";
+        const bool stored = bench.readFile(bench.configPath()).find(english) != std::string::npos;
+        bench.expect("a mode switch is saved on this machine", stored ? "saved" : "not saved", "saved");
+        const bool sent = bench.readFile(shared).find(english) != std::string::npos;
+        bench.expect("a mode switch stays out of the shared file", sent ? "sent" : "not sent", "not sent");
         bench.play(client, "<ctrl+shift>");
     }
     std::filesystem::remove(shared);
     std::filesystem::remove(bench.configPath().substr(0, bench.configPath().rfind('.')) + ".synced.json");
+}
+
+void unusableConfiguration(Bench &bench) {
+    const std::string notice = bench.toolPath("notice");
+    bench.writeTool("notify-send", "echo \"$*\" >> \"" + notice + "\"");
+    const auto noticesAtStart = [&] {
+        std::filesystem::remove(notice);
+        mskey::MsKeyEngine engine(&bench.instance());
+        for (int i = 0; i < 40 && bench.readFile(notice).empty(); i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        const std::string text = bench.readFile(notice);
+        if (text.empty()) {
+            return std::string("silent");
+        }
+        return std::string(text.find(bench.configPath()) != std::string::npos ? "named" : text);
+    };
+    bench.writeConfig("");
+    bench.expect("a good configuration starts silently", noticesAtStart(), "silent");
+    bench.writeRaw(bench.configPath(), "", 0);
+    bench.expect("an empty configuration starts silently", noticesAtStart(), "silent");
+    const std::string damaged = "{\"input_method\":";
+    bench.writeRaw(bench.configPath(), damaged, 0);
+    bench.expect("a damaged configuration is reported", noticesAtStart(), "named");
+    bench.expect("a damaged configuration is left alone", bench.readFile(bench.configPath()), damaged);
+    std::filesystem::remove(bench.configPath());
+    bench.expect("a missing configuration starts silently", noticesAtStart(), "silent");
+    std::filesystem::create_directory(bench.configPath());
+    bench.expect("an unreadable configuration is reported", noticesAtStart(), "named");
+    std::filesystem::remove(bench.configPath());
+    bench.writeConfig("");
 }
 
 void clipboardMacro(Bench &bench) {
@@ -904,6 +938,7 @@ int main(int argc, char **argv) {
         hotkeysOnNamedKeys(bench);
         switchingModes(bench);
         configurationFiles(bench);
+        unusableConfiguration(bench);
         clipboardMacro(bench);
         convertAndLayout(bench);
         failures = bench.failures();

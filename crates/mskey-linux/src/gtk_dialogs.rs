@@ -11,19 +11,21 @@ use mskey_core::{
 
 use crate::gio_ffi::{from_cstr, g_free};
 use crate::gtk_ffi::{
-    GTK_FILE_CHOOSER_ACTION_OPEN, GTK_FILE_CHOOSER_ACTION_SAVE, GTK_POLICY_AUTOMATIC,
-    GTK_POLICY_NEVER, GdkEventKey, GtkWidget, GtkWindow, connect_signal, gtk_container_add,
-    gtk_file_chooser_get_filename, gtk_file_chooser_set_current_name, gtk_file_chooser_widget_new,
-    gtk_grid_attach,
-    gtk_label_set_mnemonic_widget, gtk_scrolled_window_new, gtk_scrolled_window_set_policy,
-    gtk_text_view_new, gtk_widget_destroy, gtk_widget_grab_focus, gtk_widget_set_hexpand,
-    gtk_widget_set_vexpand,
+    GTK_FILE_CHOOSER_ACTION_OPEN, GTK_FILE_CHOOSER_ACTION_SAVE, GdkEventKey, GtkWidget, GtkWindow,
+    connect_signal, gtk_container_add, gtk_file_chooser_get_filename, gtk_file_chooser_set_current_name,
+    gtk_file_chooser_widget_new, gtk_label_set_line_wrap, gtk_label_set_max_width_chars,
+    gtk_label_set_width_chars, gtk_text_view_new, gtk_widget_destroy, gtk_widget_grab_focus,
+    gtk_widget_set_hexpand, gtk_widget_set_vexpand,
 };
 use crate::gtk_helpers::{
-    create_modal_gtk, get_combo, make_button, make_combo, make_frame, make_grid, make_hbox, make_label,
-    make_vbox, pack, read_clipboard_gtk, read_textview, run_modal_gtk, set_label_text,
-    show_confirm_modal, show_info_modal, write_clipboard_gtk, write_textview,
+    add_group_row, create_modal_gtk, get_combo, is_hosting_dialogs, make_action_bar, make_button, make_combo,
+    make_group, make_hbox, make_key_chips, make_label, make_scroller, make_vbox, pack, read_clipboard_gtk,
+    read_textview, run_modal_gtk, set_label_text, show_confirm_modal, show_info_modal, write_clipboard_gtk,
+    write_textview,
 };
+use crate::gtk_theme::add_css_class;
+use crate::settings_pages::key_chips;
+use crate::settings_ui::set_a11y_name;
 use crate::keyval::{
     IBUS_CONTROL_MASK, IBUS_MOD1_MASK, IBUS_MOD4_MASK, IBUS_SHIFT_MASK, KEY_ESCAPE,
     format_hotkey_linux, gdk_keyval_to_vk, is_modifier_keyval,
@@ -55,6 +57,10 @@ thread_local! {
 }
 
 fn fill_from_clipboard(tv: *mut GtkWidget) {
+    if is_hosting_dialogs() {
+        CONV_FILLED.set(true);
+        return;
+    }
     let text = Some(read_clipboard_gtk()).filter(|text| !text.is_empty()).or_else(read_clipboard_text);
     CONV_FILLED.set(text.is_some());
     write_textview(tv, &text.unwrap_or_default());
@@ -75,63 +81,51 @@ unsafe extern "C" fn on_conv_focus(_: *mut GtkWidget, _: *mut c_void, _: *mut c_
     0
 }
 
+pub const SOURCE_ENCODINGS: [&str; 6] = ["Tự động", "Unicode", "TCVN3 (ABC)", "VNI Windows", "Unicode tổ hợp", "VIQR"];
+pub const TARGET_ENCODINGS: [&str; 5] = ["Unicode", "TCVN3 (ABC)", "VNI Windows", "Unicode tổ hợp", "VIQR"];
+pub const CASE_CHOICES: [&str; 8] = [
+    "Giữ nguyên chữ",
+    "CHỮ HOA",
+    "chữ thường",
+    "Hoa đầu câu",
+    "Hoa Mỗi Từ",
+    "Bỏ dấu tiếng Việt",
+    "Chuẩn hoá dấu mới",
+    "Chuẩn hoá dấu cũ",
+];
+
+pub fn set_converter_text(text: &str) {
+    if let Some(tv) = CONV_DLG.with(|c| c.borrow().as_ref().map(|w| w.tv)) {
+        write_textview(tv, text);
+    }
+}
+
 pub fn show_converter_dialog(parent: *mut GtkWindow) {
-    let dlg = create_modal_gtk(parent, "Chuyển mã văn bản", 520, 456);
-    let root = make_vbox(16);
-    let (encoding_frame, encoding_panel) = make_frame("Thiết lập chuyển mã");
-    let grid = make_grid(8, 16);
-    let src_cs = &["Tự động (Auto)", "Unicode", "TCVN3 (ABC)", "VNI Windows", "Unicode tổ hợp", "VIQR"];
-    let dst_cs = &["Unicode", "TCVN3 (ABC)", "VNI Windows", "Unicode tổ hợp", "VIQR"];
-    let cases = &[
-        "Giữ nguyên chữ",
-        "CHỮ HOA",
-        "chữ thường",
-        "Hoa đầu câu",
-        "Hoa Mỗi Từ",
-        "Bỏ dấu tiếng Việt",
-        "Chuẩn hóa dấu mới",
-        "Chuẩn hóa dấu cũ",
-    ];
-    let from_cb = make_combo(src_cs);
-    let to_cb = make_combo(dst_cs);
-    let case_cb = make_combo(cases);
-    for (index, (title, combo)) in [
-        ("Bảng mã nguồn", from_cb),
-        ("Bảng mã đích", to_cb),
-        ("Định dạng chữ", case_cb),
-    ].into_iter().enumerate() {
-        let label = make_label(title, false);
-        unsafe {
-            gtk_label_set_mnemonic_widget(label, combo);
-            gtk_grid_attach(grid, label, 0, index as i32, 1, 1);
-            gtk_grid_attach(grid, combo, 1, index as i32, 1, 1);
-        }
+    let dlg = create_modal_gtk(parent, "Chuyển mã văn bản", 520, 480);
+    let root = make_vbox(24);
+    let (encoding_block, encoding_card) = make_group("Thiết lập chuyển mã");
+    let from_cb = make_combo(&SOURCE_ENCODINGS);
+    let to_cb = make_combo(&TARGET_ENCODINGS);
+    let case_cb = make_combo(&CASE_CHOICES);
+    for (title, combo) in [("Bảng mã nguồn", from_cb), ("Bảng mã đích", to_cb), ("Định dạng chữ", case_cb)] {
+        add_group_row(encoding_card, title, combo);
     }
-    pack(encoding_panel, grid, false, false, 0);
-    pack(root, encoding_frame, false, false, 0);
+    pack(root, encoding_block, false, false, 0);
 
-    let (text_frame, text_panel) = make_frame("Văn bản");
-    let sw = unsafe { gtk_scrolled_window_new(ptr::null_mut(), ptr::null_mut()) };
+    let text_block = make_vbox(8);
+    let text_heading = make_label("Văn bản", false);
+    add_css_class(text_heading, "msk-h");
     let tv = unsafe { gtk_text_view_new() };
+    set_a11y_name(tv, "Văn bản cần chuyển mã");
     fill_from_clipboard(tv);
-    unsafe {
-        gtk_widget_set_hexpand(sw, 1);
-        gtk_widget_set_vexpand(sw, 1);
-        gtk_scrolled_window_set_policy(sw, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-        gtk_container_add(sw, tv);
-    }
-    pack(text_panel, sw, true, true, 0);
-    pack(root, text_frame, true, true, 0);
+    pack(text_block, text_heading, false, false, 0);
+    pack(text_block, make_scroller(tv), true, true, 0);
+    pack(root, text_block, true, true, 0);
 
-    let row = make_hbox(8);
     let b_read = make_button("Đọc clipboard", false);
     let b_run = make_button("Chuyển mã và sao chép", true);
     let b_close = make_button("Đóng", false);
-    pack(row, b_read, false, false, 0);
-    pack(row, make_label("", false), true, true, 0);
-    pack(row, b_close, false, false, 0);
-    pack(row, b_run, false, false, 0);
-    pack(root, row, false, false, 0);
+    pack(root, make_action_bar(&[b_read], &[b_close, b_run]), false, false, 0);
     unsafe { gtk_container_add(dlg, root) };
 
     CONV_DLG.with(|c| {
@@ -203,24 +197,29 @@ unsafe extern "C" fn on_conv_close(_: *mut GtkWidget, _: *mut c_void) {
     }
 }
 
+pub const CAPTURE_HINT: &str = "Nhấn tổ hợp phím mới, ví dụ Ctrl + Shift + F6.";
+
 pub fn capture_hotkey_dialog(parent: *mut GtkWindow, current: HotkeyCombo) -> Option<HotkeyCombo> {
     CAP_OUT.with(|c| c.set(None));
-    let dlg = create_modal_gtk(
-        parent,
-        &format!("Nhấn phím tắt ({})", format_hotkey_linux(current)),
-        360,
-        104,
-    );
+    let dlg = create_modal_gtk(parent, "Đổi phím tắt", 360, 0);
     CAP_WIN.with(|c| c.set(dlg));
     let root = make_vbox(12);
-    let hint = make_label("Nhấn tổ hợp phím mới (vd Ctrl + Shift + F6)", false);
+    let shown = make_hbox(12);
+    let keys = make_key_chips(&key_chips(&format_hotkey_linux(current)));
+    set_a11y_name(keys, &format!("Phím tắt đang dùng: {}", format_hotkey_linux(current)));
+    pack(shown, make_label("Đang dùng", true), false, false, 0);
+    pack(shown, keys, false, false, 0);
+    pack(root, shown, false, false, 0);
+    let hint = make_label(CAPTURE_HINT, false);
+    unsafe {
+        gtk_label_set_line_wrap(hint, 1);
+        gtk_label_set_width_chars(hint, 36);
+        gtk_label_set_max_width_chars(hint, 36);
+    }
     CAP_HINT.with(|c| c.set(hint));
     pack(root, hint, false, false, 0);
-    let bar = make_hbox(8);
-    let b_cancel = make_button("Hủy", false);
-    pack(bar, make_label("", false), true, true, 0);
-    pack(bar, b_cancel, false, false, 0);
-    pack(root, bar, false, false, 0);
+    let b_cancel = make_button("Huỷ", false);
+    pack(root, make_action_bar(&[], &[b_cancel]), false, false, 0);
     unsafe { gtk_container_add(dlg, root) };
     connect_signal(dlg, "key-press-event", on_cap_keypress as *const c_void, 0);
     connect_signal(b_cancel, "clicked", on_cap_cancel as *const c_void, 0);
@@ -322,7 +321,7 @@ fn pick_file_path_inner(
     confirm_overwrite: bool,
 ) -> Option<String> {
     let dlg = create_modal_gtk(parent, title, 600, 420);
-    let root = make_vbox(8);
+    let root = make_vbox(12);
     let action = if save { GTK_FILE_CHOOSER_ACTION_SAVE } else { GTK_FILE_CHOOSER_ACTION_OPEN };
     let chooser = unsafe { gtk_file_chooser_widget_new(action) };
     unsafe {
@@ -334,13 +333,9 @@ fn pick_file_path_inner(
         }
     }
     pack(root, chooser, true, true, 0);
-    let bar = make_hbox(8);
     let b_ok = make_button(if save { "Lưu tệp này" } else { "Mở tệp này" }, true);
-    let b_cancel = make_button("Hủy", false);
-    pack(bar, make_label("", false), true, true, 0);
-    pack(bar, b_cancel, false, false, 0);
-    pack(bar, b_ok, false, false, 0);
-    pack(root, bar, false, false, 0);
+    let b_cancel = make_button("Huỷ", false);
+    pack(root, make_action_bar(&[], &[b_cancel, b_ok]), false, false, 0);
     unsafe { gtk_container_add(dlg, root) };
 
     TREE_DLG.with(|c| {

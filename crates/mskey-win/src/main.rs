@@ -1,9 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod canvas;
 mod crash;
 mod dialog_convert;
 mod dialog_custom;
 mod dialog_helpers;
+mod dialog_kit;
+mod dialog_parts;
+#[cfg(test)]
+mod dialog_shots;
 mod dialogs;
 mod hook;
 #[cfg(test)]
@@ -12,17 +17,17 @@ mod hook_send;
 mod keyboard_relay;
 mod platform;
 mod platform_extra;
+mod settings;
 mod state;
 mod theme;
 mod trace_win;
 mod tray;
 mod ui;
 mod ui_actions;
-mod ui_controls;
 mod ui_extras;
 mod ui_osd;
-mod ui_paint;
 mod ui_popup;
+mod ui_sync;
 mod uia;
 mod update_win;
 
@@ -35,7 +40,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use crate::hook::install_hooks;
 use crate::platform::{
     acquire_single_instance_for, finish_config_writes, is_elevated, load_config, relaunch_as_admin,
-    signal_existing_instance, sync_startup_at_launch,
+    signal_existing_instance, sync_startup_at_launch, watch_config_file,
 };
 use crate::state::init_state;
 use crate::ui::create_and_run_main;
@@ -81,6 +86,7 @@ fn main() {
     let (auto_start, run_as_admin) = (cfg.auto_start, cfg.run_as_admin);
     init_state(cfg);
     sync_startup_at_launch(auto_start, run_as_admin);
+    watch_config_file();
     crate::platform_extra::watch_time_zone();
     crate::trace_win::load_at_startup();
     crate::uia::start();

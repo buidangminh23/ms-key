@@ -2,15 +2,18 @@ use std::ffi::{CStr, CString, c_char};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+use mskey_core::{ConfigLock, config_lock_path};
 use mskey_ffi::{
     MsKeyHandle, mskey_apply_profile, mskey_convert_text, mskey_current_word,
     mskey_convert_with_encoding, mskey_create, mskey_default_config_json, mskey_destroy,
     mskey_detect_charset, mskey_format_macro_text, mskey_free_action, mskey_free_string,
     mskey_get_config_json, mskey_hydrate_word, mskey_import_evkey_tree, mskey_is_active_delimiter,
     mskey_is_enabled, mskey_is_newer_version, mskey_is_word_delimiter, mskey_last_word_for_dict,
-    mskey_load_synced_config_json, mskey_needs_clipboard, mskey_save_synced_config_json,
+    mskey_config_lock_acquire, mskey_config_lock_release, mskey_load_synced_config_json,
+    mskey_needs_clipboard, mskey_save_synced_config_json, mskey_switch_preset_refusal,
+    mskey_shared_file_update, mskey_sync_file_update,
     mskey_save_vietnamese_enabled,
     mskey_normalize_tone_style, mskey_parse_macro_text, mskey_process_backspace,
     mskey_process_escape, mskey_process_key, mskey_reset_all, mskey_reset_word,
@@ -418,7 +421,12 @@ fn ffi_saving_the_input_mode_changes_only_that_field() {
     assert_eq!(stored["vietnamese_enabled"], true);
     assert_eq!(stored["future_option"], 7);
     assert_eq!(stored["theme"], "Neon");
-    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["config.json", "config.json.lock"]);
 
     fs::write(&path, "{\"macros\":[").unwrap();
     assert!(!save_enabled(&path, None, false));
@@ -445,7 +453,7 @@ fn ffi_saving_the_input_mode_adopts_a_newer_sync_file() {
     assert_eq!(stored["vietnamese_enabled"], false);
     let sent = read_json(&shared);
     assert_eq!(sent["input_method"], "Vni");
-    assert_eq!(sent["vietnamese_enabled"], false);
+    assert!(sent.get("vietnamese_enabled").is_none());
     assert_eq!(sent["future_option"], 7);
 }
 
@@ -516,11 +524,144 @@ fn ffi_changes_on_both_sides_are_merged_whatever_the_file_times() {
         let json = read_json(file);
         assert_eq!(json["modern_tone"], false, "{file:?}");
         assert_eq!(json["beep_on_switch"], true, "{file:?}");
-        assert_eq!(json["vietnamese_enabled"], false, "{file:?}");
         assert_eq!(json["macros"][0]["shortcut"], "hn", "{file:?}");
         assert_eq!(json["macros"].as_array().unwrap().len(), 1, "{file:?}");
     }
     assert_eq!(read_json(&path)["theme"], "Neon");
+    assert_eq!(read_json(&path)["vietnamese_enabled"], false);
+    assert!(read_json(&shared).get("vietnamese_enabled").is_none());
+}
+
+#[test]
+fn ffi_sync_update_keeps_the_machine_settings_of_the_local_config() {
+    let ours = c(r#"{"vietnamese_enabled":false,"run_as_admin":true,"auto_start":false}"#);
+    let base = c(r#"{"vietnamese_enabled":false,"run_as_admin":true,"auto_start":false,"modern_tone":true}"#);
+    for shared in [
+        r#"{"modern_tone":false}"#,
+        r#"{"vietnamese_enabled":false,"run_as_admin":true,"auto_start":false,"modern_tone":false}"#,
+    ] {
+        let shared = c(shared);
+        let merged: serde_json::Value = unsafe {
+            let raw = mskey_sync_file_update(ours.as_ptr(), base.as_ptr(), shared.as_ptr());
+            let json = serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+            mskey_free_string(raw);
+            json
+        };
+        assert_eq!(merged["vietnamese_enabled"], false);
+        assert_eq!(merged["run_as_admin"], true);
+        assert_eq!(merged["auto_start"], false);
+        assert_eq!(merged["modern_tone"], false);
+    }
+}
+
+#[test]
+fn ffi_shared_update_withholds_machine_settings() {
+    let ours = c(r#"{"vietnamese_enabled":false,"run_as_admin":true,"auto_start":false,"modern_tone":false}"#);
+    let base = c("{}");
+    let written_by_0_2_24 = c(r#"{"vietnamese_enabled":true,"auto_start":true,"future_option":7}"#);
+    let update = |shared: *const c_char| unsafe {
+        let raw = mskey_shared_file_update(ours.as_ptr(), base.as_ptr(), shared);
+        let json: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+        mskey_free_string(raw);
+        json
+    };
+    let fresh = update(ptr::null());
+    assert_eq!(fresh["modern_tone"], false);
+    for name in ["vietnamese_enabled", "run_as_admin", "auto_start"] {
+        assert!(fresh.get(name).is_none(), "{name}");
+    }
+    let merged = update(written_by_0_2_24.as_ptr());
+    assert_eq!(merged["modern_tone"], false);
+    assert_eq!(merged["vietnamese_enabled"], true);
+    assert_eq!(merged["auto_start"], true);
+    assert!(merged.get("run_as_admin").is_none());
+    assert_eq!(merged["future_option"], 7);
+}
+
+#[test]
+fn ffi_reports_a_switch_preset_that_another_action_uses() {
+    let config = c(r#"{"switch_preset":"CtrlSpace",
+        "undo_last_word_hotkey":{"ctrl":false,"alt":true,"shift":false,"win_cmd":false,"key_code":90},
+        "convert_selection_hotkey":{"ctrl":true,"alt":false,"shift":false,"win_cmd":false,"key_code":32}}"#);
+    let refusal = |preset: Option<&str>, shown: Option<&str>| unsafe {
+        let (preset, shown) = (preset.map(c), shown.map(c));
+        let raw = mskey_switch_preset_refusal(
+            config.as_ptr(),
+            preset.as_ref().map_or(ptr::null(), |preset| preset.as_ptr()),
+            shown.as_ref().map_or(ptr::null(), |shown| shown.as_ptr()),
+        );
+        if raw.is_null() {
+            return None;
+        }
+        let reason = CStr::from_ptr(raw).to_str().unwrap().to_owned();
+        mskey_free_string(raw);
+        Some(reason)
+    };
+    assert_eq!(
+        refusal(Some("AltZ"), Some("⌥Z")).unwrap(),
+        "Tổ hợp ⌥Z đang được dùng cho “Hoàn tác từ vừa gõ”. Hãy chọn tổ hợp khác."
+    );
+    assert_eq!(
+        refusal(None, None).unwrap(),
+        "Tổ hợp này đang được dùng cho “Chuyển đổi vùng chọn”. Hãy chọn tổ hợp khác."
+    );
+    assert_eq!(refusal(Some("Custom"), Some("x")), None);
+    assert_eq!(refusal(Some("CtrlShift"), Some("x")), None);
+    assert_eq!(refusal(Some("ShiftShift"), Some("x")), None);
+    assert_eq!(refusal(Some("Unknown"), Some("x")), None);
+    unsafe {
+        assert!(mskey_switch_preset_refusal(ptr::null(), ptr::null(), ptr::null()).is_null());
+    }
+}
+
+#[test]
+fn ffi_config_writes_share_one_lock_and_never_hang() {
+    let dir = TempDir::new("lock");
+    let path = dir.file("config.json");
+    assert!(save_enabled(&path, None, true));
+    let c_path = c(path.to_str().unwrap());
+    unsafe {
+        mskey_config_lock_release(ptr::null_mut());
+        assert!(mskey_config_lock_acquire(ptr::null()).is_null());
+
+        let lock = mskey_config_lock_acquire(c_path.as_ptr());
+        assert!(!lock.is_null());
+        let started = Instant::now();
+        assert!(save_enabled(&path, None, false));
+        assert!(started.elapsed() < ConfigLock::WAIT);
+        let waiting = {
+            let path = path.clone();
+            std::thread::spawn(move || ConfigLock::acquire_within(&path, Duration::from_millis(40)).is_held())
+        };
+        assert!(!waiting.join().unwrap());
+        mskey_config_lock_release(lock);
+    }
+    assert!(ConfigLock::acquire(&path).is_held());
+
+    let foreign = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(config_lock_path(&path))
+        .unwrap();
+    foreign.lock().unwrap();
+    let started = Instant::now();
+    assert!(save_enabled(&path, None, true));
+    let waited = started.elapsed();
+    assert!(waited >= ConfigLock::WAIT && waited < ConfigLock::WAIT + Duration::from_secs(5), "{waited:?}");
+    assert_eq!(read_json(&path)["vietnamese_enabled"], true);
+    let started = Instant::now();
+    assert!(save_synced(&path, None, "{\"modern_tone\":false}"));
+    assert!(started.elapsed() >= ConfigLock::WAIT);
+    let shared = dir.file("shared.json");
+    let synced = serde_json::json!({ "sync_config_path": shared }).to_string();
+    assert!(save_synced(&path, Some(&shared), &synced));
+    assert!(shared.exists());
+    let started = Instant::now();
+    assert!(save_enabled(&path, Some(&shared), false));
+    let waited = started.elapsed();
+    assert!(waited >= ConfigLock::WAIT && waited < ConfigLock::WAIT * 3, "{waited:?}");
+    foreign.unlock().unwrap();
 }
 
 #[test]

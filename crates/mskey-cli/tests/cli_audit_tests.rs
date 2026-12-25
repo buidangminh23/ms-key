@@ -3,8 +3,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
-use mskey_core::update::sha256_bytes;
+use mskey_core::{ConfigLock, update::sha256_bytes};
 use serde_json::{Value, json};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -91,6 +93,40 @@ fn macros_import_without_macros_leaves_the_config_alone() {
 }
 
 #[test]
+fn macros_import_clears_all_macros_only_when_asked() {
+    let dir = TempDir::new();
+    let before = r#"{"future_key":7,"macros":[{"shortcut":"hn","expansion":"Hà Nội"}]}"#;
+    let config = dir.write("config.json", before);
+    let empty = dir.write("empty.txt", "\u{FEFF}# no macros\n\n");
+    let unreadable = dir.write("unreadable.txt", "hn=Ha Noi\n");
+    let import = |file: &str, extra: &[&str]| {
+        let mut args = vec!["macros", "import", "--config", &config, "--file", file];
+        args.extend(extra);
+        run(&args)
+    };
+    for (file, extra, reason) in [
+        (&empty, &["--allow-empty"][..], "--allow-empty can only be used with --replace"),
+        (&empty, &["--replace"], "--replace --allow-empty"),
+        (&unreadable, &["--replace", "--allow-empty"], "no macros found"),
+    ] {
+        let out = import(file, extra);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}");
+        assert!(text(&out.stderr).contains(reason), "{}", text(&out.stderr));
+        assert_eq!(fs::read_to_string(&config).expect("read config"), before);
+    }
+
+    let cleared = import(&empty, &["--replace", "--allow-empty"]);
+    assert!(cleared.status.success(), "{}", text(&cleared.stderr));
+    assert!(text(&cleared.stdout).starts_with("Removed all macros from"));
+    assert_eq!(read_json(&config), json!({"future_key": 7, "macros": []}));
+
+    let file = dir.write("macros.txt", "sg:Sài Gòn\n");
+    let filled = import(&file, &["--replace", "--allow-empty"]);
+    assert!(text(&filled.stdout).starts_with("Imported 1 macro(s)"));
+    assert_eq!(read_json(&config)["macros"][0]["shortcut"], "sg");
+}
+
+#[test]
 fn macros_import_keeps_fields_from_newer_versions() {
     let dir = TempDir::new();
     let config = dir.write(
@@ -118,7 +154,46 @@ fn macros_import_keeps_fields_from_newer_versions() {
     assert_eq!(replaced["future_key"], 7);
     assert_eq!(replaced["macros"].as_array().map(Vec::len), Some(2));
     assert_eq!(replaced["macros"][0]["shortcut"], "HN");
-    assert_eq!(dir.names(), ["config.json", "macros.txt"]);
+    assert_eq!(dir.names(), ["config.json", "config.json.lock", "macros.txt"]);
+}
+
+#[test]
+fn macros_import_waits_for_an_app_that_is_saving_the_config() {
+    let dir = TempDir::new();
+    let config = dir.write("config.json", r#"{"modern_tone":false,"macros":[]}"#);
+    let file = dir.write("macros.txt", "sg:Sài Gòn\n");
+    let empty = dir.write("empty.txt", "");
+    let import_during_save = |saved: &str, args: &[&str]| {
+        let saving = ConfigLock::acquire(Path::new(&config));
+        assert!(saving.is_held());
+        let child = Command::new(env!("CARGO_BIN_EXE_mskey"))
+            .args(["macros", "import", "--config", &config, "--file"])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mskey");
+        thread::sleep(Duration::from_secs(1));
+        fs::write(&config, saved).expect("save config");
+        drop(saving);
+        let out = child.wait_with_output().expect("wait for mskey");
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        read_json(&config)
+    };
+
+    let merged = import_during_save(
+        r#"{"modern_tone":true,"macros":[{"shortcut":"hn","expansion":"Hà Nội"}]}"#,
+        &[&file],
+    );
+    assert_eq!(merged["modern_tone"], true);
+    assert_eq!(merged["macros"][0]["shortcut"], "hn");
+    assert_eq!(merged["macros"][1]["shortcut"], "sg");
+
+    let cleared = import_during_save(
+        r#"{"modern_tone":false,"macros":[{"shortcut":"hn","expansion":"Hà Nội"}]}"#,
+        &[&empty, "--replace", "--allow-empty"],
+    );
+    assert_eq!(cleared, json!({"modern_tone": false, "macros": []}));
 }
 
 #[test]
@@ -373,4 +448,43 @@ fn apply_installs_only_newer_releases_unless_forced() {
     let version = run_installed(Command::new(&exe).arg("--version"));
     assert!(version.status.success());
     assert_eq!(install.names().len(), 1, "{:?}", install.names());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn apply_leaves_a_packaged_install_to_its_package_manager() {
+    let dir = TempDir::new();
+    let asset = asset_name("cli");
+    let archive = archive_cli(&dir, &asset);
+    let digest = sha256_bytes(&fs::read(&archive).expect("read archive"));
+    let release = write_release(&dir, "v9.9.9", &asset, &archive, &digest);
+
+    let install = dir.0.join("scoop").join("apps").join("mskey").join("0.2.24").join("cli");
+    fs::create_dir_all(&install).expect("create install dir");
+    let exe = install.join(if cfg!(windows) { "mskey.exe" } else { "mskey" });
+    fs::copy(env!("CARGO_BIN_EXE_mskey"), &exe).expect("copy cli");
+
+    let mut command = Command::new(&exe);
+    command.args(["update", "--apply", "--force"]).args(&release);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stubs = dir.0.join("stubs");
+        fs::create_dir_all(&stubs).expect("create stub dir");
+        let pacman = stubs.join("pacman");
+        let owned = fs::canonicalize(&exe).expect("resolve cli");
+        let body = format!(
+            "#!/bin/sh\n[ \"$1\" = -Qqo ] && [ \"$3\" = \"{}\" ] && echo mskey\n",
+            owned.display()
+        );
+        fs::write(&pacman, body).expect("write stub");
+        fs::set_permissions(&pacman, fs::Permissions::from_mode(0o755)).expect("make executable");
+        let path = std::env::var("PATH").expect("PATH");
+        command.env("PATH", format!("{}:{path}", stubs.display()));
+    }
+    let refused = run_installed(&mut command);
+    let advice = if cfg!(windows) { "scoop update mskey" } else { "makepkg -si" };
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains(advice), "{}", text(&refused.stderr));
+    assert_eq!(fs::read_dir(&install).expect("list install dir").count(), 1);
 }
