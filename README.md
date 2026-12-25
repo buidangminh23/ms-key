@@ -21,7 +21,7 @@ MS Key is a lightweight, open-source Vietnamese input method for **Windows, Linu
 
 Download the files from the [latest release](https://github.com/buidangminh23/ms-key/releases/latest). Every file is listed with its checksum in `SHA256SUMS`.
 
-With Node.js 18 or newer you can also let npm pick the right file for your system, verify it and run it:
+With Node.js 18 or newer you can also let npm pick the right file for your system, verify it and run it (Windows on ARM64 has no installer: use the portable zip below):
 
 ```bash
 npx @minhspark/ms-key
@@ -37,10 +37,10 @@ Run `MSKey-Setup-<version>-windows-x64.exe`. It installs for your user only and 
 
 Windows SmartScreen may warn because the installer is not code-signed: choose **More info > Run anyway**. You can also unzip `MSKey-<version>-windows-x64-portable.zip` (or `MSKey-<version>-windows-arm64-portable.zip` on Windows ARM64) and run `MSKey.exe` without installing. Standalone CLI archives (`mskey-cli-<version>-windows-x64.zip` and `mskey-cli-<version>-windows-arm64.zip`) provide `mskey.exe`.
 
-Package managers (manifests in `packaging/`):
+Package managers (manifests in `packaging/`, run from a clone of this repository):
 
-- **WinGet**: `winget install BuiDangMinh.MSKey` (or locally with `winget install --manifest packaging\winget`)
-- **Scoop**: `scoop install packaging/scoop/mskey.json` (installs portable `MSKey.exe` and the `mskey.exe` CLI shim)
+- **WinGet**: MS Key is not in the public WinGet catalogue yet. To install from the local manifest, run `winget settings --enable LocalManifestFiles` once in an administrator terminal, then `winget install --manifest packaging\winget`.
+- **Scoop**: `scoop install packaging/scoop/mskey.json` (installs the portable app with an **MS Key** Start menu shortcut, and the `mskey` CLI command)
 
 To remove the installer version, use **Settings > Apps > Installed apps > MS Key > Uninstall**. Your settings in `%APPDATA%\MSKey` are kept.
 
@@ -53,10 +53,12 @@ ibus restart
 
 For ARM64 Debian/Ubuntu systems, use `mskey_<version>_arm64.deb`. Then add **MS Key (Tiếng Việt)** in **Settings > Keyboard > Input Sources** (or `ibus-setup`). Remove it with `sudo apt remove mskey`.
 
+The `.deb` and `.tar.gz` packages also carry the Fcitx5 addon; the tarball installer adds it when `fcitx5` is installed.
+
 On other distributions with GTK 3 and IBus, extract `MSKey-<version>-linux-amd64.tar.gz` (or `MSKey-<version>-linux-arm64.tar.gz`) and run `./install.sh` (`./uninstall.sh` to remove). Prebuilt binaries require glibc 2.35 or newer.
 
 - **Arch Linux (AUR)**: build from `packaging/aur/PKGBUILD` (`makepkg -si`), which packages `mskey-linux`, the `mskey` CLI, and optionally compiles the Fcitx5 addon when `fcitx5` headers are installed.
-- **CLI tarball / Homebrew**: use `mskey-cli-<version>-linux-amd64.tar.gz` (`arm64` also available) or `brew install packaging/homebrew/Formula/mskey-cli.rb`.
+- **CLI tarball**: use `mskey-cli-<version>-linux-amd64.tar.gz` (`arm64` also available).
 
 ### macOS 13+ (Apple Silicon and Intel)
 
@@ -70,12 +72,7 @@ The installer downloads the zip, checks it against `SHA256SUMS`, verifies the ap
 
 The script installs the latest release by default. To install a specific release, add `-s -- --version <x.y.z>` after `bash`, or put `MSKEY_VERSION=<x.y.z>` right before `bash` (after the pipe).
 
-You can also install via Homebrew using the manifests in `packaging/`:
-
-```bash
-brew install --cask packaging/homebrew/Casks/mskey.rb
-brew install packaging/homebrew/Formula/mskey-cli.rb
-```
+Homebrew is not supported yet: the cask and formula in `packaging/homebrew/` are not published to a tap, and Homebrew refuses to install from a file path.
 
 Or download `MSKey-<version>-macos-universal.dmg` from the latest release and open **Install MS Key.app** inside it (or drag **MSKey.app** into **Applications**). A browser marks DMG downloads as downloaded from the internet, so macOS refuses to open unnotarized apps from it until you clear the quarantine attribute once:
 

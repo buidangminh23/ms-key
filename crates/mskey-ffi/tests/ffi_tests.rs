@@ -1,12 +1,16 @@
 use std::ffi::{CStr, CString, c_char};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::{Duration, SystemTime};
 
 use mskey_ffi::{
-    mskey_apply_profile, mskey_convert_text,
+    MsKeyHandle, mskey_apply_profile, mskey_convert_text, mskey_current_word,
     mskey_convert_with_encoding, mskey_create, mskey_default_config_json, mskey_destroy,
     mskey_detect_charset, mskey_format_macro_text, mskey_free_action, mskey_free_string,
     mskey_get_config_json, mskey_hydrate_word, mskey_import_evkey_tree, mskey_is_active_delimiter,
-    mskey_is_enabled, mskey_is_newer_version, mskey_last_word_for_dict,
+    mskey_is_enabled, mskey_is_newer_version, mskey_is_word_delimiter, mskey_last_word_for_dict,
+    mskey_needs_clipboard, mskey_save_vietnamese_enabled,
     mskey_normalize_tone_style, mskey_parse_macro_text, mskey_process_backspace,
     mskey_process_escape, mskey_process_key, mskey_reset_all, mskey_reset_word,
     mskey_set_clipboard_text, mskey_set_clock_offset, mskey_set_config_json, mskey_set_enabled,
@@ -226,4 +230,237 @@ fn ffi_trace_records_renders_and_tolerates_bad_pointers() {
     assert!(fresh.contains("events: 0 "));
     assert!(!fresh.contains("marker=weird"));
     mskey_trace_set_enabled(false);
+}
+
+fn c(text: &str) -> CString {
+    CString::new(text).unwrap()
+}
+
+unsafe fn config_of(handle: *mut MsKeyHandle) -> serde_json::Value {
+    unsafe {
+        let raw = mskey_get_config_json(handle);
+        let value = serde_json::from_str(CStr::from_ptr(raw).to_str().unwrap()).unwrap();
+        mskey_free_string(raw);
+        value
+    }
+}
+
+unsafe fn type_keys(handle: *mut MsKeyHandle, keys: &str) -> String {
+    let mut last = String::new();
+    for ch in keys.chars() {
+        unsafe {
+            let act = mskey_process_key(handle, ch as u32);
+            if !act.text.is_null() {
+                last = CStr::from_ptr(act.text).to_str().unwrap().to_owned();
+            }
+            mskey_free_action(act);
+        }
+    }
+    last
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mskey-ffi-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_at(path: &Path, body: &str, at: SystemTime) {
+    fs::write(path, body).unwrap();
+    fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+}
+
+fn save_enabled(path: &Path, sync: Option<&Path>, enabled: bool) -> bool {
+    let path = c(path.to_str().unwrap());
+    let sync = sync.map(|sync| c(sync.to_str().unwrap()));
+    unsafe {
+        mskey_save_vietnamese_enabled(
+            path.as_ptr(),
+            sync.as_ref().map_or(ptr::null(), |sync| sync.as_ptr()),
+            enabled,
+        )
+    }
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn ffi_config_loading_keeps_every_readable_field() {
+    let raw = c("\u{FEFF}{\"input_method\":\"Vni\",\"theme\":\"Neon\",\"macros\":[{\"shortcut\":\"vn\",\"expansion\":\"Việt Nam\"}]}");
+    unsafe {
+        let created = mskey_create(raw.as_ptr());
+        assert_eq!(config_of(created)["input_method"], "Vni");
+        mskey_destroy(created);
+
+        let handle = mskey_create(ptr::null());
+        assert!(mskey_set_config_json(handle, raw.as_ptr()));
+        let config = config_of(handle);
+        assert_eq!(config["input_method"], "Vni");
+        assert_eq!(config["macros"][0]["expansion"], "Việt Nam");
+        assert_eq!(config["theme"], "System");
+
+        assert!(!mskey_set_config_json(handle, c("{\"input_method\":").as_ptr()));
+        assert!(!mskey_set_config_json(handle, ptr::null()));
+        assert_eq!(config_of(handle)["input_method"], "Vni");
+        mskey_destroy(handle);
+    }
+}
+
+#[test]
+fn ffi_word_delimiters_match_the_engine() {
+    for ch in [' ', '\t', '\n', ',', '\u{00A0}', '\u{3000}', '\u{2026}'] {
+        assert!(mskey_is_word_delimiter(ch as u32), "{ch:?}");
+    }
+    for ch in ['a', 'ế', '5'] {
+        assert!(!mskey_is_word_delimiter(ch as u32), "{ch:?}");
+    }
+    assert!(!mskey_is_word_delimiter(0xD800));
+}
+
+#[test]
+fn ffi_clipboard_is_needed_only_for_a_pending_enabled_macro() {
+    let config = |fields: &str| c(&format!("{{{fields}}}"));
+    let entry = |enabled: bool| {
+        format!(r#""macros":[{{"shortcut":"cb","expansion":"[{{clipboard}}]","enabled":{enabled}}}]"#)
+    };
+    unsafe {
+        assert!(!mskey_needs_clipboard(ptr::null_mut(), ' ' as u32));
+        let handle = mskey_create(config(&entry(true)).as_ptr());
+        assert!(!mskey_needs_clipboard(handle, ' ' as u32));
+        type_keys(handle, "ban");
+        assert!(!mskey_needs_clipboard(handle, ' ' as u32));
+        mskey_reset_word(handle);
+        type_keys(handle, "cb");
+        assert!(mskey_needs_clipboard(handle, ' ' as u32));
+        assert!(mskey_needs_clipboard(handle, '\n' as u32));
+        assert!(!mskey_needs_clipboard(handle, 'a' as u32));
+
+        let tab_only = config(&format!("{},\"macro_trigger_tab_only\":true", entry(true)));
+        assert!(mskey_set_config_json(handle, tab_only.as_ptr()));
+        assert!(!mskey_needs_clipboard(handle, ' ' as u32));
+        assert!(mskey_needs_clipboard(handle, '\t' as u32));
+
+        assert!(mskey_set_config_json(handle, config(&entry(false)).as_ptr()));
+        assert!(!mskey_needs_clipboard(handle, ' ' as u32));
+        let off = config(&format!("{},\"macro_enabled\":false", entry(true)));
+        assert!(mskey_set_config_json(handle, off.as_ptr()));
+        assert!(!mskey_needs_clipboard(handle, ' ' as u32));
+        mskey_destroy(handle);
+    }
+}
+
+#[test]
+fn ffi_clipboard_with_broken_utf8_still_reaches_the_macro() {
+    let raw = c(r#"{"macros":[{"shortcut":"cb","expansion":"{clipboard}"}]}"#);
+    let clipboard: [u8; 4] = [b'x', b'y', 0xC3, 0];
+    unsafe {
+        let handle = mskey_create(raw.as_ptr());
+        mskey_set_clipboard_text(handle, clipboard.as_ptr().cast::<c_char>());
+        assert_eq!(type_keys(handle, "cb "), "xy\u{FFFD} ");
+        mskey_destroy(handle);
+    }
+}
+
+#[test]
+fn ffi_saving_the_input_mode_changes_only_that_field() {
+    let dir = TempDir::new("mode");
+    let path = dir.file("nested/config.json");
+    assert!(save_enabled(&path, None, false));
+    assert_eq!(read_json(&path)["vietnamese_enabled"], false);
+    assert_eq!(read_json(&path)["input_method"], "Telex");
+
+    fs::write(&path, "\u{FEFF}{\"future_option\":7,\"theme\":\"Neon\",\"vietnamese_enabled\":false}").unwrap();
+    assert!(save_enabled(&path, None, true));
+    let stored = read_json(&path);
+    assert_eq!(stored["vietnamese_enabled"], true);
+    assert_eq!(stored["future_option"], 7);
+    assert_eq!(stored["theme"], "Neon");
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+    fs::write(&path, "{\"macros\":[").unwrap();
+    assert!(!save_enabled(&path, None, false));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{\"macros\":[");
+    unsafe {
+        assert!(!mskey_save_vietnamese_enabled(ptr::null(), ptr::null(), true));
+    }
+}
+
+#[test]
+fn ffi_saving_the_input_mode_adopts_a_newer_sync_file() {
+    let dir = TempDir::new("sync");
+    let (path, shared) = (dir.file("config.json"), dir.file("shared.json"));
+    let now = SystemTime::now();
+    let local = r#"{"input_method":"Telex","sync_config_path":"~/shared.json"}"#;
+    let remote = r#"{"input_method":"Vni","sync_config_path":"/elsewhere.json"}"#;
+
+    write_at(&path, local, now - Duration::from_secs(60));
+    write_at(&shared, remote, now - Duration::from_secs(30));
+    assert!(save_enabled(&path, Some(&shared), false));
+    let stored = read_json(&path);
+    assert_eq!(stored["input_method"], "Vni");
+    assert_eq!(stored["sync_config_path"], "~/shared.json");
+    assert_eq!(stored["vietnamese_enabled"], false);
+    assert_eq!(fs::read_to_string(&shared).unwrap(), remote);
+
+    write_at(&path, local, now - Duration::from_secs(60));
+    write_at(&shared, "{\"input_method\":", now - Duration::from_secs(30));
+    assert!(save_enabled(&path, Some(&shared), false));
+    assert_eq!(read_json(&path)["input_method"], "Telex");
+
+    write_at(&path, local, now - Duration::from_secs(10));
+    write_at(&shared, remote, now - Duration::from_secs(30));
+    assert!(save_enabled(&path, Some(&shared), true));
+    assert_eq!(read_json(&path)["input_method"], "Telex");
+}
+
+#[test]
+fn ffi_backspace_replace_keeps_a_hydrated_word_editable() {
+    unsafe {
+        let handle = mskey_create(c(r#"{"modern_tone":false}"#).as_ptr());
+        mskey_hydrate_word(handle, c("hoàn").as_ptr());
+        let erased = mskey_process_backspace(handle);
+        assert_eq!((erased.kind, erased.backspaces), (1, 3));
+        assert_eq!(CStr::from_ptr(erased.text).to_str().unwrap(), "òa");
+        mskey_free_action(erased);
+        let word = mskey_current_word(handle);
+        assert_eq!(CStr::from_ptr(word).to_str().unwrap(), "hòa");
+        mskey_free_string(word);
+        let toned = mskey_process_key(handle, 'j' as u32);
+        assert_eq!((toned.kind, toned.backspaces), (1, 2));
+        assert_eq!(CStr::from_ptr(toned.text).to_str().unwrap(), "ọa");
+        mskey_free_action(toned);
+        mskey_destroy(handle);
+    }
+}
+
+#[test]
+fn ffi_detected_legacy_text_converts_to_unicode() {
+    let plain = "Tiếng Việt có dấu";
+    unsafe {
+        for encoding in [0u8, 1, 2, 3] {
+            let legacy = mskey_convert_with_encoding(c(plain).as_ptr(), 0, encoding, 0);
+            let detected = mskey_detect_charset(legacy);
+            let back = mskey_convert_with_encoding(legacy, detected, 0, 0);
+            assert_eq!(CStr::from_ptr(back).to_str().unwrap(), plain, "encoding {encoding}");
+            mskey_free_string(back);
+            mskey_free_string(legacy);
+        }
+    }
 }

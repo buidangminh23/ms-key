@@ -1,7 +1,6 @@
-use std::env;
 use std::process::ExitCode;
 
-use mskey_linux::config_store::render_ibus_component_xml;
+use mskey_linux::config_store::{current_exe_path, render_ibus_component_xml};
 
 #[cfg(target_os = "linux")]
 fn run_platform(args: &[String]) -> i32 {
@@ -40,10 +39,9 @@ fn run_platform(_args: &[String]) -> i32 {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--print-xml") {
-        let exe = env::current_exe()
-            .ok()
+        let exe = current_exe_path()
             .and_then(|p| p.to_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "/usr/local/bin/mskey-linux".to_string());
         print!("{}", render_ibus_component_xml(&exe, &exe));

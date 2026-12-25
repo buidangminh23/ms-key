@@ -83,6 +83,15 @@ pub fn append_log(path: &Path, entry: &str) {
     }
 }
 
+pub fn log_error(message: &str) {
+    if cfg!(test) {
+        eprintln!("{message}");
+        return;
+    }
+    let entry = format!("[{}] {message}\n", local_timestamp());
+    append_log(&crash_log_path().with_file_name("error.log"), &entry);
+}
+
 fn local_timestamp() -> String {
     let st = unsafe {
         let mut st = std::mem::zeroed();

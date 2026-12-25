@@ -39,6 +39,7 @@ pub const GTK_POLICY_NEVER: c_int = 2;
 pub const GTK_SELECTION_SINGLE: c_int = 1;
 pub const GTK_WRAP_WORD_CHAR: c_int = 3;
 pub const PANGO_WRAP_WORD_CHAR: c_int = 2;
+pub const PANGO_ELLIPSIZE_END: c_int = 3;
 pub const GDK_INTERP_BILINEAR: c_int = 2;
 pub const GTK_FILE_CHOOSER_ACTION_OPEN: c_int = 0;
 pub const GTK_FILE_CHOOSER_ACTION_SAVE: c_int = 1;
@@ -92,6 +93,7 @@ unsafe extern "C" {
     pub fn gtk_init_check(argc: *mut c_int, argv: *mut *mut *mut c_char) -> c_int;
     pub fn gtk_main();
     pub fn gtk_main_quit();
+    pub fn gtk_main_level() -> c_uint;
     pub fn gtk_events_pending() -> c_int;
     pub fn gtk_main_iteration_do(blocking: c_int) -> c_int;
 
@@ -179,6 +181,8 @@ unsafe extern "C" {
     pub fn gtk_label_set_mnemonic_widget(lbl: *mut GtkLabel, widget: *mut GtkWidget);
     pub fn gtk_label_set_line_wrap(lbl: *mut GtkLabel, wrap: c_int);
     pub fn gtk_label_set_line_wrap_mode(lbl: *mut GtkLabel, mode: c_int);
+    pub fn gtk_label_set_ellipsize(lbl: *mut GtkLabel, mode: c_int);
+    pub fn gtk_label_set_max_width_chars(lbl: *mut GtkLabel, chars: c_int);
 
     pub fn gtk_entry_new() -> *mut GtkWidget;
     pub fn gtk_entry_set_text(entry: *mut GtkEntry, text: *const c_char);
@@ -281,16 +285,22 @@ unsafe extern "C" {
         selection: *mut c_void,
     ) -> *mut GtkClipboard;
     pub fn gtk_clipboard_set_text(cb: *mut GtkClipboard, text: *const c_char, len: c_int);
-    pub fn gtk_clipboard_wait_for_text(cb: *mut GtkClipboard) -> *mut c_char;
-    pub fn gtk_clipboard_store(cb: *mut GtkClipboard);
+    pub fn gtk_clipboard_request_text(
+        cb: *mut GtkClipboard,
+        callback: Option<unsafe extern "C" fn(*mut GtkClipboard, *const c_char, *mut c_void)>,
+        data: *mut c_void,
+    );
+    pub fn gtk_clipboard_request_targets(
+        cb: *mut GtkClipboard,
+        callback: Option<unsafe extern "C" fn(*mut GtkClipboard, *mut *mut c_void, c_int, *mut c_void)>,
+        data: *mut c_void,
+    );
+    pub fn gdk_atom_name(atom: *mut c_void) -> *mut c_char;
+    pub fn gdk_selection_owner_get_for_display(display: *mut c_void, selection: *mut c_void) -> *mut c_void;
 
     pub fn gtk_file_chooser_widget_new(action: c_int) -> *mut GtkWidget;
     pub fn gtk_file_chooser_get_filename(chooser: *mut GtkFileChooser) -> *mut c_char;
     pub fn gtk_file_chooser_set_current_name(chooser: *mut GtkFileChooser, name: *const c_char);
-    pub fn gtk_file_chooser_set_do_overwrite_confirmation(
-        chooser: *mut GtkFileChooser,
-        do_conf: c_int,
-    );
     pub fn gtk_widget_destroy(w: *mut GtkWidget);
 }
 

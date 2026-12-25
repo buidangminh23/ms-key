@@ -8,7 +8,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DI_NORMAL, DrawIconEx, GetClientRect, GetDlgCtrlID, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    DI_NORMAL, DrawIconEx, GetClientRect, GetDlgCtrlID, KillTimer, SetTimer, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
 };
 
 use crate::dialog_helpers::{handle_draw_combo_or_btn, read_window_text, scale_px};
@@ -85,20 +85,34 @@ pub fn rebuild_theme_resources(hwnd: HWND) {
     });
 }
 
-pub fn refresh_ui_and_tray(hwnd: HWND) {
+pub const TRAY_RETRY_TIMER: usize = 93;
+const TRAY_RETRY_MS: u32 = 3000;
+
+pub fn update_tray(hwnd: HWND) {
     let effective_vi = with_state(|st| st.effective_vietnamese());
-    with_main_data_mut(|d| d.ctrls.sync_from_state());
-    let tray_req = with_main_data(|d| d.tray.prepare_update(effective_vi));
-    if let Some((msg, nid, _)) = tray_req {
-        let delivered = crate::tray::deliver_tray_update(msg, &nid);
-        with_main_data_mut(|d| {
-            if delivered {
-                d.tray.mark_installed();
-            } else {
-                d.tray.mark_missing();
-            }
-        });
+    let Some((msg, nid, _)) = with_main_data(|d| d.tray.prepare_update(effective_vi)) else {
+        return;
+    };
+    let delivered = crate::tray::deliver_tray_update(msg, &nid);
+    with_main_data_mut(|d| {
+        if delivered {
+            d.tray.mark_installed();
+        } else {
+            d.tray.mark_missing();
+        }
+    });
+    unsafe {
+        if delivered {
+            KillTimer(hwnd, TRAY_RETRY_TIMER);
+        } else {
+            SetTimer(hwnd, TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+        }
     }
+}
+
+pub fn refresh_ui_and_tray(hwnd: HWND) {
+    with_main_data_mut(|d| d.ctrls.sync_from_state());
+    update_tray(hwnd);
     unsafe {
         RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
     }

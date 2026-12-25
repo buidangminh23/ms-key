@@ -10,9 +10,10 @@ use std::thread;
 use mskey_core::{Config, HotkeyCombo, SwitchPreset};
 
 use crate::config_store::{
-    adopt_sync_file, config_dir, load_config, save_config, sync_linux_autostart,
+    adopt_sync_file, config_dir, effective_config_mtime_nanos, load_config, load_readable_config,
+    save_change, sync_linux_autostart,
 };
-use crate::gio_ffi::{cstr, g_idle_add, gdk_beep};
+use crate::gio_ffi::{cstr, g_idle_add, g_timeout_add, gdk_beep};
 use crate::gtk_dialogs::{
     capture_hotkey_dialog, pick_and_import_evkey_tree, pick_sync_file_path, show_converter_dialog,
 };
@@ -21,7 +22,7 @@ use crate::gtk_extras::{show_extras_dialog, show_sandbox_dialog, show_user_dict_
 use crate::gtk_ffi::{
     GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER, GTK_WIN_POS_CENTER, GTK_WINDOW_TOPLEVEL, GtkAllocation,
     GtkWidget, GtkWindow, connect_signal, gtk_button_set_label, gtk_container_add, gtk_container_set_border_width, gtk_init_check,
-    gtk_main, gtk_main_quit, gtk_notebook_append_page, gtk_notebook_new, gtk_scrolled_window_new,
+    gtk_main, gtk_main_level, gtk_main_quit, gtk_notebook_append_page, gtk_notebook_new, gtk_scrolled_window_new,
     gtk_scrolled_window_set_overlay_scrolling, gtk_scrolled_window_set_policy, gtk_widget_destroy, gtk_widget_get_allocation,
     gtk_widget_set_sensitive, gtk_widget_show_all, gtk_window_new, gtk_window_set_default_size,
     gtk_window_set_position, gtk_window_set_resizable, gtk_window_set_title,
@@ -38,9 +39,12 @@ use crate::gtk_ui_tabs::{
 use crate::linux_extra::{
     LinuxInstallOutcome, acquire_setup_lock, apply_linux_staged_update, check_latest_release,
     download_and_verify_linux_update, has_linux_update_helper,
-    install_linux_update_with_helper, is_deb_installed, select_linux_update_asset,
+    install_linux_update_with_helper, is_deb_installed, merge_config_changes, select_linux_update_asset,
     show_linux_switch_osd,
 };
+
+const CONFIG_POLL_MS: u32 = 500;
+const RESTART_POLL_MS: u32 = 300;
 
 thread_local! {
     static UI: RefCell<Option<UiState>> = const { RefCell::new(None) };
@@ -49,6 +53,7 @@ thread_local! {
     static UPDATE_BUSY: Cell<bool> = const { Cell::new(false) };
     static PENDING_UPDATE: RefCell<Option<mskey_core::update::ReleaseInfo>> = const { RefCell::new(None) };
     static RESTART_SETUP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static UPDATE_NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 pub fn ensure_gtk_init() -> bool {
@@ -75,11 +80,17 @@ pub fn run_converter_only() -> i32 {
 }
 
 pub fn run_setup_ui(smoke_out: Option<&str>) -> i32 {
+    let mut lock_error = None;
     let lock = if smoke_out.is_none() {
-        let Some(lock) = acquire_setup_lock() else {
-            return 0;
-        };
-        Some(lock)
+        match acquire_setup_lock() {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return 0,
+            Err(err) => {
+                eprintln!("mskey-linux: cannot use {}: {err}", config_dir().display());
+                lock_error = Some(err);
+                None
+            }
+        }
     } else {
         None
     };
@@ -92,8 +103,19 @@ pub fn run_setup_ui(smoke_out: Option<&str>) -> i32 {
     }
     let cfg = load_config();
     apply_gtk_theme(cfg.theme);
+    if let Some(err) = lock_error {
+        show_info_modal(
+            ptr::null_mut(),
+            "MS Key",
+            &format!(
+                "Không ghi được vào thư mục {}, nên cài đặt có thể không được lưu. {err}",
+                config_dir().display()
+            ),
+        );
+    }
     let check_updates_start = cfg.check_updates_on_start;
-    let st = build_main_window(cfg, smoke_out.is_none());
+    let mut st = build_main_window(cfg, smoke_out.is_none());
+    st.seen_mtime = effective_config_mtime_nanos(&st.cfg);
     let win = st.win;
     UI.with(|c| {
         *c.borrow_mut() = Some(st);
@@ -117,7 +139,10 @@ pub fn run_setup_ui(smoke_out: Option<&str>) -> i32 {
     }
 
     connect_signal(win, "destroy", on_main_destroy as *const c_void, 0);
-    unsafe { gtk_main() };
+    unsafe {
+        g_timeout_add(CONFIG_POLL_MS, Some(on_config_poll), ptr::null_mut());
+        gtk_main();
+    }
     drop(lock);
     if let Some(exe) = RESTART_SETUP.take()
         && let Err(err) = Command::new(exe).arg("--setup").spawn()
@@ -257,108 +282,181 @@ fn sync_widgets_from_config() {
     SYNCING.with(|s| s.set(false));
 }
 
-fn read_widgets_to_config() -> Option<mskey_core::ThemeMode> {
-    if SYNCING.with(|s| s.get()) {
-        return None;
+fn current_config() -> Option<(*mut GtkWindow, Config)> {
+    UI.with(|c| c.borrow().as_ref().map(|s| (s.win, s.cfg.clone())))
+}
+
+fn apply_side_effects(previous: &Config, next: &Config) {
+    if next.theme != previous.theme {
+        apply_gtk_theme(next.theme);
     }
-    let mut sync_file = None;
-    let changed = UI.with(|cell| {
+    if next.auto_start != previous.auto_start {
+        sync_linux_autostart(next.auto_start);
+    }
+}
+
+fn write_changes(base: &Config, edited: &Config) -> Option<(Config, Config)> {
+    let (seen, shown) = UI.with(|c| c.borrow().as_ref().map(|s| (s.seen_mtime, s.cfg.clone())))?;
+    let saved = save_change(seen, &shown, |latest| *latest = merge_config_changes(base, edited, latest));
+    Some((shown, saved))
+}
+
+fn commit_config(base: &Config, edited: &Config) {
+    let Some((shown, saved)) = write_changes(base, edited) else {
+        return;
+    };
+    let seen = effective_config_mtime_nanos(&saved);
+    show_config(&shown, saved, seen);
+}
+
+fn show_config(shown: &Config, next: Config, seen: u128) {
+    apply_side_effects(shown, &next);
+    UI.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.cfg = next;
+            st.seen_mtime = seen;
+        }
+    });
+    sync_widgets_from_config();
+}
+
+fn commit_widget_changes(base: &Config, edited: Config) {
+    let Some((shown, saved)) = write_changes(base, &edited) else {
+        return;
+    };
+    apply_side_effects(&shown, &edited);
+    let seen = (saved == edited).then(|| effective_config_mtime_nanos(&saved));
+    UI.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.cfg = edited;
+            if let Some(seen) = seen {
+                st.seen_mtime = seen;
+            }
+        }
+    });
+}
+
+fn reload_changed_config() {
+    let Some((seen, shown, typed_path)) = UI.with(|c| {
+        c.borrow().as_ref().map(|s| (s.seen_mtime, s.cfg.clone(), read_entry(s.ed_sync_path)))
+    }) else {
+        return;
+    };
+    let now = effective_config_mtime_nanos(&shown);
+    if now == seen {
+        return;
+    }
+    let Some(next) = load_readable_config() else {
+        return;
+    };
+    if next == shown {
+        UI.with(|c| {
+            if let Some(st) = c.borrow_mut().as_mut() {
+                st.seen_mtime = now;
+            }
+        });
+        return;
+    }
+    let path_is_being_typed = typed_path.trim() != shown.sync_config_path.trim();
+    show_config(&shown, next, now);
+    if path_is_being_typed {
+        UI.with(|c| {
+            if let Some(st) = c.borrow().as_ref() {
+                write_entry(st.ed_sync_path, &typed_path);
+            }
+        });
+    }
+}
+
+unsafe extern "C" fn on_config_poll(_: *mut c_void) -> c_int {
+    reload_changed_config();
+    c_int::from(UI.with(|c| c.borrow().is_some()))
+}
+
+fn read_widgets_to_config() {
+    if SYNCING.with(|s| s.get()) {
+        return;
+    }
+    let read = UI.with(|cell| {
         let mut b = cell.borrow_mut();
         let st = b.as_mut()?;
         if st.syncing {
             return None;
         }
-        let previous = st.cfg.sync_config_path.clone();
-        let changed = st.read_to_config();
-        if st.cfg.sync_config_path != previous {
-            let chosen = std::mem::replace(&mut st.cfg.sync_config_path, previous);
-            sync_file = Some((st.win, use_sync_file(&mut st.cfg, &chosen)));
-        }
-        save_config(&st.cfg);
-        changed
+        let base = st.cfg.clone();
+        let _ = st.read_to_config();
+        let edited = std::mem::replace(&mut st.cfg, base.clone());
+        Some((base, edited))
     });
-    if let Some((win, outcome)) = sync_file {
-        finish_sync_file_choice(win, outcome);
+    let Some((base, mut edited)) = read else {
+        return;
+    };
+    let chosen = std::mem::replace(&mut edited.sync_config_path, base.sync_config_path.clone());
+    let path_changed = chosen != base.sync_config_path;
+    commit_widget_changes(&base, edited);
+    if path_changed {
+        use_sync_file(&chosen);
     }
-    changed
 }
 
-fn use_sync_file(cfg: &mut Config, path: &str) -> Result<(), String> {
-    *cfg = adopt_sync_file(cfg, path)?;
-    save_config(cfg);
-    Ok(())
+fn use_sync_file(path: &str) {
+    reload_changed_config();
+    let Some((win, base)) = current_config() else {
+        return;
+    };
+    match adopt_sync_file(&base, path) {
+        Ok(edited) => commit_config(&base, &edited),
+        Err(reason) => {
+            sync_widgets_from_config();
+            show_info_modal(
+                win,
+                "MS Key",
+                &format!("Không dùng được tệp đồng bộ, tệp được giữ nguyên. {reason}"),
+            );
+        }
+    }
 }
 
-fn finish_sync_file_choice(win: *mut GtkWindow, outcome: Result<(), String>) {
-    sync_widgets_from_config();
-    if let Err(reason) = outcome {
-        show_info_modal(
-            win,
-            "MS Key",
-            &format!("Không dùng được tệp đồng bộ, tệp được giữ nguyên. {reason}"),
-        );
+fn edit_in_dialog(show: impl FnOnce(*mut GtkWindow, &mut Config) -> bool) {
+    if let Some((win, base)) = current_config() {
+        let mut edited = base.clone();
+        if show(win, &mut edited) {
+            commit_config(&base, &edited);
+        }
     }
 }
 
 unsafe extern "C" fn on_widget_changed(_: *mut GtkWidget, _: *mut c_void) {
-    if let Some(t) = read_widgets_to_config() {
-        apply_gtk_theme(t);
-    }
+    read_widgets_to_config();
 }
 
 unsafe extern "C" fn on_toggle_ve(_: *mut GtkWidget, _: *mut c_void) {
-    let flags = UI.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.cfg.vietnamese_enabled = !st.cfg.vietnamese_enabled;
-            save_config(&st.cfg);
-            return Some((st.cfg.vietnamese_enabled, st.cfg.beep_on_switch, st.cfg.show_switch_osd));
-        }
-        None
-    });
-    sync_widgets_from_config();
-    if let Some((next, beep, osd)) = flags {
-        if beep {
-            unsafe { gdk_beep() };
-        }
-        if osd {
-            show_linux_switch_osd(next, None);
-        }
+    reload_changed_config();
+    let Some((_, base)) = current_config() else {
+        return;
+    };
+    let edited = Config { vietnamese_enabled: !base.vietnamese_enabled, ..base.clone() };
+    commit_config(&base, &edited);
+    if edited.beep_on_switch {
+        unsafe { gdk_beep() };
+    }
+    if edited.show_switch_osd {
+        show_linux_switch_osd(edited.vietnamese_enabled, None);
     }
 }
 
 unsafe extern "C" fn on_open_sandbox(_: *mut GtkWidget, _: *mut c_void) {
-    let pair = UI.with(|c| c.borrow().as_ref().map(|s| (s.win, s.cfg.clone())));
-    if let Some((win, cfg)) = pair {
+    if let Some((win, cfg)) = current_config() {
         show_sandbox_dialog(win, cfg);
     }
 }
 
 unsafe extern "C" fn on_open_extras(_: *mut GtkWidget, _: *mut c_void) {
-    let pair = UI.with(|c| c.borrow().as_ref().map(|s| (s.win, s.cfg.clone())));
-    if let Some((win, mut cfg)) = pair
-        && show_extras_dialog(win, &mut cfg) {
-            save_config(&cfg);
-            apply_gtk_theme(cfg.theme);
-            UI.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.cfg = cfg;
-                }
-            });
-            sync_widgets_from_config();
-        }
+    edit_in_dialog(show_extras_dialog);
 }
 
 unsafe extern "C" fn on_open_user_dict(_: *mut GtkWidget, _: *mut c_void) {
-    let pair = UI.with(|c| c.borrow().as_ref().map(|s| (s.win, s.cfg.clone())));
-    if let Some((win, mut cfg)) = pair
-        && show_user_dict_dialog(win, &mut cfg) {
-            save_config(&cfg);
-            UI.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.cfg = cfg;
-                }
-            });
-        }
+    edit_in_dialog(show_user_dict_dialog);
 }
 
 unsafe extern "C" fn on_open_convert(_: *mut GtkWidget, _: *mut c_void) {
@@ -367,48 +465,24 @@ unsafe extern "C" fn on_open_convert(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_open_custom(_: *mut GtkWidget, _: *mut c_void) {
-    let pair = UI.with(|c| c.borrow().as_ref().map(|s| (s.win, s.cfg.clone())));
-    if let Some((win, mut cfg)) = pair
-        && show_custom_keymap_dialog(win, &mut cfg) {
-            save_config(&cfg);
-            UI.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.cfg = cfg;
-                }
-            });
-            sync_widgets_from_config();
-        }
+    edit_in_dialog(show_custom_keymap_dialog);
 }
 
 unsafe extern "C" fn on_open_macro(_: *mut GtkWidget, _: *mut c_void) {
-    let pair = UI.with(|c| c.borrow().as_ref().map(|s| (s.win, s.cfg.clone())));
-    if let Some((win, mut cfg)) = pair
-        && show_macro_dialog(win, &mut cfg) {
-            save_config(&cfg);
-            UI.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.cfg = cfg;
-                }
-            });
-        }
+    edit_in_dialog(show_macro_dialog);
 }
 
 fn capture_and_apply_hotkey(
     extract: impl Fn(&Config) -> HotkeyCombo,
     apply: impl Fn(&mut Config, HotkeyCombo),
 ) {
-    let pair = UI.with(|c| c.borrow().as_ref().map(|s| (s.win, extract(&s.cfg))));
-    if let Some((win, cur)) = pair
-        && let Some(combo) = capture_hotkey_dialog(win, cur)
-    {
-        UI.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                apply(&mut st.cfg, combo);
-                save_config(&st.cfg);
-            }
-        });
-        sync_widgets_from_config();
-    }
+    edit_in_dialog(|win, cfg| {
+        let combo = capture_hotkey_dialog(win, extract(cfg));
+        if let Some(combo) = combo {
+            apply(cfg, combo);
+        }
+        combo.is_some()
+    });
 }
 
 unsafe extern "C" fn on_cap_switch(_: *mut GtkWidget, _: *mut c_void) {
@@ -452,80 +526,64 @@ unsafe extern "C" fn on_profile_changed(_: *mut GtkWidget, _: *mut c_void) {
     if SYNCING.with(|s| s.get()) {
         return;
     }
-    let changed = UI.with(|c| {
-        let mut b = c.borrow_mut();
-        let st = b.as_mut()?;
-        if st.syncing {
-            return None;
-        }
-        let idx = get_combo(st.cb_profile);
-        let names = st.cfg.all_profile_names();
-        let name = names.get(idx)?.clone();
-        if st.cfg.apply_profile(&name) {
-            save_config(&st.cfg);
-            return Some(());
-        }
-        None
+    let chosen = UI.with(|c| {
+        let b = c.borrow();
+        let st = b.as_ref().filter(|st| !st.syncing)?;
+        let name = st.cfg.all_profile_names().get(get_combo(st.cb_profile))?.clone();
+        Some((st.cfg.clone(), name))
     });
-    if changed.is_some() {
-        sync_widgets_from_config();
+    if let Some((base, name)) = chosen {
+        let mut edited = base.clone();
+        if edited.apply_profile(&name) {
+            commit_config(&base, &edited);
+        }
     }
 }
 
 unsafe extern "C" fn on_save_profile(_: *mut GtkWidget, _: *mut c_void) {
-    let _ = read_widgets_to_config();
-    let updated = UI.with(|c| {
-        let mut b = c.borrow_mut();
-        let st = b.as_mut()?;
+    read_widgets_to_config();
+    let target = UI.with(|c| {
+        let b = c.borrow();
+        let st = b.as_ref()?;
         let typed = read_entry(st.ed_profile).trim().to_string();
-        let target = if !typed.is_empty() {
-            typed
-        } else {
-            let names = st.cfg.all_profile_names();
-            names
+        let target = if typed.is_empty() {
+            st.cfg
+                .all_profile_names()
                 .get(get_combo(st.cb_profile))
                 .cloned()
                 .unwrap_or_else(|| st.cfg.active_profile.clone())
+        } else {
+            typed
         };
-        if target.trim().is_empty() {
-            return None;
-        }
-        st.cfg.save_current_as_profile(&target);
-        save_config(&st.cfg);
-        write_entry(st.ed_profile, "");
-        Some(())
+        (!target.trim().is_empty()).then_some(target)
     });
-    if updated.is_some() {
-        sync_widgets_from_config();
-    }
+    reload_changed_config();
+    let Some((target, (_, base))) = target.zip(current_config()) else {
+        return;
+    };
+    let mut edited = base.clone();
+    edited.save_current_as_profile(&target);
+    commit_config(&base, &edited);
+    UI.with(|c| {
+        if let Some(st) = c.borrow().as_ref() {
+            write_entry(st.ed_profile, "");
+        }
+    });
 }
 
 unsafe extern "C" fn on_sync_pick(_: *mut GtkWidget, _: *mut c_void) {
-    let pair = UI.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|s| (s.win, s.cfg.sync_config_path.clone()))
-    });
-    if let Some((win, cur)) = pair
-        && let Some(path) = pick_sync_file_path(win, &cur)
+    if let Some((win, cfg)) = current_config()
+        && let Some(path) = pick_sync_file_path(win, &cfg.sync_config_path)
     {
-        let outcome = UI.with(|c| {
-            c.borrow_mut()
-                .as_mut()
-                .map_or(Ok(()), |st| use_sync_file(&mut st.cfg, &path))
-        });
-        finish_sync_file_choice(win, outcome);
+        use_sync_file(&path);
     }
 }
 
 unsafe extern "C" fn on_sync_clear(_: *mut GtkWidget, _: *mut c_void) {
-    UI.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.cfg.sync_config_path.clear();
-            save_config(&st.cfg);
-        }
-    });
-    sync_widgets_from_config();
+    if let Some((_, base)) = current_config() {
+        let edited = Config { sync_config_path: String::new(), ..base.clone() };
+        commit_config(&base, &edited);
+    }
 }
 
 struct UpdateCheckPayload {
@@ -608,11 +666,10 @@ unsafe extern "C" fn on_update_install_done(data: *mut c_void) -> c_int {
         Ok(out) => {
             let restart = out.restart_setup.is_some();
             set_update_ui(&out.message, "Kiểm tra cập nhật", !restart);
-            if restart {
-                RESTART_SETUP.set(out.restart_setup);
-                if let Some(win) = UI.with_borrow(|state| state.as_ref().map(|st| st.win)) {
-                    unsafe { gtk_widget_destroy(win) };
-                }
+            RESTART_SETUP.set(out.restart_setup);
+            UPDATE_NOTICE.set(out.notice);
+            if unsafe { finish_update(ptr::null_mut()) } != 0 {
+                unsafe { g_timeout_add(RESTART_POLL_MS, Some(finish_update), ptr::null_mut()) };
             }
         }
         Err(err) => {
@@ -620,6 +677,25 @@ unsafe extern "C" fn on_update_install_done(data: *mut c_void) -> c_int {
             PENDING_UPDATE.with_borrow_mut(|p| *p = Some(release));
             set_update_ui(&err, &button, true);
         }
+    }
+    0
+}
+
+unsafe extern "C" fn finish_update(_: *mut c_void) -> c_int {
+    let window = || UI.with_borrow(|state| state.as_ref().map(|st| st.win));
+    let Some(win) = window() else {
+        return 0;
+    };
+    if unsafe { gtk_main_level() } > 1 {
+        return 1;
+    }
+    if let Some(notice) = UPDATE_NOTICE.take() {
+        show_info_modal(win, "Cập nhật MS Key", &notice);
+    }
+    if RESTART_SETUP.with_borrow(Option::is_some)
+        && let Some(win) = window()
+    {
+        unsafe { gtk_widget_destroy(win) };
     }
     0
 }
@@ -653,22 +729,19 @@ unsafe extern "C" fn on_check_update(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_import_tree(_: *mut GtkWidget, _: *mut c_void) {
-    let win = UI.with(|c| c.borrow().as_ref().map(|s| s.win).unwrap_or(ptr::null_mut()));
-    if let Some(mut cfg) = pick_and_import_evkey_tree(win) {
-        UI.with(|c| {
-            if let Some(st) = c.borrow().as_ref() {
-                cfg.keep_user_data_from(&st.cfg);
-                cfg.sync_config_path = st.cfg.sync_config_path.clone();
-            }
-        });
-        save_config(&cfg);
-        apply_gtk_theme(cfg.theme);
-        UI.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                st.cfg = cfg;
-            }
-        });
-        sync_widgets_from_config();
+    const TITLE: &str = "Nhập cấu hình EVKey";
+    reload_changed_config();
+    let Some((win, base)) = current_config() else {
+        return;
+    };
+    match pick_and_import_evkey_tree(win, &base) {
+        Some(Ok(edited)) => {
+            let added = edited.macros.len().saturating_sub(base.macros.len());
+            commit_config(&base, &edited);
+            show_info_modal(win, TITLE, &format!("Đã nhập cấu hình EVKey, thêm {added} mục gõ tắt."));
+        }
+        Some(Err(err)) => show_info_modal(win, TITLE, &format!("Không nhập được cấu hình. {err}")),
+        None => {}
     }
 }
 
@@ -679,31 +752,22 @@ unsafe extern "C" fn on_open_dir(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_reset_default(_: *mut GtkWidget, _: *mut c_void) {
-    let mut def = Config::default();
-    UI.with(|c| {
-        if let Some(st) = c.borrow().as_ref() {
-            def.keep_user_data_from(&st.cfg);
-        }
-    });
-    save_config(&def);
-    sync_linux_autostart(def.auto_start);
-    apply_gtk_theme(def.theme);
-    UI.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.cfg = def;
-        }
-    });
-    sync_widgets_from_config();
+    reload_changed_config();
+    if let Some((_, base)) = current_config() {
+        let mut edited = Config::default();
+        edited.keep_user_data_from(&base);
+        commit_config(&base, &edited);
+    }
 }
 
 unsafe extern "C" fn on_save_cfg(_: *mut GtkWidget, _: *mut c_void) {
-    let _ = read_widgets_to_config();
-    UI.with(|c| {
-        if let Some(st) = c.borrow().as_ref() {
-            save_config(&st.cfg);
-            sync_linux_autostart(st.cfg.auto_start);
-        }
-    });
+    read_widgets_to_config();
+    if let Some((_, base)) = current_config() {
+        commit_config(&base, &base);
+    }
+    if let Some((_, saved)) = current_config() {
+        sync_linux_autostart(saved.auto_start);
+    }
 }
 
 unsafe extern "C" fn on_close_win(_: *mut GtkWidget, _: *mut c_void) {

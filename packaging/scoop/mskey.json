@@ -25,9 +25,15 @@
       ]
     }
   },
+  "extract_to": [
+    "",
+    "cli"
+  ],
   "bin": [
-    "MSKey.exe",
-    "mskey.exe"
+    [
+      "cli\\mskey.exe",
+      "mskey"
+    ]
   ],
   "shortcuts": [
     [

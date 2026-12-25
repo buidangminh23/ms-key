@@ -10,6 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, SetWindowTheme};
+use windows_sys::Win32::UI::WindowsAndMessaging::{HCURSOR, IDC_ARROW, LoadCursorW};
 
 use crate::platform::to_wide;
 
@@ -106,6 +107,10 @@ pub fn palette_for(mode: ThemeMode) -> ThemePalette {
 
 pub fn accent_ink(pal: ThemePalette) -> COLORREF {
     if pal.dark { rgb(13, 26, 44) } else { rgb(255, 255, 255) }
+}
+
+pub fn arrow_cursor() -> HCURSOR {
+    unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) }
 }
 
 pub fn apply_dwm_dark_titlebar(hwnd: HWND, dark: bool) {

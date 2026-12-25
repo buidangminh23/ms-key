@@ -1,17 +1,24 @@
 use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 
 use mskey_core::{
     CaseTransform, Config, ConvertEncoding, MacroEntry, convert_with_encoding,
-    detect_convert_encoding, dict, syllable,
+    converter::normalize_nfd_to_nfc, detect_convert_encoding, dict, syllable,
 };
+use serde_json::{Map, Value};
 
+use crate::app_state::running_app_warning;
 use crate::args::{
     FromEncoding, encoding_label, match_value_opt, parse_case_transform, parse_from_encoding,
     parse_to_encoding,
 };
 use crate::help::topic_help;
-use crate::io_util::{read_encoding_input, read_utf8_input, strip_bom, write_text_output};
+use crate::io_util::{
+    ByteFallback, DecodedInput, read_encoding_input, read_utf8_input, replace_file_atomically,
+    strip_bom, write_text_output,
+};
 
 struct WordCheckResult {
     word: String,
@@ -56,19 +63,33 @@ pub fn run_convert(args: &[String]) -> Result<ExitCode, String> {
         return Err(format!("unexpected argument '{arg}' for convert"));
     }
 
-    let allow_latin1 = matches!(
-        from,
-        FromEncoding::Auto
-            | FromEncoding::Fixed(ConvertEncoding::Tcvn3 | ConvertEncoding::VniWindows)
-    );
-    let input = read_encoding_input(in_path.as_deref(), allow_latin1)?;
+    let fallback = match from {
+        FromEncoding::Auto => ByteFallback::SingleByteUnlessDamagedUtf8,
+        FromEncoding::Fixed(ConvertEncoding::Tcvn3 | ConvertEncoding::VniWindows) => {
+            ByteFallback::SingleByte
+        }
+        FromEncoding::Fixed(_) => ByteFallback::Reject,
+    };
+    let input = read_encoding_input(in_path.as_deref(), fallback)?;
     let source = match from {
-        FromEncoding::Auto => detect_convert_encoding(strip_bom(&input)),
+        FromEncoding::Auto => detect_source(&input),
         FromEncoding::Fixed(enc) => enc,
     };
-    let output = convert_with_encoding(&input, source, to, case_mode);
+    let output = convert_with_encoding(&input.text, source, to, case_mode);
     write_text_output(out_path.as_deref(), &output)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn detect_source(input: &DecodedInput) -> ConvertEncoding {
+    if input.single_byte {
+        let letters: String = input
+            .text
+            .chars()
+            .map(|ch| if ch > '\u{FF}' { ' ' } else { ch })
+            .collect();
+        return detect_convert_encoding(&letters);
+    }
+    detect_convert_encoding(strip_bom(&input.text))
 }
 
 pub fn run_detect(args: &[String]) -> Result<ExitCode, String> {
@@ -92,8 +113,11 @@ pub fn run_detect(args: &[String]) -> Result<ExitCode, String> {
         }
     }
 
-    let input = read_encoding_input(in_path.as_deref(), true)?;
-    let label = encoding_label(detect_convert_encoding(strip_bom(&input)));
+    let input = read_encoding_input(
+        in_path.as_deref(),
+        ByteFallback::SingleByteUnlessDamagedUtf8,
+    )?;
+    let label = encoding_label(detect_source(&input));
     let output = if json_mode {
         serde_json::to_string(&serde_json::json!({ "encoding": label }))
             .map_err(|err| format!("failed to format JSON: {err}"))?
@@ -292,20 +316,23 @@ fn run_macros_import(args: &[String]) -> Result<ExitCode, String> {
     if cfg_path == "-" {
         return Err("--config cannot be '-' for macros import".to_string());
     }
-    let mut config = load_config(&cfg_path)?;
+    let raw_config = read_utf8_input(Some(&cfg_path))?;
+    parse_config(&cfg_path, &raw_config)?;
     let raw_macros = read_utf8_input(file_path.as_deref())?;
     let imported = Config::parse_macro_text(strip_bom(&raw_macros));
-    let count = imported.len();
-    if replace {
-        config.macros = imported;
-    } else {
-        merge_macros(&mut config.macros, imported);
+    if imported.is_empty() {
+        return Err(format!(
+            "no macros found in the input (expected 'shortcut:expansion' lines); '{cfg_path}' was left unchanged"
+        ));
     }
-    let json = config
-        .to_json_pretty()
-        .map_err(|err| format!("failed to serialize config: {err}"))?;
-    write_text_output(Some(&cfg_path), &format!("{json}\n"))?;
+    let updated = config_with_macros(&raw_config, &imported, replace)
+        .map_err(|err| format!("failed to update config '{cfg_path}': {err}"))?;
+    replace_file_atomically(Path::new(&cfg_path), &updated)?;
+    let count = imported.len();
     write_text_output(None, &format!("Imported {count} macro(s) into {cfg_path}\n"))?;
+    if let Some(warning) = running_app_warning(Path::new(&cfg_path)) {
+        let _ = writeln!(std::io::stderr().lock(), "warning: {warning}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -328,8 +355,9 @@ fn collect_check_tokens(in_path: Option<&str>, word_args: &[String]) -> Result<V
 }
 
 fn check_word(word: &str, allow_fjwz: bool) -> WordCheckResult {
-    let in_dict = dict::is_vietnamese_word(word, allow_fjwz);
-    let chars: Vec<char> = word.chars().collect();
+    let composed = normalize_nfd_to_nfc(word);
+    let in_dict = dict::is_vietnamese_word(&composed, allow_fjwz);
+    let chars: Vec<char> = composed.chars().collect();
     let valid_syllable = syllable::parse_syllable(&chars, allow_fjwz)
         .is_some_and(|parsed| syllable::is_valid_complete_syllable(&parsed, allow_fjwz));
     WordCheckResult {
@@ -347,7 +375,7 @@ fn format_check_report(
     json_mode: bool,
 ) -> Result<String, String> {
     if json_mode {
-        let entries: Vec<serde_json::Value> = results
+        let entries: Vec<Value> = results
             .iter()
             .map(|r| {
                 serde_json::json!({
@@ -382,22 +410,39 @@ fn format_check_report(
 
 fn load_config(path: &str) -> Result<Config, String> {
     let raw = read_utf8_input(Some(path))?;
-    Config::from_json_str(strip_bom(&raw))
+    parse_config(path, &raw)
+}
+
+fn parse_config(path: &str, raw: &str) -> Result<Config, String> {
+    Config::from_json_str(strip_bom(raw))
         .map_err(|err| format!("failed to parse config '{path}': {err}"))
 }
 
-fn merge_macros(existing: &mut Vec<MacroEntry>, imported: Vec<MacroEntry>) {
+fn config_with_macros(
+    raw_config: &str,
+    imported: &[MacroEntry],
+    replace: bool,
+) -> Result<String, serde_json::Error> {
+    let mut fields: Map<String, Value> = serde_json::from_str(strip_bom(raw_config))?;
+    let mut macros = match fields.remove("macros") {
+        Some(Value::Array(items)) if !replace => items,
+        _ => Vec::new(),
+    };
     for entry in imported {
-        if let Some(found) = existing
-            .iter_mut()
-            .find(|m| m.shortcut.eq_ignore_ascii_case(&entry.shortcut))
-        {
-            found.expansion = entry.expansion;
-            found.enabled = entry.enabled;
+        let existing = macros.iter_mut().filter_map(Value::as_object_mut).find(|item| {
+            item.get("shortcut")
+                .and_then(Value::as_str)
+                .is_some_and(|shortcut| shortcut.eq_ignore_ascii_case(&entry.shortcut))
+        });
+        if let Some(item) = existing.filter(|_| !replace) {
+            item.insert("expansion".to_string(), entry.expansion.as_str().into());
+            item.insert("enabled".to_string(), entry.enabled.into());
         } else {
-            existing.push(entry);
+            macros.push(serde_json::to_value(entry)?);
         }
     }
+    fields.insert("macros".to_string(), Value::Array(macros));
+    serde_json::to_string_pretty(&fields).map(|json| format!("{json}\n"))
 }
 
 fn print_subcommand_help(topic: &str) -> Result<ExitCode, String> {

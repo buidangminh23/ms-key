@@ -5,6 +5,7 @@ export const DEFAULT_BASE_URL = `https://github.com/${REPO}/releases/latest/down
 
 const ASSET_PATTERNS = {
   'win32-x64': /^MSKey-Setup-[\w.+-]+-windows-x64\.exe$/,
+  'win32-arm64': /^MSKey-[\w.+-]+-windows-arm64-portable\.zip$/,
   'darwin-arm64': /^MSKey-[\w.+-]+-macos-universal\.zip$/,
   'darwin-x64': /^MSKey-[\w.+-]+-macos-universal\.zip$/,
   'linux-x64-deb': /^mskey_[\w.+~-]+_amd64\.deb$/,
@@ -12,6 +13,14 @@ const ASSET_PATTERNS = {
   'linux-arm64-deb': /^mskey_[\w.+~-]+_arm64\.deb$/,
   'linux-arm64-tar': /^MSKey-[\w.+-]+-linux-arm64\.tar\.gz$/,
 };
+
+const MANUAL_INSTALL = {
+  'win32-arm64': `MS Key has no installer for Windows on ARM64. Get the windows-arm64-portable.zip from https://github.com/${REPO}/releases/latest, unzip it and run MSKey.exe.`,
+};
+
+export function manualInstallMessage(key) {
+  return MANUAL_INSTALL[key] ?? null;
+}
 
 export function parseChecksums(text) {
   const entries = new Map();
@@ -26,7 +35,7 @@ export function parseChecksums(text) {
 }
 
 export function targetKey(platform, arch, hasDpkg) {
-  if (platform === 'win32' && arch === 'x64') return 'win32-x64';
+  if (platform === 'win32' && (arch === 'x64' || arch === 'arm64')) return `win32-${arch}`;
   if (platform === 'darwin' && (arch === 'arm64' || arch === 'x64')) return `darwin-${arch}`;
   if (platform === 'linux' && (arch === 'x64' || arch === 'arm64')) return `linux-${arch}-${hasDpkg ? 'deb' : 'tar'}`;
   return null;
@@ -62,7 +71,9 @@ export async function download(url, fetchImpl = globalThis.fetch, onProgress) {
   return Buffer.concat(chunks, received);
 }
 
-export async function fetchVerifiedAsset(key, { baseUrl = DEFAULT_BASE_URL, fetchImpl, onProgress } = {}) {
+export async function fetchVerifiedAsset(key, { baseUrl = DEFAULT_BASE_URL, fetchImpl, onProgress, downloadOnly = false } = {}) {
+  const manual = downloadOnly ? null : manualInstallMessage(key);
+  if (manual) throw new Error(manual);
   const sums = parseChecksums((await download(`${baseUrl}/SHA256SUMS`, fetchImpl)).toString('utf8'));
   const asset = pickAsset(sums, key);
   const data = await download(`${baseUrl}/${asset.name}`, fetchImpl, onProgress);

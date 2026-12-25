@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::fs;
 use std::os::raw::c_int;
+use std::path::Path;
 use std::ptr;
 
 use mskey_core::{
@@ -13,21 +13,22 @@ use crate::gio_ffi::{from_cstr, g_free};
 use crate::gtk_ffi::{
     GTK_FILE_CHOOSER_ACTION_OPEN, GTK_FILE_CHOOSER_ACTION_SAVE, GTK_POLICY_AUTOMATIC,
     GTK_POLICY_NEVER, GdkEventKey, GtkWidget, GtkWindow, connect_signal, gtk_container_add,
-    gtk_file_chooser_get_filename, gtk_file_chooser_set_current_name,
-    gtk_file_chooser_set_do_overwrite_confirmation, gtk_file_chooser_widget_new, gtk_grid_attach,
+    gtk_file_chooser_get_filename, gtk_file_chooser_set_current_name, gtk_file_chooser_widget_new,
+    gtk_grid_attach,
     gtk_label_set_mnemonic_widget, gtk_scrolled_window_new, gtk_scrolled_window_set_policy,
     gtk_text_view_new, gtk_widget_destroy, gtk_widget_grab_focus, gtk_widget_set_hexpand,
     gtk_widget_set_vexpand,
 };
 use crate::gtk_helpers::{
     create_modal_gtk, get_combo, make_button, make_combo, make_frame, make_grid, make_hbox, make_label,
-    make_vbox, pack, read_clipboard_gtk, read_textview, run_modal_gtk, write_clipboard_gtk,
-    write_textview,
+    make_vbox, pack, read_clipboard_gtk, read_textview, run_modal_gtk, set_label_text,
+    show_confirm_modal, show_info_modal, write_clipboard_gtk, write_textview,
 };
 use crate::keyval::{
-    IBUS_CONTROL_MASK, IBUS_MOD1_MASK, IBUS_MOD4_MASK, IBUS_SHIFT_MASK, format_hotkey_linux,
-    gdk_keyval_to_vk, is_modifier_keyval,
+    IBUS_CONTROL_MASK, IBUS_MOD1_MASK, IBUS_MOD4_MASK, IBUS_SHIFT_MASK, KEY_ESCAPE,
+    format_hotkey_linux, gdk_keyval_to_vk, is_modifier_keyval,
 };
+use crate::linux_extra::{import_evkey_over, read_clipboard_text, read_text_file};
 
 struct ConvWidgets {
     dlg: *mut GtkWidget,
@@ -40,6 +41,7 @@ struct ConvWidgets {
 struct TreeChooser {
     dlg: *mut GtkWidget,
     chooser: *mut GtkWidget,
+    confirm_overwrite: bool,
     path: Option<String>,
 }
 
@@ -47,7 +49,30 @@ thread_local! {
     static CONV_DLG: RefCell<Option<ConvWidgets>> = const { RefCell::new(None) };
     static TREE_DLG: RefCell<Option<TreeChooser>> = const { RefCell::new(None) };
     static CAP_WIN: Cell<*mut GtkWidget> = const { Cell::new(ptr::null_mut()) };
+    static CAP_HINT: Cell<*mut GtkWidget> = const { Cell::new(ptr::null_mut()) };
+    static CONV_FILLED: Cell<bool> = const { Cell::new(false) };
     static CAP_OUT: Cell<Option<HotkeyCombo>> = const { Cell::new(None) };
+}
+
+fn fill_from_clipboard(tv: *mut GtkWidget) {
+    let text = Some(read_clipboard_gtk()).filter(|text| !text.is_empty()).or_else(read_clipboard_text);
+    CONV_FILLED.set(text.is_some());
+    write_textview(tv, &text.unwrap_or_default());
+}
+
+unsafe extern "C" fn on_conv_focus(_: *mut GtkWidget, _: *mut c_void, _: *mut c_void) -> c_int {
+    if CONV_FILLED.replace(true) {
+        return 0;
+    }
+    if let Some(tv) = CONV_DLG.with(|c| c.borrow().as_ref().map(|w| w.tv))
+        && read_textview(tv).is_empty()
+    {
+        let text = read_clipboard_gtk();
+        if !text.is_empty() && CONV_DLG.with(|c| c.borrow().as_ref().is_some_and(|w| w.tv == tv)) {
+            write_textview(tv, &text);
+        }
+    }
+    0
 }
 
 pub fn show_converter_dialog(parent: *mut GtkWindow) {
@@ -88,7 +113,7 @@ pub fn show_converter_dialog(parent: *mut GtkWindow) {
     let (text_frame, text_panel) = make_frame("Văn bản");
     let sw = unsafe { gtk_scrolled_window_new(ptr::null_mut(), ptr::null_mut()) };
     let tv = unsafe { gtk_text_view_new() };
-    write_textview(tv, &read_clipboard_gtk());
+    fill_from_clipboard(tv);
     unsafe {
         gtk_widget_set_hexpand(sw, 1);
         gtk_widget_set_vexpand(sw, 1);
@@ -112,6 +137,7 @@ pub fn show_converter_dialog(parent: *mut GtkWindow) {
     CONV_DLG.with(|c| {
         *c.borrow_mut() = Some(ConvWidgets { dlg, from_cb, to_cb, case_cb, tv });
     });
+    connect_signal(dlg, "focus-in-event", on_conv_focus as *const c_void, 0);
     connect_signal(b_read, "clicked", on_conv_read as *const c_void, 0);
     connect_signal(b_run, "clicked", on_conv_run as *const c_void, 0);
     connect_signal(b_close, "clicked", on_conv_close as *const c_void, 0);
@@ -125,7 +151,7 @@ pub fn show_converter_dialog(parent: *mut GtkWindow) {
 unsafe extern "C" fn on_conv_read(_: *mut GtkWidget, _: *mut c_void) {
     let tv = CONV_DLG.with(|c| c.borrow().as_ref().map(|w| w.tv));
     if let Some(tv) = tv {
-        write_textview(tv, &read_clipboard_gtk());
+        fill_from_clipboard(tv);
     }
 }
 
@@ -133,9 +159,9 @@ unsafe extern "C" fn on_conv_run(_: *mut GtkWidget, _: *mut c_void) {
     let data = CONV_DLG.with(|c| {
         c.borrow()
             .as_ref()
-            .map(|w| (get_combo(w.from_cb), get_combo(w.to_cb), get_combo(w.case_cb), w.tv))
+            .map(|w| (get_combo(w.from_cb), get_combo(w.to_cb), get_combo(w.case_cb), w.tv, w.dlg))
     });
-    if let Some((f, t, ca, tv)) = data {
+    if let Some((f, t, ca, tv, dlg)) = data {
         let src = read_textview(tv);
         let from_enc = match f {
             0 => detect_convert_encoding(&src),
@@ -165,7 +191,9 @@ unsafe extern "C" fn on_conv_run(_: *mut GtkWidget, _: *mut c_void) {
         };
         let out = convert_with_encoding(&src, from_enc, to_enc, case_tf);
         write_textview(tv, &out);
-        write_clipboard_gtk(&out);
+        if !write_clipboard_gtk(&out) {
+            show_info_modal(dlg, "Chuyển mã văn bản", "Không sao chép được kết quả vào clipboard.");
+        }
     }
 }
 
@@ -185,7 +213,9 @@ pub fn capture_hotkey_dialog(parent: *mut GtkWindow, current: HotkeyCombo) -> Op
     );
     CAP_WIN.with(|c| c.set(dlg));
     let root = make_vbox(12);
-    pack(root, make_label("Nhấn tổ hợp phím mới (vd Ctrl + Shift + F6)", false), false, false, 0);
+    let hint = make_label("Nhấn tổ hợp phím mới (vd Ctrl + Shift + F6)", false);
+    CAP_HINT.with(|c| c.set(hint));
+    pack(root, hint, false, false, 0);
     let bar = make_hbox(8);
     let b_cancel = make_button("Hủy", false);
     pack(bar, make_label("", false), true, true, 0);
@@ -196,7 +226,37 @@ pub fn capture_hotkey_dialog(parent: *mut GtkWindow, current: HotkeyCombo) -> Op
     connect_signal(b_cancel, "clicked", on_cap_cancel as *const c_void, 0);
     run_modal_gtk(dlg);
     CAP_WIN.with(|c| c.set(ptr::null_mut()));
+    CAP_HINT.with(|c| c.set(ptr::null_mut()));
     CAP_OUT.with(|c| c.get())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HotkeyCapture {
+    Waiting,
+    Cancelled,
+    NeedsModifier,
+    Accepted(HotkeyCombo),
+}
+
+fn hotkey_capture(keyval: u32, state: u32) -> HotkeyCapture {
+    if is_modifier_keyval(keyval) {
+        return HotkeyCapture::Waiting;
+    }
+    let combo = HotkeyCombo {
+        ctrl: (state & IBUS_CONTROL_MASK) != 0,
+        alt: (state & IBUS_MOD1_MASK) != 0,
+        shift: (state & IBUS_SHIFT_MASK) != 0,
+        win_cmd: (state & IBUS_MOD4_MASK) != 0,
+        key_code: gdk_keyval_to_vk(keyval),
+    };
+    let has_modifier = combo.ctrl || combo.alt || combo.win_cmd;
+    if keyval == KEY_ESCAPE && !has_modifier && !combo.shift {
+        return HotkeyCapture::Cancelled;
+    }
+    if combo.key_code == 0 || !(has_modifier || (0x70..=0x87).contains(&combo.key_code)) {
+        return HotkeyCapture::NeedsModifier;
+    }
+    HotkeyCapture::Accepted(combo)
 }
 
 unsafe extern "C" fn on_cap_keypress(
@@ -205,20 +265,20 @@ unsafe extern "C" fn on_cap_keypress(
     _: *mut c_void,
 ) -> c_int {
     let e = unsafe { &*ev };
-    if !is_modifier_keyval(e.keyval) {
-        CAP_OUT.with(|c| {
-            c.set(Some(HotkeyCombo {
-                ctrl: (e.state & IBUS_CONTROL_MASK) != 0,
-                alt: (e.state & IBUS_MOD1_MASK) != 0,
-                shift: (e.state & IBUS_SHIFT_MASK) != 0,
-                win_cmd: (e.state & IBUS_MOD4_MASK) != 0,
-                key_code: gdk_keyval_to_vk(e.keyval),
-            }));
-        });
-        unsafe { gtk_widget_destroy(w) };
-        return 1;
+    match hotkey_capture(e.keyval, e.state) {
+        HotkeyCapture::Waiting => return 0,
+        HotkeyCapture::NeedsModifier => {
+            let hint = CAP_HINT.with(|c| c.get());
+            if !hint.is_null() {
+                set_label_text(hint, "Hãy giữ thêm Ctrl, Alt hoặc Super, hoặc dùng phím F1 đến F24.");
+            }
+            return 0;
+        }
+        HotkeyCapture::Cancelled => {}
+        HotkeyCapture::Accepted(combo) => CAP_OUT.with(|c| c.set(Some(combo))),
     }
-    0
+    unsafe { gtk_widget_destroy(w) };
+    1
 }
 
 unsafe extern "C" fn on_cap_cancel(_: *mut GtkWidget, _: *mut c_void) {
@@ -260,15 +320,9 @@ fn pick_file_path_inner(
     unsafe {
         gtk_widget_set_hexpand(chooser, 1);
         gtk_widget_set_vexpand(chooser, 1);
-        if save {
-            gtk_file_chooser_set_do_overwrite_confirmation(
-                chooser,
-                if confirm_overwrite { 1 } else { 0 },
-            );
-            if !default_name.is_empty() {
-                let cn = crate::gio_ffi::cstr(default_name);
-                gtk_file_chooser_set_current_name(chooser, cn.as_ptr());
-            }
+        if save && !default_name.is_empty() {
+            let cn = crate::gio_ffi::cstr(default_name);
+            gtk_file_chooser_set_current_name(chooser, cn.as_ptr());
         }
     }
     pack(root, chooser, true, true, 0);
@@ -282,33 +336,60 @@ fn pick_file_path_inner(
     unsafe { gtk_container_add(dlg, root) };
 
     TREE_DLG.with(|c| {
-        *c.borrow_mut() = Some(TreeChooser { dlg, chooser, path: None });
+        *c.borrow_mut() = Some(TreeChooser {
+            dlg,
+            chooser,
+            confirm_overwrite: save && confirm_overwrite,
+            path: None,
+        });
     });
+    connect_signal(chooser, "file-activated", on_tree_open as *const c_void, 0);
     connect_signal(b_ok, "clicked", on_tree_open as *const c_void, 0);
     connect_signal(b_cancel, "clicked", on_tree_cancel as *const c_void, 0);
     run_modal_gtk(dlg);
     TREE_DLG.with(|c| c.borrow_mut().take().and_then(|s| s.path))
 }
 
-pub fn pick_and_import_evkey_tree(parent: *mut GtkWindow) -> Option<Config> {
+pub fn pick_and_import_evkey_tree(
+    parent: *mut GtkWindow,
+    current: &Config,
+) -> Option<Result<Config, String>> {
     let path = pick_file_path(parent, "Chọn tệp setting.tree của EVKey", false, "")?;
-    let raw = fs::read_to_string(path).ok()?;
-    Some(Config::import_evkey_tree(&raw))
+    Some(read_text_file(Path::new(&path)).and_then(|raw| import_evkey_over(current, &raw)))
 }
 
 unsafe extern "C" fn on_tree_open(_: *mut GtkWidget, _: *mut c_void) {
-    let dlg = TREE_DLG.with(|c| {
-        let mut b = c.borrow_mut();
-        let Some(st) = b.as_mut() else { return ptr::null_mut() };
-        let ptr = unsafe { gtk_file_chooser_get_filename(st.chooser) };
-        if !ptr.is_null() {
-            let s = unsafe { from_cstr(ptr) };
-            unsafe { g_free(ptr as *mut c_void) };
-            st.path = Some(s);
-        }
-        st.dlg
+    let Some((dlg, chooser, confirm_overwrite)) = TREE_DLG
+        .with(|c| c.borrow().as_ref().map(|st| (st.dlg, st.chooser, st.confirm_overwrite)))
+    else {
+        return;
+    };
+    let raw = unsafe { gtk_file_chooser_get_filename(chooser) };
+    if raw.is_null() {
+        return;
+    }
+    let path = unsafe { from_cstr(raw) };
+    unsafe { g_free(raw as *mut c_void) };
+    if confirm_overwrite
+        && Path::new(&path).exists()
+        && !show_confirm_modal(
+            dlg,
+            "Ghi đè tệp",
+            &format!("Tệp {path} đã có. Nội dung cũ sẽ bị thay thế."),
+            "Ghi đè",
+        )
+    {
+        return;
+    }
+    let still_open = TREE_DLG.with(|c| {
+        let mut chosen = c.borrow_mut();
+        let Some(st) = chosen.as_mut().filter(|st| st.dlg == dlg) else {
+            return false;
+        };
+        st.path = Some(path);
+        true
     });
-    if !dlg.is_null() {
+    if still_open {
         unsafe { gtk_widget_destroy(dlg) };
     }
 }
@@ -316,5 +397,35 @@ unsafe extern "C" fn on_tree_open(_: *mut GtkWidget, _: *mut c_void) {
 unsafe extern "C" fn on_tree_cancel(_: *mut GtkWidget, _: *mut c_void) {
     if let Some(dlg) = TREE_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg)) {
         unsafe { gtk_widget_destroy(dlg) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn combo(ctrl: bool, shift: bool, key_code: u32) -> HotkeyCombo {
+        HotkeyCombo { ctrl, shift, alt: false, win_cmd: false, key_code }
+    }
+
+    #[test]
+    fn escape_cancels_and_bare_keys_are_refused() {
+        assert_eq!(hotkey_capture(KEY_ESCAPE, 0), HotkeyCapture::Cancelled);
+        for key in ['a' as u32, '1' as u32, ' ' as u32, crate::keyval::KEY_RETURN, crate::keyval::KEY_TAB] {
+            assert_eq!(hotkey_capture(key, 0), HotkeyCapture::NeedsModifier);
+            assert_eq!(hotkey_capture(key, IBUS_SHIFT_MASK), HotkeyCapture::NeedsModifier);
+        }
+        for key in [crate::keyval::KEY_ISO_LEVEL3_SHIFT, crate::keyval::KEY_NUM_LOCK] {
+            assert_eq!(hotkey_capture(key, 0), HotkeyCapture::Waiting);
+        }
+    }
+
+    #[test]
+    fn combinations_and_function_keys_are_accepted() {
+        assert_eq!(hotkey_capture(0xffc3, 0), HotkeyCapture::Accepted(combo(false, false, 0x75)));
+        assert_eq!(
+            hotkey_capture('!' as u32, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK),
+            HotkeyCapture::Accepted(combo(true, true, 0x31))
+        );
     }
 }

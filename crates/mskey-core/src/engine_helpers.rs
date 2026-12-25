@@ -2,8 +2,15 @@ use crate::config::{Charset, Config, InputMethod};
 use crate::converter::encode_char_for_charset;
 use crate::dict;
 use crate::engine_quick::{MacroExpansion, expand_macro_variables_with_context};
-use crate::syllable::{is_valid_complete_syllable, parse_syllable};
-use crate::tables::{BaseVowel, Tone, decode_vowel, strip_vowel_diacritic};
+use crate::syllable::{is_checked_coda, is_valid_complete_syllable, parse_syllable};
+use crate::tables::{BaseVowel, Tone, VowelFamily, decode_vowel, strip_vowel_diacritic};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RevertState {
+    pub(crate) keep_spelling: bool,
+    pub(crate) circumflex: Option<VowelFamily>,
+    pub(crate) tone_removed: bool,
+}
 
 pub(crate) fn match_macro(
     config: &Config,
@@ -12,26 +19,29 @@ pub(crate) fn match_macro(
     clock_offset_secs: i64,
     clipboard: Option<&str>,
 ) -> Option<MacroExpansion> {
-    let (entry, word) = if let Some(e) = config
-        .macros
-        .iter()
-        .find(|m| m.enabled && m.shortcut.eq_ignore_ascii_case(display_str))
-    {
-        (e, display_str)
-    } else if raw_str != display_str {
-        let e = config
+    let find = |typed: &str| {
+        let folded = typed.to_lowercase();
+        config
             .macros
             .iter()
-            .find(|m| m.enabled && m.shortcut.eq_ignore_ascii_case(raw_str))?;
-        (e, raw_str)
+            .find(|m| m.enabled && m.shortcut.to_lowercase() == folded)
+    };
+    let (entry, word) = if let Some(e) = find(display_str) {
+        (e, display_str)
+    } else if raw_str != display_str {
+        (find(raw_str)?, raw_str)
     } else {
         return None;
     };
     let expanded =
         expand_macro_variables_with_context(&entry.expansion, clock_offset_secs, clipboard);
+    if word == entry.shortcut {
+        return Some(expanded);
+    }
     let mut chars = word.chars();
+    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
     let all_upper = word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-    if all_upper && word.chars().any(|c| c.is_alphabetic()) {
+    if all_upper && letters >= 2 {
         if let Some(pos) = expanded.cursor_char_idx {
             let before: String = expanded.text.chars().take(pos).collect();
             let after: String = expanded.text.chars().skip(pos).collect();
@@ -72,8 +82,7 @@ pub(crate) fn should_auto_restore(
     display: &[char],
     display_str: &str,
     raw_str: &str,
-    keep_reverted_spelling: bool,
-    reverted_circumflex: Option<crate::tables::VowelFamily>,
+    revert: RevertState,
     delimiter: char,
 ) -> bool {
     if display_str == raw_str {
@@ -88,10 +97,10 @@ pub(crate) fn should_auto_restore(
     if dict::is_user_word(raw_str, &config.user_dict_words) {
         return true;
     }
-    if keep_reverted_spelling && !dict::is_english_word(raw_str) {
+    if revert.keep_spelling && !dict::is_english_word(raw_str) {
         return false;
     }
-    if let Some(fam) = reverted_circumflex
+    if let Some(fam) = revert.circumflex
         && !dict::is_english_word(raw_str)
         && has_reverted_circumflex_pair(display, fam)
     {
@@ -118,10 +127,21 @@ pub(crate) fn should_auto_restore(
     if matches!(parsed.onset.as_str(), "f" | "j" | "w" | "z") {
         return true;
     }
-    if !is_valid_complete_syllable(&parsed, config.allow_fjwz) {
+    if !is_valid_complete_syllable(&parsed, config.allow_fjwz)
+        && !(revert.tone_removed && is_toneless_checked_syllable(&parsed, config.allow_fjwz))
+    {
         return true;
     }
     dict::is_english_word(raw_str) && !dict::is_keep_word(raw_str)
+}
+
+fn is_toneless_checked_syllable(parsed: &crate::syllable::ParsedSyllable, allow_fjwz: bool) -> bool {
+    if parsed.active_tone != Tone::None || !is_checked_coda(&parsed.coda) {
+        return false;
+    }
+    let mut toned = parsed.clone();
+    toned.active_tone = Tone::Acute;
+    is_valid_complete_syllable(&toned, allow_fjwz)
 }
 
 fn is_english_contraction_stem(raw_str: &str) -> bool {
@@ -147,11 +167,11 @@ fn is_english_contraction_stem(raw_str: &str) -> bool {
     )
 }
 
-fn has_reverted_circumflex_pair(display: &[char], fam: crate::tables::VowelFamily) -> bool {
+fn has_reverted_circumflex_pair(display: &[char], fam: VowelFamily) -> bool {
     let target = match fam {
-        crate::tables::VowelFamily::A => 'a',
-        crate::tables::VowelFamily::E => 'e',
-        crate::tables::VowelFamily::O => 'o',
+        VowelFamily::A => 'a',
+        VowelFamily::E => 'e',
+        VowelFamily::O => 'o',
         _ => return false,
     };
     display

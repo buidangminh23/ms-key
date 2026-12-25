@@ -1,16 +1,19 @@
 use std::cell::Cell;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use mskey_core::{
     CaseTransform, Charset, Config, ConvertEncoding, EngineAction, Mechanism, convert_with_encoding,
     detect_convert_encoding,
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_BACK,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_BACK,
     VK_CAPITAL, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
-    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_TAB,
+    VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_TAB,
 };
 
 use crate::platform::write_clipboard_text;
@@ -19,6 +22,13 @@ use crate::platform_extra::write_clipboard_for_paste_with_restore;
 pub const MSKEY_EXTRA_INFO: usize = 0x4D53_4B59;
 const SEQUENCE_MASK: usize = 0x000F_FFFF;
 const ORDERED_INPUT_MARKER: usize = 0x4D60_0000;
+pub const VK_MASK: u16 = 0xE8;
+const DEFAULT_HOOK_TIMEOUT_MS: u32 = 300;
+const MAX_HOOK_TIMEOUT_MS: u32 = 1000;
+const HOOK_REPLY_MARGIN_MS: u32 = 50;
+const PACING_BUDGET_MS: usize = 100;
+
+static SHORTCUTS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy)]
 struct OutputProgress {
@@ -37,9 +47,73 @@ thread_local! {
     }) };
 }
 
+thread_local! {
+    static HOOK_ENTERED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub struct HookCall(Option<Instant>);
+
+impl HookCall {
+    pub fn enter() -> Self {
+        Self::entered_at(Instant::now())
+    }
+
+    pub(super) fn entered_at(at: Instant) -> Self {
+        Self(HOOK_ENTERED.replace(Some(at)))
+    }
+}
+
+impl Drop for HookCall {
+    fn drop(&mut self) {
+        HOOK_ENTERED.set(self.0);
+    }
+}
+
+fn configured_hook_timeout_ms() -> Option<u32> {
+    let mut timeout: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows_sys::w!("Control Panel\\Desktop"),
+            windows_sys::w!("LowLevelHooksTimeout"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut timeout).cast(),
+            &mut size,
+        )
+    };
+    (status == 0).then_some(timeout)
+}
+
+fn budget_for_timeout(configured_ms: Option<u32>) -> Duration {
+    let timeout = configured_ms
+        .filter(|&ms| ms != 0)
+        .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
+        .min(MAX_HOOK_TIMEOUT_MS);
+    Duration::from_millis(u64::from(timeout - HOOK_REPLY_MARGIN_MS.min(timeout / 4)))
+}
+
+pub(super) fn hook_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| budget_for_timeout(configured_hook_timeout_ms()))
+}
+
+fn hook_budget_allows(more: Duration) -> bool {
+    HOOK_ENTERED.get().is_none_or(|at| at.elapsed() + more < hook_budget())
+}
+
+pub fn within_hook_budget() -> bool {
+    hook_budget_allows(Duration::ZERO)
+}
+
 pub fn output_pending() -> bool {
     let progress = OUTPUT.get();
     progress.submitting != 0 || progress.observed < progress.accepted
+}
+
+pub fn own_keys_in_flight() -> bool {
+    output_pending() || SHORTCUTS_IN_FLIGHT.load(Ordering::Acquire) != 0
 }
 
 pub fn is_own_output(marker: usize) -> bool {
@@ -83,6 +157,7 @@ pub struct ReplacePayload {
     pub browser_suggest_2: bool,
     pub use_clipboard: bool,
     pub standard_key_send: bool,
+    pub scan_code_keys: bool,
     pub compatible_hook: bool,
     pub paste_via_shift_insert: bool,
     pub send_delay_ms: u32,
@@ -95,37 +170,61 @@ const MODIFIER_VKS: &[(u16, bool)] = &[
     (VK_RCONTROL, true),
     (VK_LMENU, false),
     (VK_RMENU, true),
-];
-
-const ALL_MODIFIER_VKS: &[(u16, bool)] = &[
-    (VK_LSHIFT, false),
-    (VK_RSHIFT, false),
-    (VK_LCONTROL, false),
-    (VK_RCONTROL, true),
-    (VK_LMENU, false),
-    (VK_RMENU, true),
     (VK_LWIN, true),
     (VK_RWIN, true),
 ];
 
-fn capture_held_modifiers(candidates: &[(u16, bool)]) -> Vec<(u16, bool)> {
-    candidates
+fn capture_held_modifiers() -> Vec<(u16, bool)> {
+    MODIFIER_VKS
         .iter()
         .copied()
-        .filter(|&(vk, _)| unsafe { GetAsyncKeyState(vk as i32) } < 0)
+        .filter(|&(vk, _)| crate::state::key_is_down(vk))
         .collect()
 }
 
-fn should_cycle_modifiers(
+fn opens_a_menu_when_tapped_alone(held: &[(u16, bool)]) -> bool {
+    held.iter()
+        .any(|&(vk, _)| matches!(vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN))
+}
+
+fn push_release(inputs: &mut Vec<INPUT>, held: &[(u16, bool)], scan_mode: bool) {
+    if opens_a_menu_when_tapped_alone(held) {
+        push_vk_tap(inputs, VK_MASK, false, false);
+    }
+    for &(vk, extended) in held {
+        push_vk(inputs, vk, false, extended, scan_mode);
+    }
+}
+
+fn push_restore(inputs: &mut Vec<INPUT>, held: &[(u16, bool)], scan_mode: bool) {
+    for &(vk, extended) in held {
+        push_vk(inputs, vk, true, extended, scan_mode);
+    }
+    if opens_a_menu_when_tapped_alone(held) {
+        push_vk_tap(inputs, VK_MASK, false, false);
+    }
+}
+
+fn shift_must_be_lifted(
     p: &ReplacePayload,
-    step_delay: u32,
+    held: &[(u16, bool)],
     restore_before_trailing: bool,
+    cursor_left: usize,
 ) -> bool {
-    step_delay == 0
+    !p.compatible_hook
         || p.use_clipboard
-        || p.browser_suggest_2
-        || restore_before_trailing
         || p.standard_key_send
+        || restore_before_trailing
+        || cursor_left > 0
+        || held.iter().any(|&(vk, _)| !matches!(vk, VK_LSHIFT | VK_RSHIFT))
+}
+
+fn pacing_ms(p: &ReplacePayload) -> u32 {
+    if p.send_delay_ms > 2 { p.send_delay_ms.min(10) } else { 0 }
+}
+
+fn paced_chunk_len(chars: usize, pause_ms: u32) -> usize {
+    (chars * pause_ms as usize).div_ceil(PACING_BUDGET_MS).max(1)
 }
 
 pub fn dispatch_payload(p: ReplacePayload, cursor_left: usize) -> Delivery {
@@ -135,10 +234,19 @@ pub fn dispatch_payload(p: ReplacePayload, cursor_left: usize) -> Delivery {
 pub(super) fn dispatch_payload_with(
     p: ReplacePayload,
     cursor_left: usize,
+    submit: impl FnMut(&[INPUT]) -> usize,
+) -> Delivery {
+    dispatch_payload_via(p, cursor_left, write_clipboard_for_paste_with_restore, submit)
+}
+
+fn dispatch_payload_via(
+    p: ReplacePayload,
+    cursor_left: usize,
+    put_on_clipboard: impl FnOnce(&str) -> bool,
     mut submit: impl FnMut(&[INPUT]) -> usize,
 ) -> Delivery {
     let mut inserted = 0;
-    let complete = write_payload(p, cursor_left, |inputs| {
+    let complete = write_payload(p, cursor_left, put_on_clipboard, |inputs| {
         let count = send_ordered_with(inputs, &mut submit);
         inserted += count;
         count == inputs.len()
@@ -149,24 +257,22 @@ pub(super) fn dispatch_payload_with(
 fn write_payload(
     p: ReplacePayload,
     cursor_left: usize,
+    put_on_clipboard: impl FnOnce(&str) -> bool,
     mut send: impl FnMut(&mut [INPUT]) -> bool,
 ) -> bool {
-    let scan_mode = p.standard_key_send;
-    let step_delay = effective_step_delay(&p);
+    let scan_mode = p.scan_code_keys;
+    let mut pause = pacing_ms(&p);
     let restore_before_trailing = matches!(p.trailing_vk, Some(VK_RETURN | VK_TAB));
-    let cycle_mods = should_cycle_modifiers(&p, step_delay, restore_before_trailing);
-    let held_mods = if cycle_mods {
-        capture_held_modifiers(MODIFIER_VKS)
+    let mut held_mods = if p.backspaces > 0 || !p.text.is_empty() || cursor_left > 0 {
+        capture_held_modifiers()
     } else {
         Vec::new()
     };
-    let mut pre = Vec::with_capacity(p.backspaces * 2 + held_mods.len() + 6);
-
-    if p.backspaces > 0 || !p.text.is_empty() {
-        for &(vk, extended) in &held_mods {
-            push_vk(&mut pre, vk, false, extended, scan_mode);
-        }
+    if !shift_must_be_lifted(&p, &held_mods, restore_before_trailing, cursor_left) {
+        held_mods.clear();
     }
+    let mut pre = Vec::with_capacity(p.backspaces * 2 + held_mods.len() + 6);
+    push_release(&mut pre, &held_mods, scan_mode);
 
     if p.backspaces > 0 {
         if p.browser_suggest_1 {
@@ -174,7 +280,8 @@ fn write_payload(
             push_vk_tap(&mut pre, VK_BACK, false, scan_mode);
         }
         if p.browser_suggest_2 {
-            push_vk_tap(&mut pre, VK_RIGHT, true, scan_mode);
+            push_unicode_char(&mut pre, '\u{202F}');
+            push_vk_tap(&mut pre, VK_BACK, false, scan_mode);
         }
         for _ in 0..p.backspaces {
             push_vk_tap(&mut pre, VK_BACK, false, scan_mode);
@@ -183,15 +290,22 @@ fn write_payload(
 
     let mut post = Vec::with_capacity(p.text.len() * 2 + held_mods.len() + 4);
     let mut did_clip_paste = false;
-    if !p.text.is_empty()
-        && p.use_clipboard
-        && write_clipboard_for_paste_with_restore(&p.text)
-    {
+    if !p.text.is_empty() && p.use_clipboard {
+        did_clip_paste = within_hook_budget() && put_on_clipboard(&p.text);
+        if !within_hook_budget() {
+            mskey_core::trace_event!("send", "clipboard stalled, key left to Windows");
+            return false;
+        }
+        if !hook_budget_allows(Duration::from_millis(PACING_BUDGET_MS as u64)) {
+            pause = 0;
+        }
+    }
+    if did_clip_paste {
         if !send(&mut pre) {
             return false;
         }
         pre.clear();
-        sleep_precise_ms(step_delay.clamp(6, 12));
+        sleep_precise_ms(effective_step_delay(&p).clamp(6, 12));
         push_paste_combo(&mut pre, p.paste_via_shift_insert, scan_mode);
         if !send(&mut pre) {
             return false;
@@ -200,33 +314,57 @@ fn write_payload(
         if p.trailing_vk.is_some() || !held_mods.is_empty() {
             sleep_precise_ms(8);
         }
-        did_clip_paste = true;
     }
 
     if !did_clip_paste && !p.text.is_empty() {
-        for unit in p.text.encode_utf16() {
-            push_unicode_u16(&mut post, unit);
+        if pause > 0 && p.backspaces > 0 {
+            if !send(&mut pre) {
+                return false;
+            }
+            pre.clear();
+            sleep_precise_ms(pause);
+        }
+        if pause > 0 && p.standard_key_send {
+            let chars: Vec<char> = p.text.chars().collect();
+            for chunk in chars.chunks(paced_chunk_len(chars.len(), pause)) {
+                for &ch in chunk {
+                    push_unicode_char(&mut pre, ch);
+                }
+                if !send(&mut pre) {
+                    return false;
+                }
+                pre.clear();
+                sleep_precise_ms(pause);
+            }
+        } else {
+            for unit in p.text.encode_utf16() {
+                push_unicode_u16(&mut post, unit);
+            }
         }
     }
 
-    if (p.backspaces > 0 || !p.text.is_empty()) && restore_before_trailing {
-        for &(vk, extended) in &held_mods {
-            push_vk(&mut post, vk, true, extended, scan_mode);
-        }
+    if restore_before_trailing {
+        push_restore(&mut post, &held_mods, scan_mode);
     }
     if let Some(vk) = p.trailing_vk {
         push_vk_tap(&mut post, vk, false, scan_mode);
     }
-    if (p.backspaces > 0 || !p.text.is_empty()) && !restore_before_trailing {
-        for &(vk, extended) in &held_mods {
-            push_vk(&mut post, vk, true, extended, scan_mode);
+    if cursor_left > 0 {
+        if restore_before_trailing {
+            push_release(&mut post, &held_mods, scan_mode);
         }
+        for _ in 0..cursor_left {
+            push_vk_tap(&mut post, VK_LEFT, true, scan_mode);
+        }
+        if restore_before_trailing {
+            push_restore(&mut post, &held_mods, scan_mode);
+        }
+    }
+    if !restore_before_trailing {
+        push_restore(&mut post, &held_mods, scan_mode);
     }
 
     pre.extend_from_slice(&post);
-    for _ in 0..cursor_left {
-        push_vk_tap(&mut pre, VK_LEFT, true, false);
-    }
     send(&mut pre)
 }
 
@@ -265,22 +403,30 @@ pub(super) fn forward_typing_key_with(
 pub fn send_capslock_tap() {
     let mut inputs = Vec::with_capacity(2);
     push_vk_tap(&mut inputs, VK_CAPITAL, false, false);
-    send_slice(&inputs);
+    send_ordered_with(&mut inputs, send_slice);
+}
+
+pub fn send_mask_key() {
+    let mut inputs = Vec::with_capacity(2);
+    push_vk_tap(&mut inputs, VK_MASK, false, false);
+    send_ordered_with(&mut inputs, send_slice);
 }
 
 pub fn send_ctrl_key(vk: u16) {
-    let held_mods = capture_held_modifiers(ALL_MODIFIER_VKS);
-    let mut inputs = Vec::with_capacity(held_mods.len() * 2 + 4);
-    for &(m_vk, extended) in &held_mods {
-        push_vk(&mut inputs, m_vk, false, extended, false);
-    }
+    let inputs = ctrl_key_inputs(vk, &capture_held_modifiers());
+    SHORTCUTS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    send_slice(&inputs);
+    SHORTCUTS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn ctrl_key_inputs(vk: u16, held_mods: &[(u16, bool)]) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(held_mods.len() * 2 + 8);
+    push_release(&mut inputs, held_mods, false);
     push_vk(&mut inputs, VK_LCONTROL, true, false, false);
     push_vk_tap(&mut inputs, vk, false, false);
     push_vk(&mut inputs, VK_LCONTROL, false, false, false);
-    for &(m_vk, extended) in &held_mods {
-        push_vk(&mut inputs, m_vk, true, extended, false);
-    }
-    send_slice(&inputs);
+    push_restore(&mut inputs, held_mods, false);
+    inputs
 }
 
 fn effective_step_delay(p: &ReplacePayload) -> u32 {
@@ -355,12 +501,16 @@ fn send_slice(inputs: &[INPUT]) -> usize {
     }
 }
 
-fn push_vk(inputs: &mut Vec<INPUT>, vk: u16, down: bool, extended: bool, _scan_mode: bool) {
+fn push_vk(inputs: &mut Vec<INPUT>, vk: u16, down: bool, extended: bool, scan_mode: bool) {
     let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
     if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+    let layout_dependent = (0x30..=0x5A).contains(&vk);
+    if scan_mode && scan != 0 && !layout_dependent {
+        flags |= KEYEVENTF_SCANCODE;
+    }
     inputs.push(INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -462,6 +612,7 @@ pub fn build_replace_payload(
                 browser_suggest_2: browser_omnibox && cfg.fix_browser_suggest_2,
                 use_clipboard: cfg.use_clipboard_send,
                 standard_key_send: cfg.standard_key_send || terminal,
+                scan_code_keys: cfg.standard_key_send,
                 compatible_hook: cfg.mechanism == Mechanism::CompatibleHook || terminal,
                 paste_via_shift_insert: cfg.paste_via_shift_insert || terminal,
                 send_delay_ms: cfg.send_delay_ms as u32,
@@ -500,6 +651,7 @@ mod tests {
             browser_suggest_2: false,
             use_clipboard: false,
             standard_key_send: false,
+            scan_code_keys: false,
             compatible_hook: false,
             paste_via_shift_insert: false,
             send_delay_ms: 0,
@@ -642,46 +794,235 @@ mod tests {
         assert_eq!(effective_step_delay(&compat), 2);
     }
 
-    #[test]
-    fn compatible_hook_skips_modifier_cycling_when_no_special_path_is_used() {
-        let compat_cfg = Config {
-            mechanism: Mechanism::CompatibleHook,
-            ..Config::default()
-        };
-        let compat = build_replace_payload(
-            EngineAction::Replace {
-                backspaces: 2,
-                text: "ào".to_string(),
-            },
-            None,
-            &compat_cfg,
-            "Notepad",
-            "notepad.exe",
-        )
-        .expect("payload");
-        assert!(!should_cycle_modifiers(
-            &compat,
-            effective_step_delay(&compat),
-            false,
-        ));
-        assert!(should_cycle_modifiers(
-            &compat,
-            effective_step_delay(&compat),
-            true,
-        ));
+    const NO_KEYS: [u16; 0] = [];
 
-        let kb_cfg = Config::default();
-        let kb = build_replace_payload(
-            EngineAction::Replace {
-                backspaces: 2,
-                text: "ào".to_string(),
-            },
+    fn payload_for(cfg: &Config, text: &str) -> ReplacePayload {
+        build_replace_payload(
+            EngineAction::Replace { backspaces: 2, text: text.to_string() },
             None,
-            &kb_cfg,
+            cfg,
             "Notepad",
             "notepad.exe",
         )
-        .expect("payload");
-        assert!(should_cycle_modifiers(&kb, effective_step_delay(&kb), false));
+        .expect("payload")
+    }
+
+    fn compatible() -> Config {
+        Config { mechanism: Mechanism::CompatibleHook, ..Config::default() }
+    }
+
+    fn sent_batches(p: ReplacePayload, cursor_left: usize, held: &[u16]) -> Vec<Vec<KEYBDINPUT>> {
+        crate::state::test_keys::hold(held);
+        let mut batches = Vec::new();
+        let delivery = dispatch_payload_with(p, cursor_left, |events| {
+            batches.push(events.iter().map(|event| unsafe { event.Anonymous.ki }).collect());
+            events.len()
+        });
+        crate::state::test_keys::hold(&[]);
+        assert_eq!(delivery, Delivery::Complete);
+        batches
+    }
+
+    fn held_during(events: &[KEYBDINPUT], held: &[u16], is_target: impl Fn(&KEYBDINPUT) -> bool) -> Vec<u16> {
+        let mut down: Vec<u16> = held.to_vec();
+        let mut seen = Vec::new();
+        for event in events {
+            if is_target(event) {
+                seen.extend(down.iter().copied());
+            }
+            if MODIFIER_VKS.iter().any(|&(vk, _)| vk == event.wVk) {
+                down.retain(|&vk| vk != event.wVk);
+                if event.dwFlags & KEYEVENTF_KEYUP == 0 {
+                    down.push(event.wVk);
+                }
+            }
+        }
+        assert_eq!(down.len(), held.len());
+        seen
+    }
+
+    fn is_edit(event: &KEYBDINPUT) -> bool {
+        event.wVk == VK_BACK || event.dwFlags & KEYEVENTF_UNICODE != 0
+    }
+
+    #[test]
+    fn ctrl_alt_and_win_are_never_down_while_text_is_replaced() {
+        for held in [&[VK_LCONTROL, VK_LSHIFT][..], &[VK_LMENU], &[VK_RWIN, VK_LSHIFT]] {
+            for delay in [0, 2, 5, 10] {
+                for base in [Config::default(), compatible()] {
+                    let cfg = Config { send_delay_ms: delay, ..base };
+                    let events = sent_batches(payload_for(&cfg, "ào"), 0, held).concat();
+                    assert_eq!(held_during(&events, held, is_edit), NO_KEYS, "{held:?} {delay}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lifted_alt_and_win_are_never_a_lone_tap() {
+        for held in [VK_LMENU, VK_LWIN] {
+            let events = sent_batches(payload_for(&Config::default(), "ào"), 0, &[held]).concat();
+            let at = |up: bool| {
+                events
+                    .iter()
+                    .position(|e| e.wVk == held && (e.dwFlags & KEYEVENTF_KEYUP != 0) == up)
+                    .unwrap()
+            };
+            assert!(events[..at(true)].iter().any(|e| e.wVk == VK_MASK));
+            assert!(events[at(false)..].iter().any(|e| e.wVk == VK_MASK));
+            let shortcut = ctrl_key_inputs(b'C' as u16, &[(held, false)]);
+            assert_eq!(unsafe { shortcut[0].Anonymous.ki.wVk }, VK_MASK);
+        }
+    }
+
+    #[test]
+    fn macro_cursor_moves_without_selecting_when_shift_is_held() {
+        for base in [Config::default(), compatible()] {
+            for trailing in [None, Some(VK_TAB)] {
+                let mut payload = payload_for(&base, "call()");
+                payload.trailing_vk = trailing;
+                let events = sent_batches(payload, 2, &[VK_LSHIFT]).concat();
+                let arrows = |e: &KEYBDINPUT| e.wVk == VK_LEFT;
+                assert_eq!(events.iter().filter(|e| arrows(e)).count(), 4);
+                assert_eq!(held_during(&events, &[VK_LSHIFT], arrows), NO_KEYS);
+                if trailing.is_some() {
+                    let tab = |e: &KEYBDINPUT| e.wVk == VK_TAB;
+                    assert_eq!(held_during(&events, &[VK_LSHIFT], tab), [VK_LSHIFT; 2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_hook_budget_stays_below_the_timeout_windows_enforces() {
+        for (configured, expected) in [
+            (None, 250),
+            (Some(0), 250),
+            (Some(300), 250),
+            (Some(1000), 950),
+            (Some(5000), 950),
+            (Some(100), 75),
+            (Some(1), 1),
+        ] {
+            assert_eq!(budget_for_timeout(configured), Duration::from_millis(expected), "{configured:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_hook_call_does_not_extend_the_outer_budget() {
+        assert!(within_hook_budget());
+        let outer = HookCall::entered_at(Instant::now() - hook_budget());
+        assert!(!within_hook_budget());
+        {
+            let _nested = HookCall::enter();
+            assert!(within_hook_budget());
+        }
+        assert!(!within_hook_budget());
+        drop(outer);
+        assert!(within_hook_budget());
+    }
+
+    #[test]
+    fn a_clipboard_that_outlasts_the_hook_sends_nothing() {
+        let cfg = Config { use_clipboard_send: true, ..Config::default() };
+        for put_ok in [true, false] {
+            let _call = HookCall::enter();
+            let delivery = dispatch_payload_via(
+                payload_for(&cfg, "ào"),
+                0,
+                |_| {
+                    HOOK_ENTERED.set(Some(Instant::now() - hook_budget()));
+                    put_ok
+                },
+                |_| panic!("keys sent after Windows gave up on the hook"),
+            );
+            assert_eq!(delivery, Delivery::Rejected);
+        }
+    }
+
+    #[test]
+    fn time_already_spent_in_the_hook_counts_against_the_clipboard() {
+        let cfg = Config { use_clipboard_send: true, ..Config::default() };
+        let _call = HookCall::entered_at(Instant::now() - hook_budget());
+        let delivery = dispatch_payload_via(
+            payload_for(&cfg, "ào"),
+            0,
+            |_| panic!("clipboard touched after the budget ran out"),
+            |_| panic!("keys sent after the budget ran out"),
+        );
+        assert_eq!(delivery, Delivery::Rejected);
+    }
+
+    #[test]
+    fn a_clipboard_that_answers_in_time_is_pasted() {
+        crate::state::test_keys::hold(&[]);
+        let cfg = Config { use_clipboard_send: true, ..Config::default() };
+        let mut keys = Vec::new();
+        let delivery = dispatch_payload_via(
+            payload_for(&cfg, "ào"),
+            0,
+            |text| text == "ào",
+            |events| {
+                keys.extend(events.iter().map(|event| unsafe { event.Anonymous.ki.wVk }));
+                events.len()
+            },
+        );
+        assert_eq!(delivery, Delivery::Complete);
+        assert_eq!(keys.iter().filter(|&&vk| vk == VK_BACK).count(), 4);
+        assert_eq!(keys.iter().filter(|&&vk| vk == u16::from(b'V')).count(), 2);
+    }
+
+    #[test]
+    fn a_long_send_delay_separates_deleting_from_typing() {
+        for delay in [0, 1, 2] {
+            let cfg = Config { send_delay_ms: delay, ..Config::default() };
+            assert_eq!(sent_batches(payload_for(&cfg, "ào"), 0, &[]).len(), 1);
+        }
+        let mut cfg = Config { send_delay_ms: 5, ..Config::default() };
+        let batches = sent_batches(payload_for(&cfg, "ào"), 0, &[]);
+        assert_eq!(batches.len(), 2);
+        assert!(batches[0].iter().all(|e| e.wVk == VK_BACK));
+        assert!(batches[1].iter().all(|e| e.dwFlags & KEYEVENTF_UNICODE != 0));
+
+        cfg.standard_key_send = true;
+        let batches = sent_batches(payload_for(&cfg, "ào"), 0, &[]);
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [4, 2, 2]);
+
+        assert_eq!(paced_chunk_len(10, 10), 1);
+        assert_eq!(paced_chunk_len(500, 10), 50);
+    }
+
+    #[test]
+    fn standard_send_uses_scan_codes_except_for_layout_dependent_letters() {
+        let cfg = Config { standard_key_send: true, ..Config::default() };
+        let events = sent_batches(payload_for(&cfg, "ào"), 1, &[]).concat();
+        for event in events.iter().filter(|e| matches!(e.wVk, VK_BACK | VK_LEFT)) {
+            assert_ne!(event.dwFlags & KEYEVENTF_SCANCODE, 0);
+            assert_ne!(event.wScan, 0);
+        }
+        let mut paste = Vec::new();
+        push_paste_combo(&mut paste, false, true);
+        assert_eq!(unsafe { paste[1].Anonymous.ki.dwFlags } & KEYEVENTF_SCANCODE, 0);
+        let plain = sent_batches(payload_for(&Config::default(), "ào"), 1, &[]).concat();
+        assert!(plain.iter().all(|e| e.dwFlags & KEYEVENTF_SCANCODE == 0));
+    }
+
+    #[test]
+    fn second_suggestion_fix_replaces_the_suggestion_instead_of_accepting_it() {
+        let mut payload = payload_for(&Config::default(), "ê");
+        payload.browser_suggest_2 = true;
+        let events = sent_batches(payload, 0, &[]).concat();
+        assert_eq!(events[0].wScan, 0x202F);
+        assert_eq!(events[2].wVk, VK_BACK);
+        assert!(events.iter().all(|e| e.wVk == 0 || e.wVk == VK_BACK));
+        assert_eq!(events.iter().filter(|e| e.wVk == VK_BACK).count(), 6);
+    }
+
+    #[test]
+    fn compatible_hook_leaves_only_a_held_shift_alone() {
+        let events = sent_batches(payload_for(&compatible(), "ÀO"), 0, &[VK_LSHIFT]).concat();
+        assert!(events.iter().all(is_edit));
+        let events = sent_batches(payload_for(&Config::default(), "ÀO"), 0, &[VK_LSHIFT]).concat();
+        assert_eq!(held_during(&events, &[VK_LSHIFT], is_edit), NO_KEYS);
     }
 }

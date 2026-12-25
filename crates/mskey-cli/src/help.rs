@@ -84,6 +84,7 @@ OPTIONS:
     --check              Check latest release without downloading (default)
     --download           Download matching release asset and verify SHA-256
     --apply              Download, verify SHA-256, and update the mskey CLI binary
+    --force              With --apply, reinstall even when the release is not newer
     --target <KIND>      Asset target: app|cli
     --to-dir <PATH>      Download directory for --download (default: current dir)
     --manifest <PATH>    Read GitHub release JSON from local file

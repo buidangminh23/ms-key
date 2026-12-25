@@ -19,6 +19,7 @@ use crate::keyval::format_hotkey_linux;
 pub struct UiState {
     pub win: *mut GtkWidget,
     pub cfg: Config,
+    pub seen_mtime: u128,
     pub syncing: bool,
     pub cb_charset: *mut GtkWidget,
     pub cb_method: *mut GtkWidget,
@@ -375,6 +376,7 @@ impl UiState {
         Self {
             win,
             cfg,
+            seen_mtime: 0,
             syncing: false,
             cb_charset: n,
             cb_method: n,

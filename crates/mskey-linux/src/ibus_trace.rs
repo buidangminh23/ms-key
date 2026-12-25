@@ -9,6 +9,7 @@ use crate::keyval::{
 };
 
 pub const IBUS_FORWARD_MASK: u32 = 1 << 25;
+pub const IBUS_INPUT_PURPOSE_URL: u32 = 5;
 pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 8;
 pub const IBUS_INPUT_PURPOSE_PIN: u32 = 9;
 pub const WORD_TAIL: usize = 16;

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { download, fetchVerifiedAsset, parseChecksums, pickAsset, sha256, targetKey } from './release.mjs';
+import { readFileSync } from 'node:fs';
+import { download, fetchVerifiedAsset, manualInstallMessage, parseChecksums, pickAsset, sha256, targetKey } from './release.mjs';
 
 const SUMS = [
   `${'a'.repeat(64)}  MSKey-0.1.0-linux-amd64.tar.gz`,
@@ -38,8 +39,46 @@ test('maps each platform to exactly one release asset', () => {
 test('has no build for unsupported platforms', () => {
   assert.equal(targetKey('linux', 'riscv64', true), null);
   assert.equal(targetKey('linux', 'ia32', false), null);
-  assert.equal(targetKey('win32', 'arm64', false), null);
+  assert.equal(targetKey('win32', 'ia32', false), null);
   assert.equal(targetKey('freebsd', 'x64', false), null);
+});
+
+test('downloads the ARM64 portable zip but refuses to run it as an installer', async () => {
+  const body = Buffer.from('portable zip');
+  const name = 'MSKey-0.1.0-windows-arm64-portable.zip';
+  const requested = [];
+  const fetchImpl = async (url) => {
+    const file = url.split('/').pop();
+    requested.push(file);
+    return new Response(file === name ? body : `${sha256(body)}  ${name}\n${'a'.repeat(64)}  mskey-cli-0.1.0-windows-arm64.zip\n`);
+  };
+  const key = targetKey('win32', 'arm64', false);
+  assert.equal(key, 'win32-arm64');
+  await assert.rejects(fetchVerifiedAsset(key, { baseUrl: 'https://example.test', fetchImpl }), /no installer for Windows on ARM64/);
+  assert.deepEqual(requested, []);
+  assert.match(manualInstallMessage(key), /releases\/latest, unzip it and run MSKey\.exe/);
+  assert.doesNotMatch(manualInstallMessage(key), /--download/);
+  const asset = await fetchVerifiedAsset(key, { baseUrl: 'https://example.test', fetchImpl, downloadOnly: true });
+  assert.equal(asset.name, name);
+  assert.equal(manualInstallMessage('win32-x64'), null);
+});
+
+test('AUR package pins the checksum of its release tarball', () => {
+  const read = (file) => readFileSync(new URL(`../packaging/aur/${file}`, import.meta.url), 'utf8');
+  const pinned = /^sha256sums=\('([0-9a-f]{64})'\)\r?$/m.exec(read('PKGBUILD'))?.[1];
+  assert.ok(pinned, 'PKGBUILD must pin a SHA-256, not SKIP');
+  assert.ok(read('.SRCINFO').includes(`sha256sums = ${pinned}`));
+});
+
+test('Scoop keeps the app and the CLI from overwriting each other', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../packaging/scoop/mskey.json', import.meta.url), 'utf8'));
+  const folders = manifest.extract_to;
+  for (const [arch, { url }] of Object.entries(manifest.architecture)) {
+    assert.equal(folders?.length, url.length, arch);
+    assert.equal(new Set(folders.map((folder) => folder.toLowerCase())).size, url.length, arch);
+  }
+  const shims = manifest.bin.map((entry) => [entry].flat());
+  assert.deepEqual(shims, [['cli\\mskey.exe', 'mskey']]);
 });
 
 test('verifies the downloaded asset against SHA256SUMS', async () => {

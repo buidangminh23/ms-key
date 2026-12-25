@@ -27,6 +27,7 @@ mod uia;
 mod update_win;
 
 use std::env;
+use std::time::Duration;
 
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -34,8 +35,8 @@ use windows_sys::Win32::UI::HiDpi::{
 
 use crate::hook::install_hooks;
 use crate::platform::{
-    acquire_single_instance_for, is_elevated, load_config, relaunch_as_admin,
-    signal_existing_instance,
+    acquire_single_instance_for, finish_config_sync, is_elevated, load_config, relaunch_as_admin,
+    signal_existing_instance, sync_startup_at_launch,
 };
 use crate::state::init_state;
 use crate::ui::create_and_run_main;
@@ -78,9 +79,14 @@ fn main() {
     let _instance_guard = instance_guard;
 
     let show_gui = cfg.show_on_startup || want_show;
+    let (auto_start, run_as_admin) = (cfg.auto_start, cfg.run_as_admin);
     init_state(cfg);
+    sync_startup_at_launch(auto_start, run_as_admin);
+    crate::platform_extra::watch_time_zone();
     crate::trace_win::load_at_startup();
     crate::uia::start();
-    let _hooks = install_hooks();
+    let hooks = install_hooks();
     create_and_run_main(show_gui, None);
+    drop(hooks);
+    finish_config_sync(Duration::from_millis(1500));
 }

@@ -3,6 +3,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${PREFIX:-/usr/local}"
+case "${PREFIX}" in
+    /*) ;;
+    *) PREFIX="${PWD}/${PREFIX}" ;;
+esac
 BIN_DIR="${PREFIX}/bin"
 IBUS_COMPONENT_DIR="${IBUS_COMPONENT_DIR:-/usr/share/ibus/component}"
 APP_DIR="${APP_DIR:-/usr/share/applications}"
@@ -21,33 +25,49 @@ fi
 cd "${ROOT_DIR}"
 cargo build --release -p mskey-linux
 
-BIN_SRC="${ROOT_DIR}/target/release/mskey-linux"
-if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "${CARGO_TARGET_DIR}/release/mskey-linux" ]; then
-    BIN_SRC="${CARGO_TARGET_DIR}/release/mskey-linux"
-fi
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+BIN_SRC="${TARGET_DIR}/release/mskey-linux"
 
-SUDO=""
-if [ "$(id -u)" -ne 0 ] && [ ! -w "${BIN_DIR}" ]; then
-    SUDO="sudo"
-fi
+as_needed() {
+    local dir="$1"
+    shift
+    while [ ! -e "${dir}" ]; do
+        dir="$(dirname "${dir}")"
+    done
+    if [ "$(id -u)" -eq 0 ] || [ -w "${dir}" ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
 
-${SUDO} install -Dm755 "${BIN_SRC}" "${BIN_DIR}/mskey-linux"
+install_to() {
+    as_needed "$(dirname "$3")" install -Dm"$1" "$2" "$3"
+}
+
+install_to 755 "${BIN_SRC}" "${BIN_DIR}/mskey-linux"
 TMP_XML="$(mktemp)"
+TMP_DESKTOP="$(mktemp)"
 FCITX_BUILD=""
-trap 'rm -f "${TMP_XML}"; rm -rf "${FCITX_BUILD}"' EXIT
+trap 'rm -f "${TMP_XML}" "${TMP_DESKTOP}"; rm -rf "${FCITX_BUILD}"' EXIT
 "${BIN_DIR}/mskey-linux" --print-xml > "${TMP_XML}"
-${SUDO} install -Dm644 "${TMP_XML}" "${IBUS_COMPONENT_DIR}/mskey.xml"
-${SUDO} install -Dm644 "${ROOT_DIR}/data/mskey.desktop" "${APP_DIR}/mskey.desktop"
+install_to 644 "${TMP_XML}" "${IBUS_COMPONENT_DIR}/mskey.xml"
+EXEC_PATH="${BIN_DIR}/mskey-linux"
+case "${EXEC_PATH}" in
+    *[[:space:]]*) EXEC_PATH="\"${EXEC_PATH}\"" ;;
+esac
+EXEC_PATH="$(printf '%s' "${EXEC_PATH}" | sed 's/[\\&#]/\\&/g')"
+sed "s#/usr/local/bin/mskey-linux#${EXEC_PATH}#g" "${ROOT_DIR}/data/mskey.desktop" > "${TMP_DESKTOP}"
+install_to 644 "${TMP_DESKTOP}" "${APP_DIR}/mskey.desktop"
 for size in 32 48 64 128 256 512; do
-    ${SUDO} install -Dm644 "${ROOT_DIR}/assets/branding/mskey-${size}.png" "${ICON_DIR}/${size}x${size}/apps/mskey.png"
+    install_to 644 "${ROOT_DIR}/assets/branding/mskey-${size}.png" "${ICON_DIR}/${size}x${size}/apps/mskey.png"
 done
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    ${SUDO} gtk-update-icon-cache -q -t -f "${ICON_DIR}" || true
+    as_needed "${ICON_DIR}" gtk-update-icon-cache -q -t -f "${ICON_DIR}" || true
 fi
 
 if command -v cmake >/dev/null 2>&1 && pkg-config --exists Fcitx5Core; then
     cargo build --release -p mskey-ffi
-    TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
     FFI_LIB="${TARGET_DIR}/release/libmskey_ffi.a"
     if [ ! -f "${FFI_LIB}" ] && [ -f "${TARGET_DIR}/release/libmskey_ffi.so" ]; then
         FFI_LIB="${TARGET_DIR}/release/libmskey_ffi.so"
@@ -59,7 +79,11 @@ if command -v cmake >/dev/null 2>&1 && pkg-config --exists Fcitx5Core; then
             -DCMAKE_INSTALL_PREFIX=/usr \
             -DMSKEY_FFI_LIB="${FFI_LIB}"
         cmake --build "${FCITX_BUILD}" -j"$(nproc 2>/dev/null || echo 2)"
-        ${SUDO} cmake --install "${FCITX_BUILD}"
+        if [ "$(id -u)" -eq 0 ]; then
+            cmake --install "${FCITX_BUILD}"
+        else
+            sudo cmake --install "${FCITX_BUILD}"
+        fi
         if command -v fcitx5 >/dev/null 2>&1 && pgrep -x fcitx5 >/dev/null 2>&1; then
             fcitx5 -r -d >/dev/null 2>&1 || true
         fi

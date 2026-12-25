@@ -326,11 +326,12 @@ fn preedit_active_delimiter_and_direct_ops() {
 
     sess.set_us_layout(true);
     let _ = sess.focus_in("firefox");
+    sess.set_content_purpose(5);
     let _ = sess.process_key('a' as u32, 0, 0);
     let r = sess.process_key('s' as u32, 0, 0);
     assert!(r.handled);
     assert!(r.ops.contains(&IbusOp::CommitText("\u{200B}".to_string())));
-    assert!(r.ops.contains(&IbusOp::ForwardKey(KEY_RIGHT, 114, 0)));
+    assert!(r.ops.contains(&IbusOp::ForwardKey(KEY_RIGHT, 106, 0)));
     assert!(r.ops.contains(&IbusOp::PasteViaClipboard("á".to_string(), false)));
     assert!(r.ops.contains(&IbusOp::Delay(2)));
 
@@ -757,7 +758,7 @@ fn undo_last_word_cursor_clipboard_hold_and_capslock() {
     let tab_macro = tab_sess.process_key(KEY_TAB, 23, 0);
     assert!(tab_macro.handled);
     assert!(tab_macro.ops.contains(&IbusOp::CommitText("()".to_string())));
-    assert!(tab_macro.ops.contains(&IbusOp::ForwardKey(KEY_LEFT, 113, 0)));
+    assert!(tab_macro.ops.contains(&IbusOp::ForwardKey(KEY_LEFT, 105, 0)));
 
     let (has_new, msg_new) = format_update_check_message(
         "1.0.0",

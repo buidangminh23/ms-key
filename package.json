@@ -15,7 +15,7 @@
     "THIRD-PARTY-NOTICES.md"
   ],
   "scripts": {
-    "test": "node --test npm/*.test.mjs"
+    "test": "node --test npm/*.test.mjs scripts/*.test.mjs"
   },
   "engines": {
     "node": ">=18.17"

@@ -1,7 +1,9 @@
+mod app_state;
 mod args;
 mod commands;
 mod help;
 mod io_util;
+mod self_replace;
 mod update_cmd;
 
 use std::io::{self, Write};
@@ -18,8 +20,15 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let raw_args: Vec<String> = std::env::args().collect();
-    let args = raw_args.get(1..).unwrap_or(&[]);
+    self_replace::remove_previous_executable();
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string().map_err(|raw| {
+                format!("argument is not valid Unicode: '{}'", raw.to_string_lossy())
+            })
+        })
+        .collect::<Result<Vec<String>, String>>()?;
     let Some(cmd) = args.first() else {
         let _ = io::stderr().lock().write_all(help::global_help().as_bytes());
         return Ok(ExitCode::from(2));

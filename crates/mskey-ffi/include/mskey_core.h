@@ -66,6 +66,9 @@ bool mskey_is_newer_version(const char *current, const char *candidate);
 char *mskey_format_macro_text(const char *config_json);
 char *mskey_parse_macro_text(const char *raw_text);
 bool mskey_is_active_delimiter(MsKeyHandle *handle, uint32_t codepoint);
+bool mskey_is_word_delimiter(uint32_t codepoint);
+bool mskey_needs_clipboard(MsKeyHandle *handle, uint32_t codepoint);
+bool mskey_save_vietnamese_enabled(const char *config_path, const char *sync_path, bool enabled);
 void mskey_set_clock_offset(MsKeyHandle *handle, int64_t offset_secs);
 
 void mskey_trace_set_enabled(bool enabled);

@@ -1,5 +1,5 @@
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -8,11 +8,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DI_NORMAL, DefWindowProcW, DrawIconEx, GUITHREADINFO, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOPMOST, KillTimer, LWA_ALPHA, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_ERASEBKGND,
+    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_DPICHANGED, WM_ERASEBKGND,
     WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -20,17 +21,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::dialog_helpers::{current_palette, scale_px, window_dpi};
 use crate::platform::to_wide;
 use crate::state::with_state;
-use crate::theme::{create_ui_font, draw_round_box, fill_solid, rgb};
+use crate::theme::{arrow_cursor, create_ui_font, draw_round_box, fill_solid, rgb};
 
 const OSD_CLASS: &str = "MSKeySwitchOSD";
 const CARET_OSD_CLASS: &str = "MSKeyCaretHUD";
 const OSD_TIMER_ID: usize = 91;
+const EDGE_GAP: i32 = 4;
 
 static OSD_HWND: AtomicUsize = AtomicUsize::new(0);
+static OSD_DPI: AtomicI32 = AtomicI32::new(96);
 static OSD_IS_VI: AtomicBool = AtomicBool::new(true);
 static OSD_CLASS_READY: AtomicBool = AtomicBool::new(false);
 
 static CARET_HWND: AtomicUsize = AtomicUsize::new(0);
+static CARET_DPI: AtomicI32 = AtomicI32::new(96);
 static CARET_IS_VI: AtomicBool = AtomicBool::new(true);
 static CARET_CLASS_READY: AtomicBool = AtomicBool::new(false);
 
@@ -44,6 +48,7 @@ fn ensure_osd_class(flag: &AtomicBool, name: &str, proc_fn: unsafe extern "syste
     wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
     wc.lpfnWndProc = Some(proc_fn);
     wc.hInstance = hinst;
+    wc.hCursor = arrow_cursor();
     wc.lpszClassName = cls.as_ptr();
     unsafe {
         RegisterClassExW(&wc);
@@ -118,7 +123,13 @@ fn caret_window() -> HWND {
     hw
 }
 
-pub fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32, pt: POINT, anchor: HWND) -> (i32, i32) {
+#[derive(Clone, Copy)]
+pub struct MonitorSpot {
+    pub dpi: i32,
+    work: Option<RECT>,
+}
+
+pub fn monitor_spot(pt: POINT, anchor: HWND) -> MonitorSpot {
     let mon = if !anchor.is_null() {
         unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) }
     } else {
@@ -126,13 +137,46 @@ pub fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32, pt: POINT, anchor: HWN
     };
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
-        let wa = mi.rcWork;
-        let max_x = (wa.right - w - 4).max(wa.left + 4);
-        let max_y = (wa.bottom - h - 4).max(wa.top + 4);
-        (x.clamp(wa.left + 4, max_x), y.clamp(wa.top + 4, max_y))
-    } else {
-        (x.max(4), y.max(4))
+    let work = (unsafe { GetMonitorInfoW(mon, &mut mi) } != 0).then_some(mi.rcWork);
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    let known = unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } >= 0;
+    let dpi = if known && dpi_x > 0 { dpi_x as i32 } else { window_dpi(anchor) };
+    MonitorSpot { dpi, work }
+}
+
+impl MonitorSpot {
+    pub fn scale(&self, px: i32) -> i32 {
+        scale_px(px, self.dpi)
+    }
+
+    pub fn place(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+        let Some(work) = self.work else {
+            return (x.max(EDGE_GAP), y.max(EDGE_GAP));
+        };
+        let (min_x, min_y) = (work.left + EDGE_GAP, work.top + EDGE_GAP);
+        (
+            x.clamp(min_x, (work.right - w - EDGE_GAP).max(min_x)),
+            y.clamp(min_y, (work.bottom - h - EDGE_GAP).max(min_y)),
+        )
+    }
+
+    fn switch_osd_rect(&self) -> (i32, i32, i32, i32) {
+        let (w, h) = (self.scale(222), self.scale(48));
+        let (x, y) = match self.work {
+            Some(work) => (work.right - w - self.scale(24), work.bottom - h - self.scale(20)),
+            None => (self.scale(40), self.scale(40)),
+        };
+        (x, y, w, h)
+    }
+
+    pub fn center(&self, w: i32, h: i32) -> (i32, i32) {
+        let Some(work) = self.work else {
+            return (0, 0);
+        };
+        (
+            (work.left + (work.right - work.left - w) / 2).max(work.left),
+            (work.top + (work.bottom - work.top - h) / 2).max(work.top),
+        )
     }
 }
 
@@ -184,13 +228,18 @@ pub fn update_caret_osd(vietnamese: bool) {
     if hw.is_null() {
         return;
     }
-    let dpi = window_dpi(hw);
-    let s = |v: i32| scale_px(v, dpi);
-    let w = s(26);
-    let h = s(22);
     let (caret_pt, fg) = query_caret_screen_point(None);
-    let (raw_x, raw_y, anchor_pt) = if let Some(pt) = caret_pt {
-        (pt.x + s(6), pt.y + s(4), pt)
+    let mut anchor_pt = caret_pt.unwrap_or(POINT { x: 0, y: 0 });
+    if caret_pt.is_none() {
+        unsafe {
+            GetCursorPos(&mut anchor_pt);
+        }
+    }
+    let spot = monitor_spot(anchor_pt, fg);
+    let s = |v: i32| spot.scale(v);
+    let (w, h) = (s(26), s(22));
+    let (raw_x, raw_y) = if caret_pt.is_some() {
+        (anchor_pt.x + s(6), anchor_pt.y + s(4))
     } else {
         let mut fg_rc: RECT = unsafe { std::mem::zeroed() };
         if !fg.is_null()
@@ -198,22 +247,27 @@ pub fn update_caret_osd(vietnamese: bool) {
             && fg_rc.right - fg_rc.left > w + s(32)
             && fg_rc.bottom - fg_rc.top > h + s(48)
         {
-            let x = fg_rc.right - w - s(18);
-            let y = fg_rc.top + s(42);
-            (x, y, POINT { x, y })
+            (fg_rc.right - w - s(18), fg_rc.top + s(42))
         } else {
-            let mut cur: POINT = unsafe { std::mem::zeroed() };
-            unsafe {
-                GetCursorPos(&mut cur);
-            }
-            (cur.x + s(12), cur.y + s(16), cur)
+            (anchor_pt.x + s(12), anchor_pt.y + s(16))
         }
     };
-    let (x, y) = clamp_to_work_area(raw_x, raw_y, w, h, anchor_pt, fg);
+    let (x, y) = spot.place(raw_x, raw_y, w, h);
+    CARET_DPI.store(spot.dpi, Ordering::SeqCst);
     unsafe {
         SetWindowPos(hw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         ShowWindow(hw, SW_SHOWNOACTIVATE);
         InvalidateRect(hw, ptr::null(), 1);
+    }
+}
+
+pub fn hide_switch_osd() {
+    let existing = OSD_HWND.load(Ordering::SeqCst) as HWND;
+    if !existing.is_null() {
+        unsafe {
+            KillTimer(existing, OSD_TIMER_ID);
+            ShowWindow(existing, SW_HIDE);
+        }
     }
 }
 
@@ -223,19 +277,9 @@ pub fn show_switch_osd(vietnamese: bool) {
     if hw.is_null() {
         return;
     }
-    let dpi = window_dpi(hw);
-    let w = scale_px(222, dpi);
-    let h = scale_px(48, dpi);
-    let anchor = unsafe { GetForegroundWindow() };
-    let mon = unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) };
-    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let (x, y) = if unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
-        let wa = mi.rcWork;
-        (wa.right - w - scale_px(24, dpi), wa.bottom - h - scale_px(20, dpi))
-    } else {
-        (scale_px(40, dpi), scale_px(40, dpi))
-    };
+    let spot = monitor_spot(POINT { x: 0, y: 0 }, unsafe { GetForegroundWindow() });
+    let (x, y, w, h) = spot.switch_osd_rect();
+    OSD_DPI.store(spot.dpi, Ordering::SeqCst);
     unsafe {
         SetWindowPos(hw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         ShowWindow(hw, SW_SHOWNOACTIVATE);
@@ -253,6 +297,7 @@ unsafe extern "system" fn osd_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_DPICHANGED => 0,
         WM_TIMER => {
             unsafe {
                 KillTimer(hwnd, OSD_TIMER_ID);
@@ -266,7 +311,7 @@ unsafe extern "system" fn osd_wnd_proc(
             let mut rc: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut rc) };
             let pal = current_palette();
-            let dpi = window_dpi(hwnd);
+            let dpi = OSD_DPI.load(Ordering::SeqCst);
             let s = |v: i32| scale_px(v, dpi);
             fill_solid(hdc, &rc, pal.window_bg);
             draw_round_box(hdc, &rc, s(10), pal.card_bg, pal.border);
@@ -320,6 +365,7 @@ unsafe extern "system" fn caret_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_DPICHANGED => 0,
         WM_NCHITTEST => -1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
@@ -327,7 +373,7 @@ unsafe extern "system" fn caret_wnd_proc(
             let mut rc: RECT = unsafe { std::mem::zeroed() };
             unsafe { GetClientRect(hwnd, &mut rc) };
             let pal = current_palette();
-            let dpi = window_dpi(hwnd);
+            let dpi = CARET_DPI.load(Ordering::SeqCst);
             let s = |v: i32| scale_px(v, dpi);
             let is_vi = CARET_IS_VI.load(Ordering::SeqCst);
             let fill = if is_vi { pal.danger_badge } else { pal.accent };
@@ -348,5 +394,38 @@ unsafe extern "system" fn caret_wnd_proc(
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spot(dpi: i32, left: i32, top: i32, right: i32, bottom: i32) -> MonitorSpot {
+        MonitorSpot { dpi, work: Some(RECT { left, top, right, bottom }) }
+    }
+
+    #[test]
+    fn windows_are_centred_and_kept_inside_the_work_area() {
+        let laptop = spot(144, 0, 0, 1920, 1008);
+        assert_eq!(laptop.center(976, 986), (472, 11));
+        assert_eq!(laptop.center(2400, 1200), (0, 0));
+        assert_eq!(spot(96, -1920, 40, 0, 1080).center(660, 660), (-1290, 230));
+    }
+
+    #[test]
+    fn floating_windows_use_the_scale_of_the_monitor_they_land_on() {
+        let (x, y, w, h) = spot(96, 0, 0, 1920, 1040).switch_osd_rect();
+        assert_eq!((x, y, w, h), (1674, 972, 222, 48));
+        let (x, y, w, h) = spot(192, 1920, 0, 5760, 2080).switch_osd_rect();
+        assert_eq!((x, y, w, h), (5268, 1944, 444, 96));
+    }
+
+    #[test]
+    fn floating_windows_stay_inside_the_work_area() {
+        let right_screen = spot(96, 1920, 0, 3840, 1040);
+        assert_eq!(right_screen.place(3830, 1030, 212, 262), (3624, 774));
+        assert_eq!(right_screen.place(0, 0, 212, 262), (1924, 4));
+        assert_eq!(right_screen.place(2000, 10, 4000, 262), (1924, 10));
     }
 }

@@ -353,6 +353,8 @@ fn surrounding_reports_and_resets_record_their_decisions() {
     let mut sess = direct_session();
 
     sess.set_surrounding_text_at("xin chao to".to_string(), 11, 8);
+    assert_eq!(sess.engine.current_word(), "");
+    sess.set_surrounding_text("xin chao to".to_string(), 11);
     assert_eq!(sess.engine.current_word(), "to");
     sess.set_surrounding_text("xin chao to".to_string(), 11);
 
@@ -369,7 +371,8 @@ fn surrounding_reports_and_resets_record_their_decisions() {
 
     let text = rendered();
     let list = events(&text);
-    assert!(has_event(&list, "sur", "cur=11 anc=8 sup=0 -> hydrate w=\"to\" tail=\"xin chao to\""), "{text}");
+    assert!(has_event(&list, "sur", "cur=11 anc=8 sup=0 -> selection"), "{text}");
+    assert!(has_event(&list, "sur", "cur=11 anc=11 sup=0 -> hydrate w=\"to\" tail=\"xin chao to\""), "{text}");
     assert!(has_event(&list, "sur", "cur=11 anc=11 sup=0 -> same w=\"to\" tail=\"xin chao to\""), "{text}");
     assert!(has_event(&list, "reset", "src=ibus -> ignored why=bs-echo"), "{text}");
     assert!(has_event(&list, "reset", "src=ibus -> honoured"), "{text}");

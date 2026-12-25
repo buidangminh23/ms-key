@@ -55,14 +55,34 @@ pub struct HotkeyCombo {
 
 impl Default for HotkeyCombo {
     fn default() -> Self {
-        Self {
-            ctrl: true,
-            alt: false,
-            shift: true,
-            win_cmd: false,
-            key_code: 0x75,
-        }
+        Self::DEFAULT_CLIPBOARD_CONVERT
     }
+}
+
+impl HotkeyCombo {
+    pub const DEFAULT_CUSTOM_SWITCH: Self = Self {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        win_cmd: false,
+        key_code: 0x56,
+    };
+
+    pub const DEFAULT_CLIPBOARD_CONVERT: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: true,
+        win_cmd: false,
+        key_code: 0x75,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    SwitchLanguage,
+    ClipboardConvert,
+    ConvertSelection,
+    UndoLastWord,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -256,14 +276,8 @@ impl Default for Config {
             quick_end_consonant: false,
             esc_restore: true,
             switch_preset: SwitchPreset::CtrlShift,
-            custom_switch_hotkey: HotkeyCombo::default(),
-            clipboard_convert_hotkey: HotkeyCombo {
-                ctrl: true,
-                alt: false,
-                shift: true,
-                win_cmd: false,
-                key_code: 0x75,
-            },
+            custom_switch_hotkey: HotkeyCombo::DEFAULT_CUSTOM_SWITCH,
+            clipboard_convert_hotkey: HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT,
             beep_on_switch: false,
             show_switch_osd: false,
             paste_via_shift_insert: false,
@@ -316,7 +330,51 @@ impl Config {
             self.show_switch_osd = false;
             self.show_caret_osd = false;
         }
+        if self.switch_preset != SwitchPreset::Custom
+            && self.custom_switch_hotkey == HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT
+            && self.clipboard_convert_hotkey == HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT
+        {
+            self.custom_switch_hotkey = HotkeyCombo::DEFAULT_CUSTOM_SWITCH;
+        }
         self.config_version = self.config_version.max(CONFIG_VERSION);
+    }
+
+    pub fn hotkey_for(&self, action: HotkeyAction) -> Option<HotkeyCombo> {
+        let combo = match action {
+            HotkeyAction::SwitchLanguage => match self.switch_preset {
+                SwitchPreset::Custom => self.custom_switch_hotkey,
+                SwitchPreset::AltZ => HotkeyCombo {
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                    win_cmd: false,
+                    key_code: 0x5A,
+                },
+                SwitchPreset::CtrlSpace => HotkeyCombo {
+                    ctrl: true,
+                    alt: false,
+                    shift: false,
+                    win_cmd: false,
+                    key_code: 0x20,
+                },
+                SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => return None,
+            },
+            HotkeyAction::ClipboardConvert => self.clipboard_convert_hotkey,
+            HotkeyAction::ConvertSelection => self.convert_selection_hotkey,
+            HotkeyAction::UndoLastWord => self.undo_last_word_hotkey,
+        };
+        (combo.key_code != 0).then_some(combo)
+    }
+
+    pub fn hotkey_conflict(&self, action: HotkeyAction, combo: HotkeyCombo) -> Option<HotkeyAction> {
+        [
+            HotkeyAction::SwitchLanguage,
+            HotkeyAction::ClipboardConvert,
+            HotkeyAction::ConvertSelection,
+            HotkeyAction::UndoLastWord,
+        ]
+        .into_iter()
+        .find(|other| *other != action && self.hotkey_for(*other) == Some(combo))
     }
 
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
@@ -449,6 +507,7 @@ impl Config {
     }
 
     pub fn parse_user_dict_text(content: &str) -> Vec<String> {
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         let mut words = Vec::new();
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -492,7 +551,7 @@ impl Config {
                     }
                 }
                 "macro" => {
-                    if let Some((k, v)) = line.split_once(':').or_else(|| line.split_once('=')) {
+                    if let Some((k, v)) = line.split_once([':', '=']) {
                         let shortcut = k.trim().to_string();
                         if !shortcut.is_empty() {
                             config.macros.push(MacroEntry {
@@ -511,9 +570,21 @@ impl Config {
 
     pub fn format_macro_text(&self) -> String {
         let mut out = format!("{MACRO_TEXT_ESCAPED_HEADER}\n");
+        let escape_shortcuts = self.macros.iter().any(|m| shortcut_needs_escape(&m.shortcut));
+        if escape_shortcuts {
+            out.push_str(MACRO_TEXT_SHORTCUT_HEADER);
+            out.push('\n');
+        }
         for m in &self.macros {
             if !m.shortcut.is_empty() {
-                out.push_str(&m.shortcut);
+                if !m.enabled {
+                    out.push_str(MACRO_TEXT_DISABLED_PREFIX);
+                }
+                if escape_shortcuts {
+                    out.push_str(&escape_macro_shortcut(&m.shortcut));
+                } else {
+                    out.push_str(&m.shortcut);
+                }
                 out.push(':');
                 out.push_str(&escape_macro_expansion(&m.expansion));
                 out.push('\n');
@@ -527,16 +598,34 @@ impl Config {
         let escaped = content
             .lines()
             .any(|line| line.trim() == MACRO_TEXT_ESCAPED_HEADER);
+        let escaped_shortcuts = escaped
+            && content
+                .lines()
+                .any(|line| line.trim() == MACRO_TEXT_SHORTCUT_HEADER);
         let mut entries = Vec::new();
         for raw_line in content.lines() {
             let line = raw_line.trim();
+            let disabled = line
+                .strip_prefix(MACRO_TEXT_DISABLED_PREFIX)
+                .filter(|_| escaped);
+            let enabled = disabled.is_none();
+            let line = disabled.map_or(line, str::trim_start);
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if let Some((left, right)) = line.split_once(':') {
-                let shortcut = left.trim().to_string();
+            let pair = if escaped_shortcuts {
+                split_escaped_shortcut(line)
+            } else {
+                line.split_once(':')
+            };
+            if let Some((left, right)) = pair {
+                let shortcut = if escaped_shortcuts {
+                    unescape_macro_text(left.trim(), &[':', '#', ';'])
+                } else {
+                    left.trim().to_string()
+                };
                 let expansion = if escaped {
-                    unescape_macro_expansion(right)
+                    unescape_macro_text(right, &[])
                 } else {
                     right.replace("\\n", "\n")
                 };
@@ -544,7 +633,7 @@ impl Config {
                     entries.push(MacroEntry {
                         shortcut,
                         expansion,
-                        enabled: true,
+                        enabled,
                     });
                 }
             }
@@ -554,6 +643,38 @@ impl Config {
 }
 
 const MACRO_TEXT_ESCAPED_HEADER: &str = "# MS Key Macros v2";
+const MACRO_TEXT_SHORTCUT_HEADER: &str = "# MS Key escaped shortcuts";
+const MACRO_TEXT_DISABLED_PREFIX: &str = "#off ";
+
+fn shortcut_needs_escape(shortcut: &str) -> bool {
+    shortcut.contains([':', '\n', '\r'])
+        || shortcut.starts_with(['#', ';', '\u{FEFF}'])
+        || shortcut.trim() != shortcut
+}
+
+fn escape_macro_shortcut(shortcut: &str) -> String {
+    let escaped = escape_macro_expansion(shortcut).replace(':', "\\:");
+    if escaped.starts_with(['#', ';']) {
+        format!("\\{escaped}")
+    } else if escaped.starts_with(|c: char| c.is_whitespace() || c == '\u{FEFF}') {
+        format!("\\e{escaped}")
+    } else {
+        escaped
+    }
+}
+
+fn split_escaped_shortcut(line: &str) -> Option<(&str, &str)> {
+    let mut after_backslash = false;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            _ if after_backslash => after_backslash = false,
+            '\\' => after_backslash = true,
+            ':' => return Some((&line[..index], &line[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
 
 fn escape_macro_expansion(expansion: &str) -> String {
     let mut out = String::with_capacity(expansion.len() + 2);
@@ -571,7 +692,7 @@ fn escape_macro_expansion(expansion: &str) -> String {
     out
 }
 
-fn unescape_macro_expansion(text: &str) -> String {
+fn unescape_macro_text(text: &str, literals: &[char]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -584,6 +705,7 @@ fn unescape_macro_expansion(text: &str) -> String {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('e') => {}
+            Some(next) if literals.contains(next) => out.push(*next),
             _ => {
                 out.push('\\');
                 continue;

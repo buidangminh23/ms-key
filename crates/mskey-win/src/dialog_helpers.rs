@@ -3,21 +3,29 @@ use std::ptr;
 use mskey_core::HotkeyCombo;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    HBRUSH, HFONT, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    GetMonitorInfoW, HBRUSH, HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON, ODT_COMBOBOX,
 };
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BS_OWNERDRAW, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING, CB_GETCURSEL,
+    BN_CLICKED, BS_OWNERDRAW, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING, CB_GETCURSEL,
     CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETITEMHEIGHT, CreateWindowExW,
-    DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, GetMessageW, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, IsChild, IsDialogMessageW, IsWindow, MSG, RegisterClassExW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
+    DLGC_BUTTON, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, GetDlgCtrlID,
+    GetLastActivePopup, GetMessageW, GetNextDlgTabItem, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, IDCANCEL, IDOK, IsChild, IsDialogMessageW, IsIconic, IsWindow,
+    IsWindowVisible, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, WINDOWPOS, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_NCDESTROY, WM_SETFONT, WM_SHOWWINDOW,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     WS_VSCROLL,
 };
@@ -63,19 +71,10 @@ pub fn register_tool_class(
     }
 }
 
-pub fn create_modal_window(
-    parent: HWND,
-    class_name: &str,
-    title: &str,
-    client_w: i32,
-    client_h: i32,
-) -> HWND {
-    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
-    let cname = to_wide(class_name);
-    let wtitle = to_wide(title);
-    let dpi = if parent.is_null() { 96 } else { window_dpi(parent) };
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    let ex_style = WS_EX_DLGMODALFRAME;
+const MODAL_STYLE: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+const MODAL_EX_STYLE: u32 = WS_EX_DLGMODALFRAME;
+
+fn modal_frame_size(client_w: i32, client_h: i32, dpi: i32) -> (i32, i32) {
     let mut rc = RECT {
         left: 0,
         top: 0,
@@ -83,35 +82,150 @@ pub fn create_modal_window(
         bottom: scale_px(client_h, dpi),
     };
     unsafe {
-        AdjustWindowRectExForDpi(&mut rc, style, 0, ex_style, dpi as u32);
+        AdjustWindowRectExForDpi(&mut rc, MODAL_STYLE, 0, MODAL_EX_STYLE, dpi as u32);
     }
-    let sw = rc.right - rc.left;
-    let sh = rc.bottom - rc.top;
-    let sx = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - sw) / 2;
-    let sy = (unsafe { GetSystemMetrics(SM_CYSCREEN) } - sh) / 2;
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn centered_origin(anchor: &RECT, work: &RECT, width: i32, height: i32) -> (i32, i32) {
+    let place = |from: i32, to: i32, first: i32, last: i32, size: i32| {
+        ((from + to - size) / 2).min(last - size).max(first)
+    };
+    (
+        place(anchor.left, anchor.right, work.left, work.right, width),
+        place(anchor.top, anchor.bottom, work.top, work.bottom, height),
+    )
+}
+
+fn modal_origin(parent: HWND, width: i32, height: i32) -> (i32, i32) {
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let mut anchor: RECT = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetMonitorInfoW(MonitorFromWindow(parent, MONITOR_DEFAULTTOPRIMARY), &mut info);
+        let on_screen = !parent.is_null() && IsWindowVisible(parent) != 0 && IsIconic(parent) == 0;
+        if !on_screen || GetWindowRect(parent, &mut anchor) == 0 {
+            anchor = info.rcWork;
+        }
+    }
+    centered_origin(&anchor, &info.rcWork, width, height)
+}
+
+fn show_open_modal(parent: HWND) -> bool {
+    let blocked = !parent.is_null() && unsafe { IsWindow(parent) != 0 && IsWindowEnabled(parent) == 0 };
+    if blocked {
+        unsafe {
+            SetForegroundWindow(GetLastActivePopup(parent));
+        }
+    }
+    blocked
+}
+
+pub fn create_modal_window(
+    parent: HWND,
+    class_name: &str,
+    title: &str,
+    client_w: i32,
+    client_h: i32,
+) -> HWND {
+    if show_open_modal(parent) {
+        return ptr::null_mut();
+    }
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+    let cname = to_wide(class_name);
+    let wtitle = to_wide(title);
+    let dpi = if parent.is_null() { 96 } else { window_dpi(parent) };
+    let (width, height) = modal_frame_size(client_w, client_h, dpi);
+    let (x, y) = modal_origin(parent, width, height);
     let hwnd = unsafe {
         CreateWindowExW(
-            ex_style,
+            MODAL_EX_STYLE,
             cname.as_ptr(),
             wtitle.as_ptr(),
-            style,
-            sx.max(0),
-            sy.max(0),
-            sw,
-            sh,
+            MODAL_STYLE,
+            x,
+            y,
+            width,
+            height,
             parent,
             ptr::null_mut(),
             hinst,
             ptr::null(),
         )
     };
-    let pal = current_palette();
-    apply_dwm_dark_titlebar(hwnd, pal.dark);
+    if hwnd.is_null() {
+        crate::crash::log_error(&format!("cannot create the {class_name} window"));
+        return hwnd;
+    }
+    let laid_out_dpi = window_dpi(hwnd);
+    if laid_out_dpi != dpi {
+        let (width, height) = modal_frame_size(client_w, client_h, laid_out_dpi);
+        let (x, y) = modal_origin(parent, width, height);
+        unsafe {
+            SetWindowPos(hwnd, ptr::null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    apply_dwm_dark_titlebar(hwnd, current_palette().dark);
     hwnd
 }
 
+pub fn clicked_id(wparam: WPARAM) -> Option<usize> {
+    ((wparam >> 16) & 0xFFFF == BN_CLICKED as usize).then_some(wparam & 0xFFFF)
+}
+
+fn focused_button(dialog: HWND) -> Option<HWND> {
+    let focus = unsafe { GetFocus() };
+    let is_button = !focus.is_null()
+        && unsafe { IsChild(dialog, focus) } != 0
+        && unsafe { SendMessageW(focus, WM_GETDLGCODE, 0, 0) } & DLGC_BUTTON as LRESULT != 0;
+    is_button.then_some(focus)
+}
+
+const MODAL_SUBCLASS_ID: usize = 0x4D53;
+
+unsafe extern "system" fn modal_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    owner: usize,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND if lparam == 0 && wparam == IDCANCEL as usize => unsafe {
+            return SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        },
+        WM_COMMAND if lparam == 0 && wparam == IDOK as usize => {
+            if let Some(button) = focused_button(hwnd) {
+                let id = unsafe { GetDlgCtrlID(button) } as usize;
+                return unsafe { SendMessageW(hwnd, WM_COMMAND, id & 0xFFFF, button as LPARAM) };
+            }
+        }
+        WM_SHOWWINDOW if lparam != 0 && owner != 0 => unsafe {
+            SetWindowSubclass(hwnd, Some(modal_subclass_proc), MODAL_SUBCLASS_ID, 0);
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            SetWindowSubclass(hwnd, Some(modal_subclass_proc), MODAL_SUBCLASS_ID, owner);
+            return result;
+        },
+        WM_WINDOWPOSCHANGING if lparam != 0 && owner != 0 => {
+            let pos = unsafe { &*(lparam as *const WINDOWPOS) };
+            if pos.flags & SWP_HIDEWINDOW != 0 {
+                unsafe { EnableWindow(owner as HWND, 1) };
+            }
+        }
+        WM_NCDESTROY => unsafe {
+            RemoveWindowSubclass(hwnd, Some(modal_subclass_proc), MODAL_SUBCLASS_ID);
+        },
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
 pub fn run_modal_loop(parent: HWND, modal: HWND) {
-    run_modal_loop_with_focus(parent, modal, ptr::null_mut());
+    if !modal.is_null() {
+        let first = unsafe { GetNextDlgTabItem(modal, ptr::null_mut(), 0) };
+        run_modal_loop_with_focus(parent, modal, first);
+    }
 }
 
 pub fn run_modal_loop_with_focus(parent: HWND, modal: HWND, initial_focus: HWND) {
@@ -124,12 +238,20 @@ pub fn run_modal_loop_with_focus(parent: HWND, modal: HWND, initial_focus: HWND)
         }
     }
     unsafe {
+        SetWindowSubclass(modal, Some(modal_subclass_proc), MODAL_SUBCLASS_ID, parent as usize);
         ShowWindow(modal, SW_SHOW);
         if !initial_focus.is_null() {
             SetFocus(initial_focus);
         }
         let mut msg: MSG = std::mem::zeroed();
-        while IsWindow(modal) != 0 && GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+        while IsWindow(modal) != 0 {
+            let received = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+            if received == 0 {
+                PostQuitMessage(msg.wParam as i32);
+            }
+            if received <= 0 {
+                break;
+            }
             if IsChild(modal, msg.hwnd) == 0 || IsDialogMessageW(modal, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -419,7 +541,7 @@ pub fn format_hotkey(c: HotkeyCombo) -> String {
     }
     if c.key_code != 0 {
         let key_name = match c.key_code {
-            0x70..=0x7B => format!("F{}", c.key_code - 0x6F),
+            0x70..=0x87 => format!("F{}", c.key_code - 0x6F),
             0x41..=0x5A | 0x30..=0x39 => ((c.key_code as u8) as char).to_string(),
             0x20 => "Space".into(),
             k => format!("VK_{k:02X}"),
@@ -430,5 +552,222 @@ pub fn format_hotkey(c: HotkeyCombo) -> String {
         "(Chưa đặt)".into()
     } else {
         parts.join(" + ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, VK_ESCAPE, VK_RETURN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, DestroyWindow, GW_OWNER, GetWindow, PostMessageW, SW_MINIMIZE, SW_RESTORE,
+        WM_APP, WM_KEYDOWN, WS_OVERLAPPEDWINDOW,
+    };
+
+    use super::*;
+
+    const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
+    const ID_EDIT: usize = 11;
+    const ID_BUTTON: usize = 12;
+    const WM_MINIMISE_OWNER: u32 = WM_APP + 1;
+
+    thread_local! {
+        static CLICKS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static MINIMISED: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        modal_is_visible: bool,
+        owner_is_blocked: bool,
+    }
+
+    fn snapshot(owner: HWND, modal: HWND) -> Snapshot {
+        Snapshot {
+            modal_is_visible: unsafe { IsWindowVisible(modal) } != 0,
+            owner_is_blocked: show_open_modal(owner),
+        }
+    }
+
+    unsafe extern "system" fn recording_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_COMMAND => {
+                if let Some(id) = clicked_id(wp) {
+                    CLICKS.with(|c| c.borrow_mut().push(id));
+                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                }
+                0
+            }
+            WM_MINIMISE_OWNER => {
+                let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+                for _ in 0..2 {
+                    for command in [SW_MINIMIZE, SW_RESTORE] {
+                        unsafe { ShowWindow(owner, command) };
+                        let seen = snapshot(owner, hwnd);
+                        MINIMISED.with(|m| m.borrow_mut().push(seen));
+                    }
+                }
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
+    fn window(class: &str, style: u32, owner: HWND) -> HWND {
+        let class = to_wide(class);
+        unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                style,
+                0,
+                0,
+                300,
+                200,
+                owner,
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        }
+    }
+
+    struct Closed {
+        owner_is_active: bool,
+        owner_is_enabled: bool,
+        clicks: Vec<usize>,
+    }
+
+    fn on_hidden_desktop<T: Send + 'static>(
+        name: &'static str,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        std::thread::spawn(move || {
+            let desktop = to_wide(&format!("{name}-{}", std::process::id()));
+            unsafe {
+                let handle = CreateDesktopW(
+                    desktop.as_ptr(), ptr::null(), ptr::null(), 0, DESKTOP_ALL_ACCESS, ptr::null(),
+                );
+                assert!(!handle.is_null());
+                assert_ne!(SetThreadDesktop(handle), 0);
+            }
+            run()
+        })
+        .join()
+        .unwrap()
+    }
+
+    fn close_modal_with_key(name: &'static str, multiline: bool, focus: usize, key: u16) -> Closed {
+        on_hidden_desktop(name, move || {
+            register_tool_class(name, recording_proc);
+            let bystander = window(name, WS_OVERLAPPEDWINDOW | WS_VISIBLE, ptr::null_mut());
+            let owner = window(name, WS_OVERLAPPEDWINDOW | WS_VISIBLE, ptr::null_mut());
+            let modal = window(name, MODAL_STYLE, owner);
+            let none: HFONT = ptr::null_mut();
+            let edit = make_edit(modal, "", 0, 0, 80, 24, ID_EDIT, multiline, none, 96);
+            let button = make_owner_button(modal, "Hủy", 0, 40, 80, 24, ID_BUTTON, none, 96);
+            assert!([bystander, owner, modal, edit, button].iter().all(|hwnd| !hwnd.is_null()));
+            let target = if focus == ID_EDIT { edit } else { button };
+            unsafe { PostMessageW(target, WM_KEYDOWN, key as WPARAM, 0) };
+            run_modal_loop_with_focus(owner, modal, target);
+            let closed = Closed {
+                owner_is_active: unsafe { GetActiveWindow() } == owner,
+                owner_is_enabled: unsafe { IsWindowEnabled(owner) } != 0,
+                clicks: CLICKS.take(),
+            };
+            unsafe {
+                DestroyWindow(owner);
+                DestroyWindow(bystander);
+            }
+            closed
+        })
+    }
+
+    #[test]
+    fn escape_closes_a_dialog_and_gives_the_owner_the_focus_back() {
+        for (name, multiline, focus) in [
+            ("MSKeyTestEscEdit", false, ID_EDIT),
+            ("MSKeyTestEscMultiline", true, ID_EDIT),
+            ("MSKeyTestEscButton", false, ID_BUTTON),
+        ] {
+            let closed = close_modal_with_key(name, multiline, focus, VK_ESCAPE);
+            assert!(closed.owner_is_enabled, "{name}");
+            assert!(closed.owner_is_active, "{name}");
+            assert!(closed.clicks.is_empty(), "{name} {:?}", closed.clicks);
+        }
+    }
+
+    #[test]
+    fn enter_presses_the_focused_button_and_otherwise_the_default_one() {
+        let on_button = close_modal_with_key("MSKeyTestEnterButton", false, ID_BUTTON, VK_RETURN);
+        assert_eq!(on_button.clicks, [ID_BUTTON]);
+        let in_edit = close_modal_with_key("MSKeyTestEnterEdit", false, ID_EDIT, VK_RETURN);
+        assert_eq!(in_edit.clicks, [IDOK as usize]);
+    }
+
+    #[test]
+    fn a_second_dialog_is_refused_while_the_owner_is_blocked() {
+        on_hidden_desktop("MSKeyTestBlockedOwner", || {
+            let owner = window("STATIC", WS_OVERLAPPEDWINDOW, ptr::null_mut());
+            assert!(!show_open_modal(owner));
+            assert!(!show_open_modal(ptr::null_mut()));
+            unsafe { EnableWindow(owner, 0) };
+            assert!(show_open_modal(owner));
+            assert!(create_modal_window(owner, "STATIC", "", 100, 100).is_null());
+            unsafe { DestroyWindow(owner) };
+        });
+    }
+
+    #[test]
+    fn minimising_the_owner_keeps_it_blocked_until_the_dialog_closes() {
+        const NAME: &str = "MSKeyTestMinimisedOwner";
+        let (seen, enabled, active) = on_hidden_desktop(NAME, || {
+            register_tool_class(NAME, recording_proc);
+            let bystander = window(NAME, WS_OVERLAPPEDWINDOW | WS_VISIBLE, ptr::null_mut());
+            let owner = window(NAME, WS_OVERLAPPEDWINDOW | WS_VISIBLE, ptr::null_mut());
+            let modal = window(NAME, MODAL_STYLE, owner);
+            assert!([bystander, owner, modal].iter().all(|hwnd| !hwnd.is_null()));
+            unsafe { PostMessageW(modal, WM_MINIMISE_OWNER, 0, 0) };
+            run_modal_loop(owner, modal);
+            let enabled = unsafe { IsWindowEnabled(owner) } != 0;
+            let active = unsafe { GetActiveWindow() } == owner;
+            unsafe {
+                DestroyWindow(owner);
+                DestroyWindow(bystander);
+            }
+            (MINIMISED.take(), enabled, active)
+        });
+        let blocked = |modal_is_visible| Snapshot { modal_is_visible, owner_is_blocked: true };
+        assert_eq!(seen, [blocked(false), blocked(true), blocked(false), blocked(true)]);
+        assert!(enabled);
+        assert!(active);
+    }
+
+    #[test]
+    fn dialogs_open_over_their_owner_and_stay_on_its_screen() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let left_screen = rect(-1920, 0, 0, 1040);
+        assert_eq!(centered_origin(&rect(-1500, 200, -900, 800), &left_screen, 400, 300), (-1400, 350));
+        assert_eq!(centered_origin(&rect(-1900, 900, -1700, 1000), &left_screen, 400, 300), (-1920, 740));
+        assert_eq!(centered_origin(&left_screen, &left_screen, 400, 300), (-1160, 370));
+        assert_eq!(centered_origin(&left_screen, &left_screen, 3000, 1200), (-1920, 0));
+    }
+
+    #[test]
+    fn a_double_click_is_not_a_second_click() {
+        const BN_DOUBLECLICKED: usize = 5;
+        assert_eq!(clicked_id(6106), Some(6106));
+        assert_eq!(clicked_id(6106 | (BN_DOUBLECLICKED << 16)), None);
+    }
+
+    #[test]
+    fn every_accepted_function_key_has_a_name() {
+        let combo = |key_code| HotkeyCombo { ctrl: false, alt: false, shift: false, win_cmd: false, key_code };
+        assert_eq!(format_hotkey(combo(0x70)), "F1");
+        assert_eq!(format_hotkey(combo(0x87)), "F24");
     }
 }

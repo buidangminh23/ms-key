@@ -1,12 +1,11 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use mskey_core::Config;
-use windows_sys::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{FILETIME, GlobalFree, HANDLE, HWND, SYSTEMTIME};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
@@ -14,24 +13,101 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RegCloseKey,
+    RegNotifyChangeKeyValue, RegOpenKeyExW,
+};
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows_sys::Win32::System::Time::SystemTimeToFileTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
-    OFN_OVERWRITEPROMPT, OPENFILENAMEW,
+    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowLongW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
+    GetWindowLongW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_NORMAL, SendMessageTimeoutW,
+    WM_NULL,
 };
 
-use crate::platform::to_wide;
+use crate::platform::{from_wide_slice, to_wide};
 
 pub type ClipboardSnapshot = Vec<(u32, Vec<u8>)>;
 
-static CLIP_SNAPSHOT: Mutex<Option<ClipboardSnapshot>> = Mutex::new(None);
-static CLIP_GEN: AtomicU64 = AtomicU64::new(0);
+const CF_UNICODETEXT: u32 = 13;
+const PASTE_SETTLE: Duration = Duration::from_millis(250);
+const PASTE_GRACE: Duration = Duration::from_millis(100);
+const PASTE_TARGET_TIMEOUT_MS: u32 = 5000;
+const RESTORE_WINDOW: Duration = Duration::from_secs(3);
+const RESTORE_PAUSE: Duration = Duration::from_millis(15);
+
+struct BorrowedClipboard {
+    owner_items: ClipboardSnapshot,
+    text: String,
+    sequence: u32,
+}
+
+struct ClipboardLoan {
+    current: Option<BorrowedClipboard>,
+    generation: u64,
+}
+
+static CLIPBOARD_LOAN: Mutex<ClipboardLoan> =
+    Mutex::new(ClipboardLoan { current: None, generation: 0 });
+
+const CLIPBOARD_ATTEMPTS: u32 = 4;
+const CLIPBOARD_PAUSE: Duration = Duration::from_millis(3);
+
+fn clipboard_loan(attempts: u32) -> Option<MutexGuard<'static, ClipboardLoan>> {
+    for attempt in 1..=attempts {
+        match CLIPBOARD_LOAN.try_lock() {
+            Ok(loan) => return Some(loan),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if attempt < attempts => std::thread::sleep(CLIPBOARD_PAUSE),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+    None
+}
+
+struct ClipboardSession {
+    loan: MutexGuard<'static, ClipboardLoan>,
+}
+
+impl ClipboardSession {
+    fn open(attempts: u32) -> Option<Self> {
+        let loan = clipboard_loan(attempts)?;
+        for attempt in 1..=attempts {
+            if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+                return Some(Self { loan });
+            }
+            if attempt < attempts {
+                std::thread::sleep(CLIPBOARD_PAUSE);
+            }
+        }
+        None
+    }
+
+    fn close(self) -> MutexGuard<'static, ClipboardLoan> {
+        unsafe {
+            CloseClipboard();
+        }
+        let session = std::mem::ManuallyDrop::new(self);
+        unsafe { ptr::read(&session.loan) }
+    }
+}
+
+impl Drop for ClipboardSession {
+    fn drop(&mut self) {
+        unsafe {
+            CloseClipboard();
+        }
+    }
+}
+
+fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
 
 fn ft_to_i64(ft: FILETIME) -> i64 {
     (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
@@ -54,14 +130,66 @@ pub fn local_utc_offset_secs() -> i64 {
     0
 }
 
+fn wait_for_key_change(key: HKEY) -> bool {
+    unsafe {
+        RegNotifyChangeKeyValue(key, 0, REG_NOTIFY_CHANGE_LAST_SET, ptr::null_mut(), 0) == 0
+    }
+}
+
+pub fn watch_time_zone() {
+    let watcher = std::thread::Builder::new()
+        .name("mskey-time-zone".into())
+        .spawn(|| {
+            let path = to_wide("SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation");
+            let mut key: HKEY = ptr::null_mut();
+            let opened =
+                unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_NOTIFY, &mut key) };
+            if opened != 0 {
+                crate::crash::log_error(&format!("cannot watch the time zone: error {opened}"));
+                return;
+            }
+            while wait_for_key_change(key) {
+                std::thread::sleep(Duration::from_secs(1));
+                let offset = local_utc_offset_secs();
+                crate::state::with_state(|st| st.engine.set_clock_offset_secs(offset));
+            }
+            unsafe {
+                RegCloseKey(key);
+            }
+        });
+    if let Err(err) = watcher {
+        crate::crash::log_error(&format!("cannot watch the time zone: {err}"));
+    }
+}
+
 pub fn export_config_json(cfg: &Config, path: &Path) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let json = cfg.to_json_pretty().map_err(|e| e.to_string())?;
     std::fs::write(path, json).map_err(|e| e.to_string())
 }
 
 pub fn import_config_json(path: &Path) -> Result<Config, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Config::load_json(&String::from_utf8_lossy(&bytes))
+        .map(|(config, _)| config)
+        .ok_or_else(|| "Tệp này không phải cấu hình MS Key.".to_string())
+}
+
+struct WorkingDirGuard(Option<PathBuf>);
+
+impl WorkingDirGuard {
+    fn keep() -> Self {
+        Self(std::env::current_dir().ok())
+    }
+}
+
+impl Drop for WorkingDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take()
+            && let Err(err) = std::env::set_current_dir(&dir)
+        {
+            crate::crash::log_error(&format!("cannot return to {}: {err}", dir.display()));
+        }
+    }
 }
 
 fn run_file_dialog(
@@ -87,7 +215,8 @@ fn run_file_dialog(
     ofn.lpstrFile = file_buf.as_mut_ptr();
     ofn.nMaxFile = file_buf.len() as u32;
     ofn.lpstrDefExt = ext_w.as_ptr();
-    ofn.Flags = flags;
+    ofn.Flags = flags | OFN_NOCHANGEDIR;
+    let _working_dir = WorkingDirGuard::keep();
     let ok = unsafe {
         if save {
             GetSaveFileNameW(&mut ofn)
@@ -126,16 +255,6 @@ pub fn make_win_filter(pairs: &[(&str, &str)]) -> Vec<u16> {
     }
     out.push(0);
     out
-}
-
-fn open_clipboard_retry() -> bool {
-    for _ in 0..4 {
-        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(3));
-    }
-    false
 }
 
 fn is_safe_clipboard_format(fmt: u32) -> bool {
@@ -187,159 +306,231 @@ fn snapshot_current_clipboard_locked(limit: usize, all_or_nothing: bool) -> Opti
     Some(saved)
 }
 
-fn write_unicode_clipboard_locked(text: &str) -> bool {
-    let mut w = to_wide(text);
-    let bytes = w.len() * 2;
+fn put_on_open_clipboard(format: u32, bytes: &[u8]) -> bool {
     unsafe {
-        if EmptyClipboard() == 0 {
-            return false;
-        }
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
         if hmem.is_null() {
             return false;
         }
-        let dst = GlobalLock(hmem) as *mut u16;
+        let dst = GlobalLock(hmem) as *mut u8;
         if dst.is_null() {
+            GlobalFree(hmem);
             return false;
         }
-        ptr::copy_nonoverlapping(w.as_mut_ptr(), dst, w.len());
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
         GlobalUnlock(hmem);
-        !SetClipboardData(13, hmem).is_null()
+        let accepted: HANDLE = SetClipboardData(format, hmem);
+        if accepted.is_null() {
+            GlobalFree(hmem);
+        }
+        !accepted.is_null()
     }
+}
+
+fn write_unicode_clipboard_locked(text: &str) -> bool {
+    let bytes: Vec<u8> = to_wide(text).iter().flat_map(|unit| unit.to_ne_bytes()).collect();
+    unsafe { EmptyClipboard() != 0 && put_on_open_clipboard(CF_UNICODETEXT, &bytes) }
+}
+
+fn write_snapshot_locked(items: &ClipboardSnapshot) {
+    if unsafe { EmptyClipboard() } != 0 {
+        for (format, bytes) in items {
+            put_on_open_clipboard(*format, bytes);
+        }
+    }
+}
+
+fn try_restore(items: &ClipboardSnapshot) -> bool {
+    let Some(_session) = ClipboardSession::open(1) else {
+        return false;
+    };
+    write_snapshot_locked(items);
+    true
 }
 
 pub fn restore_clipboard_now(items: ClipboardSnapshot) {
-    if !open_clipboard_retry() {
+    if try_restore(&items) {
         return;
     }
-    unsafe {
-        if EmptyClipboard() != 0 {
-            for (fmt, bytes) in items {
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-                if hmem.is_null() {
-                    continue;
+    let sequence = clipboard_sequence();
+    let worker = std::thread::Builder::new()
+        .name("mskey-clipboard-restore".into())
+        .spawn(move || {
+            let until = Instant::now() + RESTORE_WINDOW;
+            while clipboard_sequence() == sequence {
+                if try_restore(&items) {
+                    return;
                 }
-                let dst = GlobalLock(hmem) as *mut u8;
-                if !dst.is_null() {
-                    ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-                    GlobalUnlock(hmem);
-                    let _ = SetClipboardData(fmt, hmem);
+                if Instant::now() >= until {
+                    crate::crash::log_error("the clipboard stayed locked, its content was not restored");
+                    return;
                 }
+                std::thread::sleep(RESTORE_PAUSE);
             }
-        }
-        CloseClipboard();
+        });
+    if let Err(err) = worker {
+        crate::crash::log_error(&format!("cannot restore the clipboard: {err}"));
     }
+}
+
+impl ClipboardLoan {
+    fn owner_items(&self) -> Option<&ClipboardSnapshot> {
+        self.current
+            .as_ref()
+            .filter(|borrowed| borrowed.sequence == clipboard_sequence())
+            .map(|borrowed| &borrowed.owner_items)
+    }
+}
+
+fn snapshot_text(items: &ClipboardSnapshot) -> Option<String> {
+    let (_, bytes) = items.iter().find(|(format, _)| *format == CF_UNICODETEXT)?;
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_ne_bytes(*pair)).collect();
+    Some(from_wide_slice(&units))
 }
 
 pub fn backup_clipboard() -> Option<ClipboardSnapshot> {
-    if !open_clipboard_retry() {
-        return None;
+    if let Some(items) = clipboard_loan(CLIPBOARD_ATTEMPTS)?.owner_items() {
+        return Some(items.clone());
     }
-    let snap = snapshot_current_clipboard_locked(CLIPBOARD_BACKUP_LIMIT, false);
-    unsafe {
-        CloseClipboard();
-    }
-    snap
+    let _session = ClipboardSession::open(CLIPBOARD_ATTEMPTS)?;
+    snapshot_current_clipboard_locked(CLIPBOARD_BACKUP_LIMIT, false)
 }
 
 pub fn clear_clipboard() -> bool {
-    if !open_clipboard_retry() {
-        return false;
-    }
-    let ok = unsafe { EmptyClipboard() != 0 };
+    ClipboardSession::open(CLIPBOARD_ATTEMPTS)
+        .is_some_and(|_session| unsafe { EmptyClipboard() } != 0)
+}
+
+fn read_text_locked() -> Option<String> {
     unsafe {
-        CloseClipboard();
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if h.is_null() {
+            return None;
+        }
+        let units = GlobalSize(h) / 2;
+        let text = GlobalLock(h) as *const u16;
+        if text.is_null() {
+            return None;
+        }
+        let out = (units > 0).then(|| from_wide_slice(std::slice::from_raw_parts(text, units)));
+        GlobalUnlock(h);
+        out
     }
-    ok
 }
 
 pub fn read_clipboard_text() -> Option<String> {
-    if !open_clipboard_retry() {
-        return None;
+    if let Some(items) = clipboard_loan(CLIPBOARD_ATTEMPTS)?.owner_items() {
+        return snapshot_text(items);
     }
-    let out = unsafe {
-        let h = GetClipboardData(13);
-        if h.is_null() {
-            None
-        } else {
-            let max_u16 = GlobalSize(h) / 2;
-            let ptr_w = GlobalLock(h) as *const u16;
-            let res = if ptr_w.is_null() || max_u16 == 0 {
-                None
-            } else {
-                let slice = std::slice::from_raw_parts(ptr_w, max_u16);
-                let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                Some(String::from_utf16_lossy(&slice[..len]))
-            };
-            if !ptr_w.is_null() {
-                GlobalUnlock(h);
-            }
-            res
-        }
-    };
-    unsafe {
-        CloseClipboard();
-    }
-    out
+    let _session = ClipboardSession::open(CLIPBOARD_ATTEMPTS)?;
+    read_text_locked()
 }
 
 pub fn write_clipboard_text(text: &str) -> bool {
-    if !open_clipboard_retry() {
-        return false;
-    }
-    let ok = write_unicode_clipboard_locked(text);
-    unsafe {
-        CloseClipboard();
-    }
-    ok
+    ClipboardSession::open(CLIPBOARD_ATTEMPTS)
+        .is_some_and(|_session| write_unicode_clipboard_locked(text))
 }
 
-fn restore_clipboard_snapshot(expected_gen: u64, seq_after_write: u32) {
-    if CLIP_GEN.load(Ordering::SeqCst) != expected_gen {
-        return;
-    }
-    if unsafe { GetClipboardSequenceNumber() } != seq_after_write {
-        if let Ok(mut slot) = CLIP_SNAPSHOT.lock() {
-            *slot = None;
-        }
-        return;
-    }
-    let saved = CLIP_SNAPSHOT.lock().ok().and_then(|mut s| s.take());
-    let Some(items) = saved else {
-        return;
+enum LoanStep {
+    Done,
+    ClipboardBusy,
+}
+
+fn return_clipboard(generation: u64) -> LoanStep {
+    let Some(mut loan) = clipboard_loan(1) else {
+        return LoanStep::ClipboardBusy;
     };
-    restore_clipboard_now(items);
+    if loan.generation != generation {
+        return LoanStep::Done;
+    }
+    if loan.owner_items().is_none() {
+        loan.current = None;
+        return LoanStep::Done;
+    }
+    drop(loan);
+    let Some(mut session) = ClipboardSession::open(1) else {
+        return LoanStep::ClipboardBusy;
+    };
+    if session.loan.generation != generation {
+        return LoanStep::Done;
+    }
+    let still_ours = session.loan.owner_items().is_some();
+    if let Some(borrowed) = session.loan.current.take()
+        && still_ours
+        && read_text_locked().as_deref() == Some(borrowed.text.as_str())
+    {
+        write_snapshot_locked(&borrowed.owner_items);
+    }
+    LoanStep::Done
+}
+
+fn wait_until_target_reads_input(target: usize) {
+    if target == 0 {
+        return;
+    }
+    let mut reply = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            target as HWND,
+            WM_NULL,
+            0,
+            0,
+            SMTO_NORMAL,
+            PASTE_TARGET_TIMEOUT_MS,
+            &mut reply,
+        );
+    }
+}
+
+fn return_clipboard_after_paste(generation: u64, target: usize) {
+    std::thread::sleep(PASTE_SETTLE);
+    wait_until_target_reads_input(target);
+    std::thread::sleep(PASTE_GRACE);
+    let until = Instant::now() + RESTORE_WINDOW;
+    while matches!(return_clipboard(generation), LoanStep::ClipboardBusy) {
+        if Instant::now() >= until {
+            crate::crash::log_error("the clipboard stayed locked after a paste, its content was not restored");
+            return;
+        }
+        std::thread::sleep(RESTORE_PAUSE);
+    }
+}
+
+fn lend_clipboard_to(text: &str) -> Option<u64> {
+    let mut session = ClipboardSession::open(CLIPBOARD_ATTEMPTS)?;
+    let still_lent = session.loan.owner_items().is_some();
+    let owner_items = match session.loan.current.take() {
+        Some(borrowed) if still_lent => borrowed.owner_items,
+        _ => snapshot_current_clipboard_locked(CLIPBOARD_PASTE_SNAPSHOT_LIMIT, true)?,
+    };
+    if !write_unicode_clipboard_locked(text) {
+        write_snapshot_locked(&owner_items);
+        return None;
+    }
+    let mut loan = session.close();
+    loan.generation += 1;
+    loan.current = Some(BorrowedClipboard {
+        owner_items,
+        text: text.to_string(),
+        sequence: clipboard_sequence(),
+    });
+    Some(loan.generation)
 }
 
 pub fn write_clipboard_for_paste_with_restore(text: &str) -> bool {
-    if !open_clipboard_retry() {
+    let Some(generation) = lend_clipboard_to(text) else {
+        return false;
+    };
+    let target = unsafe { GetForegroundWindow() } as usize;
+    let worker = std::thread::Builder::new()
+        .name("mskey-clipboard-return".into())
+        .spawn(move || return_clipboard_after_paste(generation, target));
+    if let Err(err) = worker {
+        crate::crash::log_error(&format!("cannot restore the clipboard: {err}"));
+        return_clipboard(generation);
         return false;
     }
-    if let Ok(mut slot) = CLIP_SNAPSHOT.lock()
-        && slot.is_none()
-    {
-        let Some(snapshot) = snapshot_current_clipboard_locked(CLIPBOARD_PASTE_SNAPSHOT_LIMIT, true)
-        else {
-            unsafe {
-                CloseClipboard();
-            }
-            return false;
-        };
-        *slot = Some(snapshot);
-    }
-    let ok = write_unicode_clipboard_locked(text);
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    unsafe {
-        CloseClipboard();
-    }
-    if ok {
-        let next_gen = CLIP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(85));
-            restore_clipboard_snapshot(next_gen, seq);
-        });
-    }
-    ok
+    true
 }
 
 pub fn focused_control() -> HWND {
@@ -477,4 +668,194 @@ pub fn take_fresh_ctrl_space_press() -> bool {
         t.ctrl_space_held = true;
         fresh
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_DWORD, REG_OPTION_VOLATILE, RegCreateKeyExW,
+        RegDeleteKeyW, RegSetValueExW,
+    };
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
+    };
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+    const CLIPBOARD_CHILD: &str = "MSKEY_TEST_PRIVATE_CLIPBOARD";
+    const FULL_ACCESS: u32 = 0x1000_0000;
+
+    fn enter_private_clipboard() {
+        unsafe {
+            let station = CreateWindowStationW(ptr::null(), 0, FULL_ACCESS, ptr::null());
+            assert!(!station.is_null());
+            assert_ne!(SetProcessWindowStation(station), 0);
+            let name = to_wide("mskey-test");
+            let desktop =
+                CreateDesktopW(name.as_ptr(), ptr::null(), ptr::null(), 0, FULL_ACCESS, ptr::null());
+            assert!(!desktop.is_null());
+            assert_ne!(SetThreadDesktop(desktop), 0);
+        }
+    }
+
+    fn clipboard_text_on_screen() -> Option<String> {
+        let _session = ClipboardSession::open(50).unwrap();
+        read_text_locked()
+    }
+
+    fn put_raw_text(units: &[u16]) {
+        let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
+        let _session = ClipboardSession::open(50).unwrap();
+        assert_ne!(unsafe { EmptyClipboard() }, 0);
+        assert!(put_on_open_clipboard(CF_UNICODETEXT, &bytes));
+    }
+
+    fn exercise_private_clipboard() {
+        enter_private_clipboard();
+        assert!(write_clipboard_text("đoạn văn"));
+
+        assert!(write_clipboard_for_paste_with_restore("ê"));
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("ê"));
+        assert_eq!(read_clipboard_text().as_deref(), Some("đoạn văn"));
+        assert!(write_clipboard_for_paste_with_restore("ế"));
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("ế"));
+        std::thread::sleep(PASTE_SETTLE / 2);
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("ế"));
+        std::thread::sleep(PASTE_SETTLE + PASTE_GRACE * 4);
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("đoạn văn"));
+
+        assert!(write_clipboard_for_paste_with_restore("á"));
+        put_raw_text(&to_wide("mới chép"));
+        assert_eq!(read_clipboard_text().as_deref(), Some("mới chép"));
+        let generation = lend_clipboard_to("à").unwrap();
+        assert!(matches!(return_clipboard(generation), LoanStep::Done));
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("mới chép"));
+
+        let generation = lend_clipboard_to("ạ").unwrap();
+        let (opened, wait_opened) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let class = to_wide("STATIC");
+            unsafe {
+                let window = CreateWindowExW(
+                    0, class.as_ptr(), ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE,
+                    ptr::null_mut(), ptr::null_mut(), ptr::null(),
+                );
+                assert!(!window.is_null());
+                assert_ne!(OpenClipboard(window), 0);
+                opened.send(()).unwrap();
+                wait_release.recv().unwrap();
+                CloseClipboard();
+                DestroyWindow(window);
+            }
+        });
+        wait_opened.recv().unwrap();
+        assert!(matches!(return_clipboard(generation), LoanStep::ClipboardBusy));
+        assert_eq!(read_clipboard_text().as_deref(), Some("mới chép"));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(matches!(return_clipboard(generation), LoanStep::Done));
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("mới chép"));
+
+        let generation = lend_clipboard_to("ã").unwrap();
+        let busy = clipboard_loan(1).unwrap();
+        assert!(read_clipboard_text().is_none());
+        assert!(lend_clipboard_to("ả").is_none());
+        drop(busy);
+        assert!(matches!(return_clipboard(generation), LoanStep::Done));
+        assert_eq!(clipboard_text_on_screen().as_deref(), Some("mới chép"));
+
+        put_raw_text(&[0x0061; 64]);
+        let text = read_clipboard_text().unwrap();
+        assert!(text.len() < 4096 && text.starts_with(&"a".repeat(63)), "{}", text.len());
+    }
+
+    #[test]
+    fn a_paste_through_the_clipboard_gives_the_copied_content_back() {
+        if std::env::var_os(CLIPBOARD_CHILD).is_some() {
+            exercise_private_clipboard();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform_extra::tests::a_paste_through_the_clipboard_gives_the_copied_content_back",
+                "--nocapture",
+            ])
+            .env(CLIPBOARD_CHILD, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    #[test]
+    fn a_registry_change_wakes_the_time_zone_watcher() {
+        let path = to_wide(&format!("Software\\MSKeyTest-{}", std::process::id()));
+        let mut key: HKEY = ptr::null_mut();
+        let created = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS,
+                ptr::null(),
+                &mut key,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(created, 0);
+        let watched = key as usize;
+        let (done, woke) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(wait_for_key_change(watched as HKEY)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(woke.try_recv().is_err());
+        let name = to_wide("Bias");
+        unsafe {
+            RegSetValueExW(key, name.as_ptr(), 0, REG_DWORD, [1u8, 0, 0, 0].as_ptr(), 4);
+        }
+        let signalled = woke.recv_timeout(Duration::from_secs(5));
+        unsafe {
+            RegDeleteKeyW(HKEY_CURRENT_USER, path.as_ptr());
+            RegCloseKey(key);
+        }
+        assert_eq!(signalled, Ok(true));
+    }
+
+    #[test]
+    fn json_import_uses_the_tolerant_loader_and_migrates() {
+        let path = std::env::temp_dir().join(format!("mskey-import-{}.json", std::process::id()));
+        let old = "\u{FEFF}{\"show_switch_osd\":true,\"input_method\":\"FutureMethod\",\
+            \"macros\":[{\"shortcut\":\"vn\",\"expansion\":\"Việt Nam\"}]}";
+        std::fs::write(&path, old).unwrap();
+        let imported = import_config_json(&path);
+        std::fs::write(&path, "not json").unwrap();
+        let rejected = import_config_json(&path);
+        std::fs::remove_file(&path).unwrap();
+        let imported = imported.unwrap();
+        assert!(!imported.show_switch_osd);
+        assert_eq!(imported.config_version, Config::default().config_version);
+        assert_eq!(imported.macros.len(), 1);
+        assert_eq!(rejected.unwrap_err(), "Tệp này không phải cấu hình MS Key.");
+        assert!(import_config_json(&path).is_err());
+    }
+
+    #[test]
+    fn a_click_while_shift_is_held_is_not_a_shift_tap() {
+        let shift = |down: bool| update_shift_tap_state(0xA0, down, !down, false, false, false);
+        let click = || update_shift_tap_state(0x01, true, false, false, false, false);
+        for _ in 0..3 {
+            assert!(!shift(true));
+            assert!(!click());
+            assert!(!shift(false));
+        }
+        assert!(!shift(true));
+        assert!(!shift(false));
+        assert!(!shift(true));
+        assert!(shift(false));
+    }
 }

@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mskey_core::Config;
 
@@ -84,7 +86,19 @@ pub fn file_mtime_nanos(path: &Path) -> u128 {
 }
 
 pub fn load_config_at(primary: &Path) -> Config {
-    let primary_cfg = read_config_or_set_aside(primary);
+    load_with_sync(primary, read_config_or_set_aside(primary))
+}
+
+pub fn load_readable_config_at(primary: &Path) -> Option<Config> {
+    let local = read_config_or_set_aside(primary)?;
+    Some(load_with_sync(primary, Some(local)))
+}
+
+pub fn load_readable_config() -> Option<Config> {
+    load_readable_config_at(&config_file_path())
+}
+
+fn load_with_sync(primary: &Path, primary_cfg: Option<Config>) -> Config {
     let mut cfg = primary_cfg.clone().unwrap_or_default();
     if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
         && sync_path != primary
@@ -95,7 +109,7 @@ pub fn load_config_at(primary: &Path) -> Config {
         if primary_cfg.is_none() || sync_mtime > primary_mtime {
             synced.sync_config_path = cfg.sync_config_path.clone();
             if let Ok(json) = synced.to_json_pretty() {
-                let _ = write_atomic(primary, &json);
+                report_write(primary, write_atomic(primary, &json, false));
             }
             cfg = synced;
         }
@@ -107,24 +121,55 @@ pub fn load_config() -> Config {
     load_config_at(&config_file_path())
 }
 
-fn write_atomic(path: &Path, body: &str) -> Result<(), String> {
+fn create_staged_file(path: &Path, owner_only: bool) -> io::Result<(PathBuf, fs::File)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let mut staged = path.as_os_str().to_owned();
+        staged.push(format!(".{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let staged = PathBuf::from(staged);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if owner_only {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = owner_only;
+        match options.open(&staged) {
+            Ok(file) => return Ok((staged, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn write_atomic(path: &Path, body: &str, owner_only: bool) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent)?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+    let (staged, mut file) = create_staged_file(path, owner_only)?;
+    let written = file.write_all(body.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let replaced = written.and_then(|()| fs::rename(&staged, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    replaced
+}
+
+fn report_write(path: &Path, result: io::Result<()>) {
+    if let Err(err) = result {
+        eprintln!("mskey-linux: cannot write {}: {err}", path.display());
+    }
 }
 
 pub fn save_config_at(primary: &Path, cfg: &Config) {
     if let Ok(json) = cfg.to_json_pretty() {
         let previous_local = fs::read_to_string(primary).ok();
-        let _ = write_atomic(primary, &json);
+        report_write(primary, write_atomic(primary, &json, false));
         if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
             && sync_path != primary
         {
@@ -134,7 +179,7 @@ pub fn save_config_at(primary: &Path, cfg: &Config) {
                 Err(_) => return,
             };
             if let Some(update) = cfg.sync_file_update(previous_local.as_deref(), shared.as_deref()) {
-                let _ = write_atomic(&sync_path, &update);
+                report_write(&sync_path, write_atomic(&sync_path, &update, false));
             }
         }
     }
@@ -142,6 +187,26 @@ pub fn save_config_at(primary: &Path, cfg: &Config) {
 
 pub fn save_config(cfg: &Config) {
     save_config_at(&config_file_path(), cfg);
+}
+
+pub fn save_change_at(
+    primary: &Path,
+    seen_mtime: u128,
+    in_memory: &Config,
+    change: impl Fn(&mut Config),
+) -> Config {
+    let mut next = if effective_mtime_at(primary, in_memory) == seen_mtime {
+        in_memory.clone()
+    } else {
+        load_readable_config_at(primary).unwrap_or_else(|| in_memory.clone())
+    };
+    change(&mut next);
+    save_config_at(primary, &next);
+    next
+}
+
+pub fn save_change(seen_mtime: u128, in_memory: &Config, change: impl Fn(&mut Config)) -> Config {
+    save_change_at(&config_file_path(), seen_mtime, in_memory, change)
 }
 
 pub fn last_esc_word_file_path() -> PathBuf {
@@ -152,7 +217,8 @@ pub fn save_last_esc_word(word: Option<&str>) {
     if let Some(w) = word {
         let trimmed = w.trim();
         if !trimmed.is_empty() {
-            let _ = write_atomic(&last_esc_word_file_path(), trimmed);
+            let path = last_esc_word_file_path();
+            report_write(&path, write_atomic(&path, trimmed, true));
         }
     }
 }
@@ -210,8 +276,11 @@ pub fn config_mtime_nanos() -> u128 {
 }
 
 pub fn effective_config_mtime_nanos(cfg: &Config) -> u128 {
-    let primary = config_file_path();
-    let mut best = file_mtime_nanos(&primary);
+    effective_mtime_at(&config_file_path(), cfg)
+}
+
+pub fn effective_mtime_at(primary: &Path, cfg: &Config) -> u128 {
+    let mut best = file_mtime_nanos(primary);
     if let Some(sync_path) = resolve_sync_config_path(&cfg.sync_config_path)
         && sync_path != primary
     {
@@ -278,8 +347,19 @@ pub fn sync_linux_autostart_at(file: &Path, enable: bool, exe: &str) {
     let _ = fs::write(file, body);
 }
 
+pub fn strip_deleted_marker(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|raw| raw.strip_suffix(" (deleted)")) {
+        Some(clean) if !clean.is_empty() => PathBuf::from(clean),
+        _ => path,
+    }
+}
+
+pub fn current_exe_path() -> Option<PathBuf> {
+    env::current_exe().ok().map(strip_deleted_marker)
+}
+
 pub fn sync_linux_autostart(enable: bool) {
-    let current = env::current_exe().ok();
+    let current = current_exe_path();
     let installed: Vec<&Path> = INSTALLED_EXE_CANDIDATES.iter().map(Path::new).collect();
     let exe = preferred_autostart_exe(current.as_deref(), &installed);
     sync_linux_autostart_at(&autostart_file_path(), enable, &exe);

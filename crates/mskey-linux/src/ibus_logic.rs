@@ -1,18 +1,24 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use mskey_core::trace::{self, HIDDEN_KEY};
-use mskey_core::{Config, Engine, EngineAction, Mechanism, trace_event};
+use mskey_core::converter::encode_char_for_charset;
+use mskey_core::{
+    CaseTransform, Config, ConvertEncoding, Engine, EngineAction, HoldEnglishKey, Mechanism,
+    convert_with_encoding, detect_convert_encoding, trace_event,
+};
 
 use crate::config_store::local_utc_offset_secs;
 use crate::ibus_trace::{
-    IBUS_FORWARD_MASK, KeyChar, Mods, OpsLine, Word, has_output, is_secure_purpose,
+    IBUS_FORWARD_MASK, IBUS_INPUT_PURPOSE_URL, KeyChar, Mods, OpsLine, Word, has_output,
+    is_secure_purpose,
 };
 use crate::keyval::{
-    HotkeySignal, HotkeyTracker, IBUS_CONTROL_MASK, IBUS_MOD1_MASK, IBUS_MOD4_MASK,
-    IBUS_RELEASE_MASK, KEY_BACKSPACE, KEY_ESCAPE, KEY_KP_ENTER, KEY_KP_TAB, KEY_LEFT,
-    KEY_RETURN, KEY_RIGHT, KEY_TAB, hold_english_keyval, is_modifier_keyval,
-    is_navigation_keyval, keyval_to_char,
+    HotkeySignal, HotkeyTracker, IBUS_CONTROL_MASK, IBUS_LOCK_MASK, IBUS_MOD1_MASK,
+    IBUS_MOD4_MASK, IBUS_RELEASE_MASK, IBUS_SHIFT_MASK, KEY_BACKSPACE, KEY_CAPS_LOCK,
+    KEY_CONTROL_L, KEY_CONTROL_R, KEY_ESCAPE, KEY_INSERT, KEY_KP_ENTER, KEY_KP_TAB, KEY_LEFT,
+    KEY_RETURN, KEY_RIGHT, KEY_SHIFT_L, KEY_SHIFT_R, KEY_TAB, hold_english_keyval,
+    is_modifier_keyval, is_navigation_keyval, keyval_to_char,
 };
 use crate::linux_extra::{is_browser_app, is_terminal_app};
 
@@ -20,7 +26,13 @@ pub const IBUS_CAP_PREEDIT_TEXT: u32 = 1 << 0;
 pub const IBUS_CAP_SURROUNDING_TEXT: u32 = 1 << 5;
 pub const SURROUNDING_SETTLE: Duration = Duration::from_millis(600);
 pub const RESET_ECHO: Duration = Duration::from_millis(250);
+pub const PASTE_ECHO: Duration = Duration::from_millis(1000);
+pub const SELECTION_COPY_LIMIT: Duration = Duration::from_millis(800);
 const RECENT_WORD_LIMIT: usize = 16;
+const EVDEV_BACKSPACE: u32 = 14;
+const EVDEV_LEFT: u32 = 105;
+const EVDEV_RIGHT: u32 = 106;
+const SHORTCUT_MASK: u32 = IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_MOD4_MASK;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IbusOp {
@@ -37,6 +49,127 @@ pub enum IbusOp {
     ShowCaretHud(bool),
     Delay(u32),
     PasteViaClipboard(String, bool),
+    ReleaseCapsLock,
+}
+
+pub fn forwarded_key_events(keyval: u32, keycode: u32, state: u32) -> Vec<(u32, u32, u32)> {
+    let mut events = vec![(keyval, keycode, state)];
+    if matches!(keyval, KEY_BACKSPACE | KEY_LEFT | KEY_RIGHT) {
+        events.push((keyval, keycode, state | IBUS_RELEASE_MASK));
+    }
+    events
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContextState {
+    caps: u32,
+    purpose: u32,
+}
+
+impl Default for ContextState {
+    fn default() -> Self {
+        Self { caps: IBUS_CAP_PREEDIT_TEXT, purpose: 0 }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ContextTable {
+    active: String,
+    contexts: HashMap<String, ContextState>,
+}
+
+impl ContextTable {
+    pub fn active(&self) -> &str {
+        &self.active
+    }
+
+    pub fn activate(&mut self, path: &str, session: &mut IbusSession) {
+        if self.active != path {
+            self.active = path.to_string();
+        }
+        let state = self.contexts.get(path).copied().unwrap_or_default();
+        session.set_capabilities(state.caps);
+        session.set_content_purpose(state.purpose);
+    }
+
+    pub fn set_capabilities(&mut self, path: &str, caps: u32, session: &mut IbusSession) {
+        self.contexts.entry(path.to_string()).or_default().caps = caps;
+        if self.active == path {
+            session.set_capabilities(caps);
+        }
+    }
+
+    pub fn set_content_purpose(&mut self, path: &str, purpose: u32, session: &mut IbusSession) {
+        self.contexts.entry(path.to_string()).or_default().purpose = purpose;
+        if self.active == path {
+            session.set_content_purpose(purpose);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionCopy {
+    Waiting,
+    Copied(String),
+    NothingCopied,
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectionCopyWatch {
+    before_copy: Option<String>,
+    deadline: Instant,
+}
+
+impl SelectionCopyWatch {
+    pub fn new(before_copy: Option<String>, started: Instant) -> Self {
+        Self { before_copy, deadline: started + SELECTION_COPY_LIMIT }
+    }
+
+    pub fn check(&self, clipboard: Option<String>, now: Instant) -> SelectionCopy {
+        match clipboard {
+            Some(text) if !text.is_empty() && self.before_copy.as_ref() != Some(&text) => {
+                SelectionCopy::Copied(text)
+            }
+            _ if now >= self.deadline => SelectionCopy::NothingCopied,
+            _ => SelectionCopy::Waiting,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionPaste {
+    RestoreOnly,
+    RestoreThenPaste(String),
+    PasteThenRestore(String),
+}
+
+pub fn plan_selection_paste(
+    outcome: &SelectionCopy,
+    target_focused: bool,
+    wayland: bool,
+) -> SelectionPaste {
+    let SelectionCopy::Copied(source) = outcome else {
+        return SelectionPaste::RestoreOnly;
+    };
+    if !target_focused {
+        return SelectionPaste::RestoreOnly;
+    }
+    let from = detect_convert_encoding(source);
+    let converted = convert_with_encoding(source, from, ConvertEncoding::Unicode, CaseTransform::None);
+    if converted == *source {
+        SelectionPaste::RestoreOnly
+    } else if wayland {
+        SelectionPaste::PasteThenRestore(converted)
+    } else {
+        SelectionPaste::RestoreThenPaste(converted)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PasteEcho {
+    shift_insert: bool,
+    presses_left: u32,
+    until: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +199,7 @@ pub struct IbusSession {
     pub content_purpose: u32,
     pub secure_input: bool,
     pub hold_english_active: bool,
+    hold_key_swallowed: bool,
     pub suppress_surrounding_count: u32,
     pub expected_surrounding_tail: Option<String>,
     pub hydrated_surrounding_len: usize,
@@ -73,6 +207,8 @@ pub struct IbusSession {
     pub last_typing_key_at: Option<Instant>,
     pub backspace_echo_until: Option<Instant>,
     pub surrounding_pending: bool,
+    paste_echo: Option<PasteEcho>,
+    word_from_surrounding: bool,
     engine_note: Option<EngineNote>,
 }
 
@@ -94,6 +230,7 @@ impl IbusSession {
             content_purpose: 0,
             secure_input: false,
             hold_english_active: false,
+            hold_key_swallowed: false,
             suppress_surrounding_count: 0,
             expected_surrounding_tail: None,
             hydrated_surrounding_len: 0,
@@ -101,6 +238,8 @@ impl IbusSession {
             last_typing_key_at: None,
             backspace_echo_until: None,
             surrounding_pending: false,
+            paste_echo: None,
+            word_from_surrounding: false,
             engine_note: None,
         }
     }
@@ -118,7 +257,7 @@ impl IbusSession {
     }
 
     pub fn needs_clipboard_for_key(&self, keyval: u32, state: u32) -> bool {
-        if (state & (IBUS_RELEASE_MASK | IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_MOD4_MASK)) != 0 {
+        if self.secure_input || (state & (IBUS_RELEASE_MASK | SHORTCUT_MASK)) != 0 {
             return false;
         }
         let Some(ch) = macro_delimiter_char(keyval) else {
@@ -137,6 +276,14 @@ impl IbusSession {
     }
 
     pub fn set_surrounding_text_at(&mut self, text: String, cursor: u32, anchor: u32) {
+        if self.secure_input {
+            self.surrounding_text.clear();
+            self.surrounding_cursor = 0;
+            self.surrounding_anchor = 0;
+            self.surrounding_pending = false;
+            trace_event!("sur", "text=hidden -> secure");
+            return;
+        }
         let before_cursor: String = text.chars().take(cursor as usize).collect();
         self.surrounding_text = text;
         self.surrounding_cursor = cursor;
@@ -145,7 +292,38 @@ impl IbusSession {
         self.trace_surrounding(&before_cursor, decision);
     }
 
+    fn drop_word_under_selection(&mut self) -> Option<&'static str> {
+        if self.surrounding_anchor == self.surrounding_cursor || !self.preedit.is_empty() {
+            return None;
+        }
+        let start = self.surrounding_anchor.min(self.surrounding_cursor) as usize;
+        let before_selection: String = self.surrounding_text.chars().take(start).collect();
+        let head = trailing_word(&before_selection);
+        let typed_just_now = self.typed_just_now();
+        if !head.is_empty()
+            && !self.word_from_surrounding
+            && self.hydrated_surrounding_len == 0
+            && (head == self.encoded_word()
+                || (typed_just_now && self.recent_words.iter().any(|(word, _)| word == head)))
+        {
+            return Some("completion");
+        }
+        if typed_just_now && self.suppress_surrounding_count > 0 {
+            return None;
+        }
+        self.engine.reset_word();
+        self.word_from_surrounding = false;
+        self.hydrated_surrounding_len = 0;
+        self.surrounding_pending = false;
+        self.suppress_surrounding_count = 0;
+        self.expected_surrounding_tail = None;
+        Some("selection")
+    }
+
     fn apply_surrounding_report(&mut self, before_cursor: &str) -> &'static str {
+        if let Some(decision) = self.drop_word_under_selection() {
+            return decision;
+        }
         if self.suppress_surrounding_count > 0 {
             self.suppress_surrounding_count -= 1;
             if let Some(ref tail) = self.expected_surrounding_tail
@@ -161,7 +339,7 @@ impl IbusSession {
             return if self.preedit.is_empty() { "ignored-reedit-off" } else { "ignored-preedit" };
         }
         let tail = trailing_word(before_cursor);
-        if tail == self.engine.current_word() {
+        if tail == self.encoded_word() {
             self.surrounding_pending = false;
             return "same";
         }
@@ -176,10 +354,6 @@ impl IbusSession {
 
     fn trace_surrounding(&self, before_cursor: &str, decision: &'static str) {
         if !trace::enabled() {
-            return;
-        }
-        if self.secure_input {
-            trace_event!("sur", "text=hidden -> {}", decision);
             return;
         }
         let word = self.engine.current_word();
@@ -199,6 +373,7 @@ impl IbusSession {
         self.surrounding_pending = false;
         self.engine.hydrate_word(before_cursor);
         let word_len = self.engine.current_word().chars().count();
+        self.word_from_surrounding = word_len > 0;
         self.hydrated_surrounding_len = if self.uses_preedit_mode() { word_len } else { 0 };
     }
 
@@ -221,12 +396,16 @@ impl IbusSession {
             trace_event!("sur", "-> pending-dropped why=busy");
             return;
         }
+        if self.drop_word_under_selection().is_some() {
+            trace_event!("sur", "-> pending-dropped why=selection");
+            return;
+        }
         let before_cursor: String = self
             .surrounding_text
             .chars()
             .take(self.surrounding_cursor as usize)
             .collect();
-        if trailing_word(&before_cursor) != self.engine.current_word() {
+        if trailing_word(&before_cursor) != self.encoded_word() {
             self.hydrate_from_surrounding(&before_cursor);
             self.trace_surrounding(&before_cursor, "pending-hydrate");
         } else {
@@ -249,13 +428,30 @@ impl IbusSession {
             .is_some_and(|at| at.elapsed() < SURROUNDING_SETTLE)
     }
 
-    pub fn update_config(&mut self, cfg: Config) {
-        self.engine.update_config(cfg);
+    fn encoded_word(&self) -> String {
+        let charset = self.engine.config().charset;
+        self.engine
+            .current_word()
+            .chars()
+            .map(|ch| encode_char_for_charset(ch, charset))
+            .collect()
     }
 
-    pub fn set_user_vietnamese(&mut self, enabled: bool) {
+    pub fn update_config(&mut self, cfg: Config) {
+        let charset_changed = cfg.charset != self.engine.config().charset;
+        self.engine.update_config(cfg);
+        if charset_changed && !self.preedit.is_empty() {
+            self.preedit = self.encoded_word();
+        }
+    }
+
+    pub fn set_user_vietnamese(&mut self, enabled: bool) -> Vec<IbusOp> {
+        let mut ops = Vec::new();
+        self.flush_preedit(&mut ops);
+        self.hydrated_surrounding_len = 0;
         self.engine.set_vietnamese_enabled(enabled);
-        self.preedit.clear();
+        self.record_self_surrounding_edits(&ops);
+        ops
     }
 
     pub fn set_capabilities(&mut self, caps: u32) {
@@ -268,7 +464,17 @@ impl IbusSession {
         }
         self.content_purpose = purpose;
         self.secure_input = is_secure_purpose(purpose);
+        if self.secure_input {
+            self.release_hold_english();
+            self.surrounding_text.clear();
+        }
         trace_event!("focus", "purpose={} secure={}", purpose, u8::from(self.secure_input));
+    }
+
+    fn release_hold_english(&mut self) {
+        self.engine.set_temporary_english(false);
+        self.hold_english_active = false;
+        self.hold_key_swallowed = false;
     }
 
     fn trace_flushed_ops(&self, ops: &[IbusOp]) {
@@ -294,17 +500,15 @@ impl IbusSession {
         let mut ops = Vec::new();
         self.leave_preedit_to_client();
         self.engine.reset_all();
-        self.engine.set_temporary_english(false);
+        self.release_hold_english();
         self.hotkeys.reset();
-        self.hold_english_active = false;
+        self.paste_echo = None;
+        self.word_from_surrounding = false;
         self.hydrated_surrounding_len = 0;
         self.suppress_surrounding_count = 0;
         self.expected_surrounding_tail = None;
         self.caret_left_typed_word();
-        let trimmed = app_name.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() {
-            self.active_app = trimmed;
-        }
+        self.active_app = app_name.trim().to_ascii_lowercase();
         if self.engine.config().show_caret_osd {
             ops.push(IbusOp::ShowCaretHud(self.engine.is_vietnamese_active()));
         }
@@ -329,9 +533,9 @@ impl IbusSession {
         let ops = Vec::new();
         let committed = self.leave_preedit_to_client();
         self.engine.reset_word();
-        self.engine.set_temporary_english(false);
+        self.release_hold_english();
         self.hotkeys.reset();
-        self.hold_english_active = false;
+        self.word_from_surrounding = false;
         self.hydrated_surrounding_len = 0;
         self.caret_left_typed_word();
         self.record_self_surrounding_edits(&committed);
@@ -347,9 +551,10 @@ impl IbusSession {
         let ops = Vec::new();
         let committed = self.leave_preedit_to_client();
         self.engine.reset_all();
-        self.engine.set_temporary_english(false);
+        self.release_hold_english();
         self.hotkeys.reset();
-        self.hold_english_active = false;
+        self.paste_echo = None;
+        self.word_from_surrounding = false;
         self.hydrated_surrounding_len = 0;
         self.caret_left_typed_word();
         self.record_self_surrounding_edits(&committed);
@@ -484,7 +689,7 @@ impl IbusSession {
         };
         if count > 0 {
             self.suppress_surrounding_count = self.suppress_surrounding_count.saturating_add(count);
-            let word = self.engine.current_word();
+            let word = self.encoded_word();
             if !word.is_empty() {
                 self.expected_surrounding_tail = Some(word);
             } else if let Some(last_commit) = ops.iter().rev().find_map(|op| match op {
@@ -501,7 +706,7 @@ impl IbusSession {
     fn push_pending_cursor_left(&mut self, ops: &mut Vec<IbusOp>) {
         let steps = self.engine.take_pending_cursor_left();
         for _ in 0..steps {
-            ops.push(IbusOp::ForwardKey(KEY_LEFT, 113, 0));
+            ops.push(IbusOp::ForwardKey(KEY_LEFT, EVDEV_LEFT, 0));
         }
     }
 
@@ -513,17 +718,75 @@ impl IbusSession {
             ops.push(IbusOp::DeleteSurrounding(-(count as i32), count as u32));
         } else {
             for _ in 0..count {
-                ops.push(IbusOp::ForwardKey(KEY_BACKSPACE, 14, 0));
+                ops.push(IbusOp::ForwardKey(KEY_BACKSPACE, EVDEV_BACKSPACE, 0));
             }
         }
     }
 
+    fn expect_paste_echo(&mut self, ops: &[IbusOp]) {
+        for op in ops {
+            let IbusOp::PasteViaClipboard(_, shift_insert) = op else {
+                continue;
+            };
+            let pending = self
+                .paste_echo
+                .filter(|echo| echo.shift_insert == *shift_insert && Instant::now() < echo.until)
+                .map_or(0, |echo| echo.presses_left);
+            self.paste_echo = Some(PasteEcho {
+                shift_insert: *shift_insert,
+                presses_left: pending + 1,
+                until: Instant::now() + PASTE_ECHO,
+            });
+        }
+    }
+
+    fn take_paste_echo(&mut self, keyval: u32, state: u32) -> bool {
+        let Some(echo) = self.paste_echo.as_mut() else {
+            return false;
+        };
+        if Instant::now() >= echo.until {
+            self.paste_echo = None;
+            return false;
+        }
+        let released = (state & IBUS_RELEASE_MASK) != 0;
+        let (is_modifier, is_key, modifier) = if echo.shift_insert {
+            (matches!(keyval, KEY_SHIFT_L | KEY_SHIFT_R), keyval == KEY_INSERT, IBUS_SHIFT_MASK)
+        } else {
+            (
+                matches!(keyval, KEY_CONTROL_L | KEY_CONTROL_R),
+                matches!(char::from_u32(keyval), Some('v' | 'V')),
+                IBUS_CONTROL_MASK,
+            )
+        };
+        if is_modifier {
+            if released && echo.presses_left == 0 {
+                self.paste_echo = None;
+            }
+            return true;
+        }
+        if !is_key
+            || released
+            || echo.presses_left == 0
+            || (state & (SHORTCUT_MASK | IBUS_SHIFT_MASK)) != modifier
+        {
+            return false;
+        }
+        echo.presses_left -= 1;
+        self.backspace_echo_until = Some(Instant::now() + RESET_ECHO);
+        self.hotkeys.reset();
+        true
+    }
+
     pub fn process_key(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
+        if self.take_paste_echo(keyval, state) {
+            trace_event!("key", "own paste -> pass");
+            return IbusProcessResult { handled: false, ops: Vec::new() };
+        }
         let is_press = (state & IBUS_RELEASE_MASK) == 0 && !is_modifier_keyval(keyval);
         if !is_press {
             return self.process_key_event(keyval, keycode, state);
         }
-        let shortcut = (state & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_MOD4_MASK)) != 0;
+        let shortcut = (state & SHORTCUT_MASK) != 0;
         let typing = !shortcut && (keyval == KEY_BACKSPACE || keyval_to_char(keyval).is_some());
         self.forget_old_words();
         if self.surrounding_pending && self.recent_words.is_empty() && !self.typed_just_now() {
@@ -534,12 +797,16 @@ impl IbusSession {
                 if self.recent_words.len() == RECENT_WORD_LIMIT {
                     self.recent_words.pop_front();
                 }
-                self.recent_words.push_back((self.engine.current_word(), Instant::now()));
+                self.recent_words.push_back((self.encoded_word(), Instant::now()));
             }
             self.last_typing_key_at = Some(Instant::now());
+            if keyval != KEY_BACKSPACE {
+                self.word_from_surrounding = false;
+            }
         }
         self.backspace_echo_until = None;
         let res = self.process_key_event(keyval, keycode, state);
+        self.expect_paste_echo(&res.ops);
         if !typing {
             self.caret_left_typed_word();
         } else if keyval == KEY_BACKSPACE && !res.handled {
@@ -548,34 +815,95 @@ impl IbusSession {
         res
     }
 
-    fn handle_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
-        let is_release = (state & IBUS_RELEASE_MASK) != 0;
-        let cfg = self.engine.config().clone();
-        if let Some(hold_kv) = hold_english_keyval(cfg.hold_english_key)
-            && keyval == hold_kv
-        {
-            let mut ops = Vec::new();
-            if !is_release {
-                if !self.hold_english_active {
-                    self.hold_english_active = true;
-                    self.flush_preedit(&mut ops);
-                    self.engine.set_temporary_english(true);
-                    self.hydrated_surrounding_len = 0;
-                    self.record_self_surrounding_edits(&ops);
-                    if cfg.show_caret_osd {
-                        ops.push(IbusOp::ShowCaretHud(false));
-                    }
-                }
-            } else if self.hold_english_active {
-                self.hold_english_active = false;
-                self.engine.set_temporary_english(false);
-                if cfg.show_caret_osd {
+    fn process_hold_key(&mut self, state: u32) -> Option<IbusProcessResult> {
+        let hold_key = self.engine.config().hold_english_key;
+        let show_hud = self.engine.config().show_caret_osd;
+        let mut ops = Vec::new();
+        if (state & IBUS_RELEASE_MASK) != 0 {
+            let handled = self.hold_key_swallowed;
+            if self.hold_english_active {
+                self.release_hold_english();
+                if show_hud {
                     ops.push(IbusOp::ShowCaretHud(self.engine.is_vietnamese_active()));
                 }
             }
-            return IbusProcessResult { handled: false, ops };
+            return Some(IbusProcessResult { handled, ops });
         }
+        if self.hold_english_active {
+            return Some(IbusProcessResult { handled: self.hold_key_swallowed, ops });
+        }
+        let swallow = !matches!(hold_key, HoldEnglishKey::LeftShift | HoldEnglishKey::RightShift);
+        let blocking = if swallow { SHORTCUT_MASK | IBUS_SHIFT_MASK } else { SHORTCUT_MASK };
+        if (state & blocking) != 0 {
+            return None;
+        }
+        self.hold_english_active = true;
+        self.hold_key_swallowed = swallow;
+        self.flush_preedit(&mut ops);
+        self.engine.set_temporary_english(true);
+        self.hydrated_surrounding_len = 0;
+        self.record_self_surrounding_edits(&ops);
+        if hold_key == HoldEnglishKey::CapsLock {
+            ops.push(IbusOp::ReleaseCapsLock);
+        }
+        if show_hud {
+            ops.push(IbusOp::ShowCaretHud(false));
+        }
+        Some(IbusProcessResult { handled: swallow, ops })
+    }
 
+    fn swallowed_hold_mask(&self) -> u32 {
+        if !self.hold_key_swallowed {
+            return 0;
+        }
+        match self.engine.config().hold_english_key {
+            HoldEnglishKey::RightCtrl => IBUS_CONTROL_MASK,
+            HoldEnglishKey::RightAlt => IBUS_MOD1_MASK,
+            HoldEnglishKey::CapsLock => IBUS_LOCK_MASK,
+            _ => 0,
+        }
+    }
+
+    fn handle_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
+        if !self.secure_input
+            && hold_english_keyval(self.engine.config().hold_english_key) == Some(keyval)
+            && let Some(res) = self.process_hold_key(state)
+        {
+            return res;
+        }
+        let hold_mask = self.swallowed_hold_mask();
+        if (state & hold_mask) == 0 {
+            return self.handle_plain_key(keyval, keycode, state);
+        }
+        let plain_state = state & !hold_mask;
+        let mut res = self.handle_plain_key(keyval, keycode, plain_state);
+        if res.handled || (plain_state & (IBUS_RELEASE_MASK | SHORTCUT_MASK)) != 0 {
+            return res;
+        }
+        let forwarded = match keyval_to_char(keyval) {
+            Some(ch) if hold_mask != IBUS_LOCK_MASK => Some(IbusOp::CommitText(ch.to_string())),
+            Some(ch) if ch.is_ascii_uppercase() => {
+                Some(IbusOp::CommitText(ch.to_ascii_lowercase().to_string()))
+            }
+            Some(ch) if ch.is_ascii_lowercase() => {
+                Some(IbusOp::CommitText(ch.to_ascii_uppercase().to_string()))
+            }
+            None if hold_mask != IBUS_LOCK_MASK && keyval == KEY_BACKSPACE => {
+                Some(IbusOp::ForwardKey(keyval, keycode, plain_state))
+            }
+            _ => None,
+        };
+        if let Some(op) = forwarded {
+            self.record_self_surrounding_edits(std::slice::from_ref(&op));
+            res.ops.push(op);
+            res.handled = true;
+        }
+        res
+    }
+
+    fn handle_plain_key(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
+        let is_release = (state & IBUS_RELEASE_MASK) != 0;
+        let cfg = self.engine.config().clone();
         let sig = self.hotkeys.process_key_full(
             cfg.switch_preset,
             cfg.custom_switch_hotkey,
@@ -589,12 +917,11 @@ impl IbusSession {
         );
         match sig {
             HotkeySignal::ToggleVe => {
-                let mut ops = Vec::new();
-                self.flush_preedit(&mut ops);
-                self.hydrated_surrounding_len = 0;
                 let next = !self.engine.config().vietnamese_enabled;
-                self.set_user_vietnamese(next);
-                self.record_self_surrounding_edits(&ops);
+                let mut ops = self.set_user_vietnamese(next);
+                if keyval == KEY_CAPS_LOCK {
+                    ops.push(IbusOp::ReleaseCapsLock);
+                }
                 ops.push(IbusOp::SyncProperties);
                 if self.engine.config().beep_on_switch {
                     ops.push(IbusOp::Beep);
@@ -605,8 +932,9 @@ impl IbusSession {
                 if self.engine.config().show_caret_osd {
                     ops.push(IbusOp::ShowCaretHud(self.engine.is_vietnamese_active()));
                 }
-                return IbusProcessResult { handled: true, ops };
+                return IbusProcessResult { handled: !is_release, ops };
             }
+            HotkeySignal::ConvertSelection | HotkeySignal::UndoLastWord if self.secure_input => {}
             HotkeySignal::ConvertClipboard => {
                 return IbusProcessResult {
                     handled: true,
@@ -616,6 +944,7 @@ impl IbusSession {
             HotkeySignal::ConvertSelection => {
                 let mut ops = Vec::new();
                 self.flush_preedit(&mut ops);
+                self.engine.reset_word();
                 self.hydrated_surrounding_len = 0;
                 self.record_self_surrounding_edits(&ops);
                 ops.push(IbusOp::TriggerSelectionConvert);
@@ -633,11 +962,18 @@ impl IbusSession {
         if is_release || is_modifier_keyval(keyval) {
             return IbusProcessResult { handled: false, ops: Vec::new() };
         }
+        if self.secure_input {
+            let mut ops = Vec::new();
+            self.flush_preedit(&mut ops);
+            self.engine.reset_all();
+            self.hydrated_surrounding_len = 0;
+            return IbusProcessResult { handled: false, ops };
+        }
         if self.engine.config().disable_on_non_us_layout && !self.us_layout {
             return IbusProcessResult { handled: false, ops: Vec::new() };
         }
 
-        if (state & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_MOD4_MASK)) != 0 {
+        if (state & SHORTCUT_MASK) != 0 {
             let mut ops = Vec::new();
             self.flush_preedit(&mut ops);
             self.engine.reset_word();
@@ -689,6 +1025,12 @@ impl IbusSession {
 
     fn process_key_preedit(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusProcessResult {
         let mut ops = Vec::new();
+        if self.preedit.is_empty()
+            && self.hydrated_surrounding_len == 0
+            && !self.engine.current_word().is_empty()
+        {
+            self.engine.reset_word();
+        }
         if keyval == KEY_ESCAPE {
             self.hydrated_surrounding_len = 0;
             if self.preedit.is_empty() {
@@ -699,6 +1041,7 @@ impl IbusSession {
             if let EngineAction::Replace { backspaces, text } = act {
                 apply_replace_to_buf(&mut self.preedit, backspaces, &text);
                 self.flush_preedit(&mut ops);
+                self.engine.reset_word();
                 self.push_pending_cursor_left(&mut ops);
                 return IbusProcessResult { handled: true, ops };
             }
@@ -713,7 +1056,7 @@ impl IbusSession {
                     self.hydrated_surrounding_len -= 1;
                     let _ = self.engine_backspace();
                     self.suppress_surrounding_count = self.suppress_surrounding_count.saturating_add(1);
-                    let word = self.engine.current_word();
+                    let word = self.encoded_word();
                     self.expected_surrounding_tail = if word.is_empty() { None } else { Some(word) };
                 } else {
                     self.engine.reset_word();
@@ -721,7 +1064,7 @@ impl IbusSession {
                 return IbusProcessResult { handled: false, ops };
             }
             let _ = self.engine_backspace();
-            self.preedit = self.engine.current_word();
+            self.preedit = self.encoded_word();
             if self.preedit.is_empty() {
                 ops.push(IbusOp::HidePreedit);
             } else {
@@ -736,7 +1079,7 @@ impl IbusSession {
             let active_typing = (self.engine.is_vietnamese_active()
                 || (cfg.macro_enabled && cfg.macro_when_english))
                 && !self.engine.is_temporary_english();
-            if active_typing && (!self.preedit.is_empty() || self.hydrated_surrounding_len > 0) {
+            if active_typing {
                 let hydrated = std::mem::take(&mut self.hydrated_surrounding_len);
                 if let EngineAction::Replace { backspaces, text } = self.engine_key(delim) {
                     if !self.preedit.is_empty() {
@@ -815,27 +1158,19 @@ impl IbusSession {
 
         let hydrated = std::mem::take(&mut self.hydrated_surrounding_len);
         let act = self.engine_key(ch);
-        let cur = self.engine.current_word();
-        if hydrated > 0 {
-            if let EngineAction::Replace { backspaces, text } = act {
-                self.emit_direct_replace(backspaces, &text, keycode, state, &mut ops);
-                self.push_pending_cursor_left(&mut ops);
-                return IbusProcessResult { handled: true, ops };
-            }
-            if !cur.is_empty() {
-                self.delete_hydrated_surrounding(hydrated, &mut ops);
-                self.preedit = cur;
-                ops.push(IbusOp::UpdatePreedit(self.preedit.clone()));
-                return IbusProcessResult { handled: true, ops };
-            }
-            return IbusProcessResult { handled: false, ops };
-        }
+        let cur = self.encoded_word();
         if !cur.is_empty() {
+            self.delete_hydrated_surrounding(hydrated, &mut ops);
             self.preedit = cur;
             ops.push(IbusOp::UpdatePreedit(self.preedit.clone()));
             return IbusProcessResult { handled: true, ops };
         }
         match act {
+            EngineAction::Replace { backspaces, text } if hydrated > 0 => {
+                self.emit_direct_replace(backspaces.min(hydrated), &text, keycode, state, &mut ops);
+                self.push_pending_cursor_left(&mut ops);
+                IbusProcessResult { handled: true, ops }
+            }
             EngineAction::Replace { backspaces, text } => {
                 apply_replace_to_buf(&mut self.preedit, backspaces, &text);
                 self.flush_preedit(&mut ops);
@@ -862,6 +1197,7 @@ impl IbusSession {
                 self.push_pending_cursor_left(&mut ops);
                 return IbusProcessResult { handled: true, ops };
             }
+            self.engine.reset_word();
             return IbusProcessResult { handled: false, ops };
         }
         if keyval == KEY_BACKSPACE {
@@ -924,11 +1260,11 @@ impl IbusSession {
         if backspaces > 0 {
             if browser && cfg.fix_browser_suggest_1 {
                 ops.push(IbusOp::CommitText("\u{200B}".to_string()));
-                ops.push(IbusOp::ForwardKey(KEY_BACKSPACE, 14, 0));
+                ops.push(IbusOp::ForwardKey(KEY_BACKSPACE, EVDEV_BACKSPACE, 0));
                 push_delay(ops);
             }
-            if browser && cfg.fix_browser_suggest_2 {
-                ops.push(IbusOp::ForwardKey(KEY_RIGHT, 114, 0));
+            if browser && cfg.fix_browser_suggest_2 && self.content_purpose == IBUS_INPUT_PURPOSE_URL {
+                ops.push(IbusOp::ForwardKey(KEY_RIGHT, EVDEV_RIGHT, 0));
                 push_delay(ops);
             }
             if (self.caps & IBUS_CAP_SURROUNDING_TEXT) != 0 && !force_forward && !use_clip {
@@ -936,7 +1272,7 @@ impl IbusSession {
                 push_delay(ops);
             } else {
                 for _ in 0..backspaces {
-                    ops.push(IbusOp::ForwardKey(KEY_BACKSPACE, 14, 0));
+                    ops.push(IbusOp::ForwardKey(KEY_BACKSPACE, EVDEV_BACKSPACE, 0));
                     push_delay(ops);
                 }
             }

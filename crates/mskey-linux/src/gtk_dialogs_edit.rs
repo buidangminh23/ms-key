@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs;
+use std::path::Path;
 use std::ptr;
 
 use mskey_core::{Config, CustomKeyMap, MacroEntry};
@@ -12,12 +13,15 @@ use crate::gtk_ffi::{
     gtk_list_box_get_selected_row, gtk_list_box_new, gtk_list_box_row_get_index,
     gtk_list_box_set_selection_mode, gtk_scrolled_window_new, gtk_scrolled_window_set_policy,
     gtk_widget_destroy, gtk_widget_set_hexpand, gtk_widget_set_size_request,
-    gtk_widget_set_vexpand,
+    gtk_widget_set_tooltip_text, gtk_widget_set_vexpand,
 };
 use crate::gtk_helpers::{
     append_listbox_row, clear_listbox, create_modal_gtk, make_button, make_entry,
     make_entry_placeholder, make_grid, make_hbox, make_label, make_vbox, pack, read_entry,
-    run_modal_gtk, write_entry,
+    run_modal_gtk, show_info_modal, write_entry,
+};
+use crate::linux_extra::{
+    expansion_from_entry_text, expansion_to_entry_text, merge_imported_macros, read_text_file,
 };
 
 struct MacroWidgets {
@@ -48,7 +52,9 @@ pub fn show_macro_dialog(parent: *mut GtkWindow, cfg: &mut Config) -> bool {
     let grid = make_grid(4, 8);
     let key_ed = make_entry("");
     let val_ed = make_entry("");
+    let val_hint = crate::gio_ffi::cstr("\\n là xuống dòng, \\\\ là một dấu \\");
     unsafe {
+        gtk_widget_set_tooltip_text(val_ed, val_hint.as_ptr());
         gtk_widget_set_hexpand(val_ed, 1);
         gtk_grid_attach(grid, make_label("Từ viết tắt", false), 0, 0, 1, 1);
         gtk_grid_attach(grid, make_label("Nội dung thay thế", false), 1, 0, 1, 1);
@@ -136,7 +142,7 @@ fn reload_macro_list() {
                     continue;
                 }
                 let prefix = if m.enabled { "" } else { "[Tắt] " };
-                let exp = m.expansion.replace('\n', "\\n");
+                let exp = expansion_to_entry_text(&m.expansion);
                 rows.push((idx, format!("{prefix}{}  ->  {exp}", m.shortcut)));
             }
             st.list
@@ -173,7 +179,7 @@ unsafe extern "C" fn on_macro_sel(_: *mut GtkWidget, _: *mut GtkWidget, _: *mut 
                     && let Some(entry) = st.cfg.macros.get(real_idx)
                 {
                     write_entry(st.key_ed, &entry.shortcut);
-                    write_entry(st.val_ed, &entry.expansion.replace('\n', "\\n"));
+                    write_entry(st.val_ed, &expansion_to_entry_text(&entry.expansion));
                 }
             }
         }
@@ -184,7 +190,7 @@ unsafe extern "C" fn on_macro_add(_: *mut GtkWidget, _: *mut c_void) {
     MACRO_DLG.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             let k = read_entry(st.key_ed).trim().to_string();
-            let v = read_entry(st.val_ed).replace("\\n", "\n");
+            let v = expansion_from_entry_text(&read_entry(st.val_ed));
             if k.is_empty() {
                 return;
             }
@@ -218,37 +224,40 @@ unsafe extern "C" fn on_macro_toggle(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_macro_import(_: *mut GtkWidget, _: *mut c_void) {
+    const TITLE: &str = "Nhập bảng gõ tắt (.txt)";
     let dlg = MACRO_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg).unwrap_or(ptr::null_mut()));
-    if let Some(path) = pick_file_path(dlg, "Nhập bảng gõ tắt (.txt)", false, "")
-        && let Ok(raw) = fs::read_to_string(path) {
-            let entries = Config::parse_macro_text(&raw);
+    let Some(path) = pick_file_path(dlg, TITLE, false, "") else {
+        return;
+    };
+    let message = match read_text_file(Path::new(&path)).map(|raw| Config::parse_macro_text(&raw)) {
+        Ok(entries) if entries.is_empty() => "Tệp này không có mục gõ tắt nào.".to_string(),
+        Ok(entries) => {
+            let count = entries.len();
             MACRO_DLG.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    for entry in entries {
-                        if let Some(ex) = st
-                            .cfg
-                            .macros
-                            .iter_mut()
-                            .find(|m| m.shortcut.eq_ignore_ascii_case(&entry.shortcut))
-                        {
-                            ex.expansion = entry.expansion;
-                            ex.enabled = entry.enabled;
-                        } else {
-                            st.cfg.macros.push(entry);
-                        }
-                    }
+                    merge_imported_macros(&mut st.cfg.macros, entries);
                 }
             });
             reload_macro_list();
+            format!("Đã nhập {count} mục gõ tắt.")
         }
+        Err(err) => format!("Không nhập được bảng gõ tắt. {err}"),
+    };
+    show_info_modal(dlg, TITLE, &message);
 }
 
 unsafe extern "C" fn on_macro_export(_: *mut GtkWidget, _: *mut c_void) {
+    const TITLE: &str = "Xuất bảng gõ tắt (.txt)";
     let pair = MACRO_DLG.with(|c| c.borrow().as_ref().map(|w| (w.dlg, w.cfg.format_macro_text())));
     if let Some((dlg, txt)) = pair
-        && let Some(path) = pick_file_path(dlg, "Xuất bảng gõ tắt (.txt)", true, "macros.txt") {
-            let _ = fs::write(path, txt);
-        }
+        && let Some(path) = pick_file_path(dlg, TITLE, true, "macros.txt")
+    {
+        let message = match fs::write(&path, txt) {
+            Ok(()) => format!("Đã xuất bảng gõ tắt ra {path}."),
+            Err(err) => format!("Không xuất được bảng gõ tắt. {err}"),
+        };
+        show_info_modal(dlg, TITLE, &message);
+    }
 }
 
 unsafe extern "C" fn on_macro_del(_: *mut GtkWidget, _: *mut c_void) {

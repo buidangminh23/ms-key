@@ -289,6 +289,14 @@ pub(crate) const RIMES: &[RimeRule] = &[
         tone_closed: 1,
     },
     RimeRule {
+        vowels: &[BaseVowel::U, BaseVowel::ECircumflex, BaseVowel::U],
+        open_allowed: true,
+        codas: CODAS_NONE,
+        tone_open_modern: 1,
+        tone_open_classic: 1,
+        tone_closed: 1,
+    },
+    RimeRule {
         vowels: &[BaseVowel::U, BaseVowel::I],
         open_allowed: true,
         codas: CODAS_NONE,

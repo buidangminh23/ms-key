@@ -1,33 +1,37 @@
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::ptr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mskey_core::{EngineAction, HoldEnglishKey, SwitchPreset};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, GetKeyboardState, ToUnicodeEx, VK_BACK, VK_CAPITAL,
+    GetKeyboardLayout, GetKeyboardState, GetLastInputInfo, LASTINPUTINFO, ToUnicodeEx, VK_APPS,
+    VK_BACK, VK_CAPITAL,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F6, VK_F24, VK_HOME, VK_INSERT,
-    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PACKET, VK_PRIOR,
-    VK_RCONTROL,
+    VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK,
+    VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_SCROLL,
     VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    CallNextHookEx, EVENT_OBJECT_FOCUS, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LLKHF_INJECTED, KillTimer, PostMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::hook_send::{
-    Delivery, MSKEY_EXTRA_INFO, ReplacePayload, acknowledge_output,
-    dispatch_payload, forward_typing_key, output_pending, send_capslock_tap,
+    Delivery, HookCall, MSKEY_EXTRA_INFO, ReplacePayload, VK_MASK, acknowledge_output,
+    dispatch_payload, forward_typing_key, output_pending, own_keys_in_flight, send_capslock_tap,
+    send_mask_key, within_hook_budget,
 };
 use crate::platform::{play_switch_beep, query_foreground_info};
 use crate::state::{
-    AppState, WM_APP_CONVERT_CLIPBOARD, WM_APP_CONVERT_SELECTION, WM_APP_SAVE_CONFIG,
-    WM_APP_SYNC_UI, WM_APP_UPDATE_CARET_OSD, with_state,
+    AltTap, AppState, WM_APP_CONVERT_CLIPBOARD, WM_APP_CONVERT_SELECTION, WM_APP_SAVE_CONFIG,
+    WM_APP_SYNC_UI, WM_APP_UPDATE_CARET_OSD, key_is_down, with_state,
 };
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
@@ -58,49 +62,206 @@ impl CapsTapState {
 
 static CAPS_TAP: Mutex<CapsTapState> = Mutex::new(CapsTapState::new());
 
-pub struct HookGuard {
-    kb_hook: HHOOK,
-    mouse_hook: HHOOK,
-    win_event: HWINEVENTHOOK,
+const WATCHDOG_PERIOD_MS: u32 = 5000;
+const STALL_MS: u64 = 1000;
+const SILENT_MS: i32 = 2000;
+const SILENT_RETRY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct HookHandles {
+    keyboard: HHOOK,
+    mouse: HHOOK,
+    foreground: HWINEVENTHOOK,
+    focus: HWINEVENTHOOK,
+    timer: usize,
 }
+
+impl HookHandles {
+    const NONE: Self = Self {
+        keyboard: ptr::null_mut(),
+        mouse: ptr::null_mut(),
+        foreground: ptr::null_mut(),
+        focus: ptr::null_mut(),
+        timer: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct HookWatch {
+    last_check: Instant,
+    last_silent_reinstall: Option<Instant>,
+}
+
+thread_local! {
+    static HOOKS: Cell<HookHandles> = const { Cell::new(HookHandles::NONE) };
+    static WATCH: Cell<Option<HookWatch>> = const { Cell::new(None) };
+    static LAST_SEEN_INPUT: Cell<u32> = const { Cell::new(0) };
+    static READING_CLIPBOARD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub struct HookGuard(PhantomData<HHOOK>);
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
+        let hooks = HOOKS.replace(HookHandles::NONE);
+        WATCH.set(None);
         unsafe {
-            if !self.kb_hook.is_null() {
-                UnhookWindowsHookEx(self.kb_hook);
+            if hooks.timer != 0 {
+                KillTimer(ptr::null_mut(), hooks.timer);
             }
-            if !self.mouse_hook.is_null() {
-                UnhookWindowsHookEx(self.mouse_hook);
+            for hook in [hooks.keyboard, hooks.mouse] {
+                if !hook.is_null() {
+                    UnhookWindowsHookEx(hook);
+                }
             }
-            if !self.win_event.is_null() {
-                UnhookWinEvent(self.win_event);
+            for hook in [hooks.foreground, hooks.focus] {
+                if !hook.is_null() {
+                    UnhookWinEvent(hook);
+                }
             }
         }
     }
 }
 
-pub fn install_hooks() -> HookGuard {
-    let kb_hook =
+fn install_input_hooks(reason: &str) {
+    let mut hooks = HOOKS.get();
+    let keyboard =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), ptr::null_mut(), 0) };
-    let mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), ptr::null_mut(), 0) };
-    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    let win_event = unsafe {
+    let keyboard_error = if keyboard.is_null() { unsafe { GetLastError() } } else { 0 };
+    let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), ptr::null_mut(), 0) };
+    let mouse_error = if mouse.is_null() { unsafe { GetLastError() } } else { 0 };
+    for (slot, fresh) in [(&mut hooks.keyboard, keyboard), (&mut hooks.mouse, mouse)] {
+        if !fresh.is_null() {
+            let stale = std::mem::replace(slot, fresh);
+            if !stale.is_null() {
+                unsafe { UnhookWindowsHookEx(stale) };
+            }
+        }
+    }
+    HOOKS.set(hooks);
+    LAST_SEEN_INPUT.set(unsafe { GetTickCount() });
+    mskey_core::trace_event!(
+        "hooks",
+        "install={reason} kb_err={keyboard_error} mouse_err={mouse_error}"
+    );
+}
+
+fn watch_event(event: u32, callback: windows_sys::Win32::UI::Accessibility::WINEVENTPROC) -> HWINEVENTHOOK {
+    unsafe {
         SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
+            event,
+            event,
             ptr::null_mut(),
-            Some(win_event_proc),
+            callback,
             0,
             0,
-            flags,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
-    };
+    }
+}
+
+pub fn install_hooks() -> HookGuard {
+    install_input_hooks("start");
+    let mut hooks = HOOKS.get();
+    hooks.foreground = watch_event(EVENT_SYSTEM_FOREGROUND, Some(win_event_proc));
+    hooks.focus = watch_event(EVENT_OBJECT_FOCUS, Some(focus_event_proc));
+    WATCH.set(Some(HookWatch { last_check: Instant::now(), last_silent_reinstall: None }));
+    hooks.timer = unsafe { SetTimer(ptr::null_mut(), 0, WATCHDOG_PERIOD_MS, Some(watchdog_proc)) };
+    HOOKS.set(hooks);
     refresh_foreground();
-    HookGuard {
-        kb_hook,
-        mouse_hook,
-        win_event,
+    HookGuard(PhantomData)
+}
+
+fn reinstall_reason(
+    missing: bool,
+    since_last_check: Duration,
+    unseen_ms: i32,
+    since_silent_reinstall: Option<Duration>,
+) -> Option<&'static str> {
+    if missing {
+        Some("missing")
+    } else if since_last_check >= Duration::from_millis(u64::from(WATCHDOG_PERIOD_MS) + STALL_MS) {
+        Some("stalled")
+    } else if unseen_ms >= SILENT_MS && since_silent_reinstall.is_none_or(|age| age >= SILENT_RETRY) {
+        Some("silent")
+    } else {
+        None
+    }
+}
+
+fn unseen_input_ms() -> i32 {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return 0;
+    }
+    info.dwTime.wrapping_sub(LAST_SEEN_INPUT.get()) as i32
+}
+
+unsafe extern "system" fn watchdog_proc(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+    let Some(mut watch) = WATCH.get() else {
+        return;
+    };
+    let now = Instant::now();
+    let hooks = HOOKS.get();
+    let reason = reinstall_reason(
+        hooks.keyboard.is_null() || hooks.mouse.is_null(),
+        now.duration_since(watch.last_check),
+        unseen_input_ms(),
+        watch.last_silent_reinstall.map(|at| now.duration_since(at)),
+    );
+    watch.last_check = now;
+    if let Some(reason) = reason {
+        if reason == "silent" {
+            watch.last_silent_reinstall = Some(now);
+        }
+        install_input_hooks(reason);
+        if keys_went_unseen(reason, hooks.keyboard.is_null()) {
+            recover_from_unseen_keys(reason);
+        }
+    }
+    WATCH.set(Some(watch));
+}
+
+fn keys_went_unseen(reason: &str, keyboard_was_missing: bool) -> bool {
+    reason != "missing" || keyboard_was_missing
+}
+
+fn caps_lock_is_settled(reason: &str, own_keys_pending: bool) -> bool {
+    reason != "stalled" || !own_keys_pending
+}
+
+fn recover_from_unseen_keys(reason: &str) {
+    if let Ok(mut caps) = CAPS_TAP.lock() {
+        caps.reset();
+    }
+    let caps_settled = caps_lock_is_settled(reason, own_keys_in_flight());
+    let held_english_window = crate::state::try_with_state(|st| {
+        st.forget_unseen_keys(caps_settled).then(|| st.main_window())
+    })
+    .flatten();
+    if let Some(hwnd) = held_english_window {
+        post_sync_ui(hwnd);
+    }
+}
+
+unsafe extern "system" fn focus_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    crate::uia::notify_focus_moved();
+}
+
+fn post_sync_ui(hwnd: HWND) {
+    if !hwnd.is_null() {
+        unsafe { PostMessageW(hwnd, WM_APP_SYNC_UI, 0, 0) };
     }
 }
 
@@ -133,25 +294,43 @@ fn refresh_foreground() {
     if let Ok(mut caps) = CAPS_TAP.lock() {
         caps.reset();
     }
-    let (notify_hw, is_vi, caret_on) = with_state(|st| {
-        st.engine.set_temporary_english(false);
-        st.hold_key_swallowed = false;
+    let own_keys_pending = own_keys_in_flight();
+    let (notify_hw, is_vi, caret_on, was_held_english) = with_state(|st| {
+        let was_held_english = st.cancel_hold_english();
+        if !own_keys_pending {
+            st.sync_caps_lock();
+        }
         st.update_foreground(hwnd as usize, proc_name, class_name, is_us);
         (
             st.main_window(),
             st.effective_vietnamese(),
             st.engine.config().show_caret_osd,
+            was_held_english,
         )
     });
-    if !notify_hw.is_null() {
-        post_caret_osd_if_enabled(notify_hw, is_vi, false, caret_on);
+    if was_held_english {
+        post_sync_ui(notify_hw);
     }
+    post_caret_osd_if_enabled(notify_hw, is_vi, false, caret_on);
 }
 
 fn refresh_keyboard_relay() {
     let relayed = crate::keyboard_relay::keyboard_controls_another_computer();
-    if !with_state(|st| st.update_keyboard_relayed(relayed)) {
+    let own_keys_pending = own_keys_in_flight();
+    let Some((notify_hw, was_held_english)) = with_state(|st| {
+        let was_held_english = st.engine.is_temporary_english();
+        if !st.update_keyboard_relayed(relayed) {
+            return None;
+        }
+        if !own_keys_pending {
+            st.sync_caps_lock();
+        }
+        Some((st.main_window(), was_held_english))
+    }) else {
         return;
+    };
+    if was_held_english {
+        post_sync_ui(notify_hw);
     }
     mskey_core::trace_event!("relay", "on={}", u8::from(relayed));
     if let Ok(mut caps) = CAPS_TAP.lock() {
@@ -173,6 +352,10 @@ unsafe extern "system" fn win_event_proc(
 
 fn handle_mouse_action(st: &mut AppState, msg: u32) -> Option<(HWND, bool)> {
     st.ctrl_shift = CtrlShiftTap::Idle;
+    if st.alt_tap == AltTap::Alone {
+        st.alt_tap = AltTap::Used;
+    }
+    crate::platform_extra::update_shift_tap_state(VK_LBUTTON, true, false, false, false, false);
     if !matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
         return None;
     }
@@ -184,6 +367,7 @@ fn handle_mouse_action(st: &mut AppState, msg: u32) -> Option<(HWND, bool)> {
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam as u32;
+    LAST_SEEN_INPUT.set(unsafe { GetTickCount() });
     if code >= 0
         && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
             | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_XBUTTONDOWN)
@@ -198,6 +382,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code < 0 || lparam == 0 {
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
+    let _call = HookCall::enter();
+    LAST_SEEN_INPUT.set(unsafe { GetTickCount() });
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
     #[cfg(test)]
     let simulated_hardware = {
@@ -217,16 +403,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if tracing {
             trace_injected_key(kb, wparam as u32);
         }
-        if kb.vkCode as u16 == VK_CAPITAL && !crate::hook_send::is_own_output(kb.dwExtraInfo) {
+        if !crate::hook_send::is_own_output(kb.dwExtraInfo) {
             let pressed = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            crate::state::try_with_state(|st| st.note_external_capslock(pressed));
+            crate::state::try_with_state(|st| note_foreign_key(st, kb.vkCode as u16, pressed));
         }
         return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
     }
     let msg = wparam as u32;
     let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
     let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-    if crate::state::state_is_held_here() {
+    if crate::state::state_is_held_here() || READING_CLIPBOARD.get() {
         if tracing && (is_down || is_up) {
             trace_key(kb, is_down, crate::uia::is_password_focused(), "pass(busy)");
         }
@@ -244,6 +430,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let delivery = match decision {
         KeyDecision::Pass => return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) },
         KeyDecision::Consume => return 1,
+        KeyDecision::NeedsClipboard => {
+            return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
+        }
         KeyDecision::Forward(literal) => {
             #[cfg(test)]
             e2e_gate::FORWARDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -315,6 +504,7 @@ fn trace_decision(kb: &KBDLLHOOKSTRUCT, is_down: bool, hidden: bool, decision: &
     let outcome = match decision {
         KeyDecision::Pass => "pass",
         KeyDecision::Consume => "eat",
+        KeyDecision::NeedsClipboard => "clipboard",
         KeyDecision::Forward(_) => "forward",
         KeyDecision::Inject(_) => "replace",
     };
@@ -342,7 +532,7 @@ fn trace_decision(kb: &KBDLLHOOKSTRUCT, is_down: bool, hidden: bool, decision: &
                 p.send_delay_ms
             );
         }
-        KeyDecision::Pass | KeyDecision::Consume => {}
+        KeyDecision::Pass | KeyDecision::Consume | KeyDecision::NeedsClipboard => {}
     }
 }
 
@@ -360,6 +550,30 @@ enum KeyDecision {
     Consume,
     Forward(Option<char>),
     Inject(ReplacePayload),
+    NeedsClipboard,
+}
+
+fn note_foreign_key(st: &mut AppState, vk: u16, pressed: bool) {
+    if vk == VK_CAPITAL {
+        st.note_external_capslock(pressed);
+        return;
+    }
+    if !pressed || !foreign_key_can_edit_text(vk) {
+        return;
+    }
+    if matches!(vk, VK_TAB | VK_RETURN) {
+        crate::uia::notify_focus_check();
+    }
+    st.engine.reset_all();
+}
+
+fn foreign_key_can_edit_text(vk: u16) -> bool {
+    const VK_F13: u16 = 0x7C;
+    const VK_MEDIA: std::ops::RangeInclusive<u16> = 0xA6..=0xB7;
+    !is_modifier_vk(vk)
+        && !matches!(vk, 0 | 0x07 | VK_MASK | 0xFF | VK_NUMLOCK | VK_SCROLL)
+        && !(VK_F13..=VK_F24).contains(&vk)
+        && !VK_MEDIA.contains(&vk)
 }
 
 fn is_modifier_vk(vk: u16) -> bool {
@@ -389,6 +603,7 @@ struct KeySideEffects {
     post_convert_selection: Option<usize>,
     post_convert_clipboard: bool,
     send_os_capslock: bool,
+    mask_modifier_tap: bool,
 }
 
 impl KeySideEffects {
@@ -403,6 +618,7 @@ impl KeySideEffects {
             post_convert_selection: None,
             post_convert_clipboard: false,
             send_os_capslock: false,
+            mask_modifier_tap: false,
         }
     }
 }
@@ -423,6 +639,62 @@ fn is_modifier_swallowed_for_hold(hold_key: HoldEnglishKey, vk: u16) -> bool {
         (hold_key, vk),
         (HoldEnglishKey::RightCtrl, VK_RCONTROL) | (HoldEnglishKey::RightAlt, VK_RMENU)
     )
+}
+
+fn sync_modifier_flags(st: &mut AppState, vk: u16, is_pressed: impl Fn(u16) -> bool) {
+    for (key, either, flag) in [
+        (VK_LCONTROL, VK_CONTROL, &mut st.l_ctrl_down),
+        (VK_RCONTROL, VK_CONTROL, &mut st.r_ctrl_down),
+        (VK_LSHIFT, VK_SHIFT, &mut st.l_shift_down),
+        (VK_RSHIFT, VK_SHIFT, &mut st.r_shift_down),
+        (VK_LMENU, VK_MENU, &mut st.l_alt_down),
+        (VK_RMENU, VK_MENU, &mut st.r_alt_down),
+        (VK_LWIN, VK_LWIN, &mut st.l_win_down),
+        (VK_RWIN, VK_RWIN, &mut st.r_win_down),
+    ] {
+        if vk != key && vk != either {
+            *flag = is_pressed(key);
+        }
+    }
+    combine_modifier_flags(st);
+}
+
+fn combine_modifier_flags(st: &mut AppState) {
+    st.ctrl_down = st.l_ctrl_down || st.r_ctrl_down;
+    st.shift_down = st.l_shift_down || st.r_shift_down;
+    st.alt_down = st.l_alt_down || st.r_alt_down;
+    st.win_down = st.l_win_down || st.r_win_down;
+}
+
+fn track_modifiers(st: &mut AppState, vk: u16, is_down: bool) {
+    if is_down && !own_keys_in_flight() {
+        sync_modifier_flags(st, vk, key_is_down);
+    }
+    let hold_key = st.engine.config().hold_english_key;
+    update_modifier_flags(st, hold_key, vk, is_down);
+}
+
+fn track_caps_lock_key(st: &mut AppState, vk: u16, is_down: bool) {
+    if vk == VK_CAPITAL {
+        if is_down && !st.caps_key_down {
+            st.caps_lock_on = !st.caps_lock_on;
+        }
+        st.caps_key_down = is_down;
+    }
+}
+
+fn track_alt_tap(st: &mut AppState, vk: u16, is_down: bool) {
+    let is_alt = matches!(vk, VK_MENU | VK_LMENU | VK_RMENU);
+    st.alt_tap = match (st.alt_tap, is_alt, is_down) {
+        (AltTap::Up, true, true) => AltTap::Alone,
+        (AltTap::Alone, false, true) => AltTap::Used,
+        (AltTap::Alone, true, false) => {
+            st.engine.reset_word();
+            AltTap::Up
+        }
+        (_, true, false) => AltTap::Up,
+        (current, _, _) => current,
+    };
 }
 
 fn update_modifier_flags(st: &mut AppState, hold_key: HoldEnglishKey, vk: u16, is_down: bool) {
@@ -458,38 +730,9 @@ fn update_modifier_flags(st: &mut AppState, hold_key: HoldEnglishKey, vk: u16, i
         }
         VK_LWIN => st.l_win_down = is_down,
         VK_RWIN => st.r_win_down = is_down,
-        _ if is_down => {
-            if st.l_ctrl_down && unsafe { GetAsyncKeyState(VK_LCONTROL as i32) } >= 0 {
-                st.l_ctrl_down = false;
-            }
-            if st.r_ctrl_down && unsafe { GetAsyncKeyState(VK_RCONTROL as i32) } >= 0 {
-                st.r_ctrl_down = false;
-            }
-            if st.l_shift_down && unsafe { GetAsyncKeyState(VK_LSHIFT as i32) } >= 0 {
-                st.l_shift_down = false;
-            }
-            if st.r_shift_down && unsafe { GetAsyncKeyState(VK_RSHIFT as i32) } >= 0 {
-                st.r_shift_down = false;
-            }
-            if st.l_alt_down && unsafe { GetAsyncKeyState(VK_LMENU as i32) } >= 0 {
-                st.l_alt_down = false;
-            }
-            if st.r_alt_down && unsafe { GetAsyncKeyState(VK_RMENU as i32) } >= 0 {
-                st.r_alt_down = false;
-            }
-            if st.l_win_down && unsafe { GetAsyncKeyState(VK_LWIN as i32) } >= 0 {
-                st.l_win_down = false;
-            }
-            if st.r_win_down && unsafe { GetAsyncKeyState(VK_RWIN as i32) } >= 0 {
-                st.r_win_down = false;
-            }
-        }
         _ => {}
     }
-    st.ctrl_down = st.l_ctrl_down || st.r_ctrl_down;
-    st.shift_down = st.l_shift_down || st.r_shift_down;
-    st.alt_down = st.l_alt_down || st.r_alt_down;
-    st.win_down = st.l_win_down || st.r_win_down;
+    combine_modifier_flags(st);
 }
 
 fn trigger_ve_toggle(st: &mut AppState, next: bool, fx: &mut KeySideEffects) {
@@ -724,6 +967,7 @@ fn check_hotkey_decision(
         );
     if alt_z || custom_sw {
         st.hotkey_down = Some((vk, Instant::now()));
+        fx.mask_modifier_tap = st.alt_down || st.win_down;
         trigger_ve_toggle(st, !cfg.vietnamese_enabled, fx);
         return Some(KeyDecision::Consume);
     }
@@ -736,6 +980,7 @@ fn check_hotkey_decision(
         vk as u32,
     ) {
         st.hotkey_down = Some((vk, Instant::now()));
+        fx.mask_modifier_tap = st.alt_down || st.win_down;
         fx.notify_hwnd = st.main_window();
         fx.post_convert_clipboard = true;
         fx.should_beep = cfg.beep_on_switch;
@@ -771,6 +1016,7 @@ fn check_hotkey_decision(
         vk as u32,
     ) {
         st.hotkey_down = Some((vk, Instant::now()));
+        fx.mask_modifier_tap = st.alt_down || st.win_down;
         fx.notify_hwnd = st.main_window();
         fx.post_convert_selection = Some(st.fg_hwnd);
         return Some(KeyDecision::Consume);
@@ -778,26 +1024,64 @@ fn check_hotkey_decision(
     None
 }
 
-fn maybe_preload_macro_clipboard(st: &mut AppState) {
+fn macro_needs_clipboard(st: &AppState, delimiter: char) -> bool {
     let cfg = st.engine.config();
-    if cfg.macro_enabled
-        && !st.engine.raw_word().is_empty()
-        && cfg
-            .macros
-            .iter()
-            .any(|m| m.enabled && m.expansion.contains("{clipboard}"))
-    {
-        st.engine
-            .set_clipboard_text(crate::platform_extra::read_clipboard_text());
+    if !cfg.macro_enabled || (cfg.macro_trigger_tab_only && delimiter != '\t') {
+        return false;
     }
+    let raw = st.engine.raw_word().to_lowercase();
+    if raw.is_empty() {
+        return false;
+    }
+    let shown = st.engine.current_word().to_lowercase();
+    cfg.macros.iter().any(|m| {
+        m.enabled && m.expansion.contains("{clipboard}") && {
+            let shortcut = m.shortcut.to_lowercase();
+            shortcut == raw || shortcut == shown
+        }
+    })
 }
 
-fn dispatch_typing_key(st: &mut AppState, vk: u16, scan: u32, focus: HWND) -> KeyDecision {
+fn read_clipboard_for_macro() -> (Option<String>, bool) {
+    if !within_hook_budget() {
+        return (None, false);
+    }
+    READING_CLIPBOARD.set(true);
+    let text = crate::platform_extra::read_clipboard_text();
+    READING_CLIPBOARD.set(false);
+    (text, within_hook_budget())
+}
+
+fn finish_with_clipboard(
+    st: &mut AppState,
+    vk: u16,
+    scan: u32,
+    focus: HWND,
+    clipboard: Option<String>,
+    in_time: bool,
+) -> KeyDecision {
+    if !in_time {
+        st.engine.reset_all();
+        return KeyDecision::Pass;
+    }
+    st.engine.set_clipboard_text(clipboard);
+    let decision = dispatch_typing_key(st, vk, scan, focus, true);
+    st.engine.set_clipboard_text(None);
+    decision
+}
+
+fn dispatch_typing_key(
+    st: &mut AppState,
+    vk: u16,
+    scan: u32,
+    focus: HWND,
+    clipboard_ready: bool,
+) -> KeyDecision {
     if !mskey_core::trace::enabled() {
-        return dispatch_typing_key_untraced(st, vk, scan, focus);
+        return dispatch_typing_key_untraced(st, vk, scan, focus, clipboard_ready);
     }
     let before = st.engine.current_word();
-    let decision = dispatch_typing_key_untraced(st, vk, scan, focus);
+    let decision = dispatch_typing_key_untraced(st, vk, scan, focus, clipboard_ready);
     let after = st.engine.current_word();
     if before != after || !matches!(decision, KeyDecision::Pass) {
         mskey_core::trace_event!(
@@ -813,7 +1097,13 @@ fn dispatch_typing_key(st: &mut AppState, vk: u16, scan: u32, focus: HWND) -> Ke
     decision
 }
 
-fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HWND) -> KeyDecision {
+fn dispatch_typing_key_untraced(
+    st: &mut AppState,
+    vk: u16,
+    scan: u32,
+    focus: HWND,
+    clipboard_ready: bool,
+) -> KeyDecision {
     let cfg = st.engine.config().clone();
     let us_layout = if cfg.disable_on_non_us_layout {
         let live = crate::platform_extra::is_foreground_layout_us();
@@ -831,6 +1121,9 @@ fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HW
             st.engine.reset_word();
         }
         return KeyDecision::Pass;
+    }
+    if crate::uia::is_password_focused() || st.engine.raw_word().is_empty() {
+        crate::uia::notify_typing();
     }
     if crate::platform_extra::is_focused_password_field(focus) {
         st.engine.reset_all();
@@ -859,7 +1152,9 @@ fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HW
         return KeyDecision::Pass;
     }
     if vk == VK_RETURN {
-        maybe_preload_macro_clipboard(st);
+        if !clipboard_ready && macro_needs_clipboard(st, '\n') {
+            return KeyDecision::NeedsClipboard;
+        }
         return map_action(
             st.engine.process_delimiter('\n'),
             Some(VK_RETURN),
@@ -869,7 +1164,9 @@ fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HW
         );
     }
     if vk == VK_TAB {
-        maybe_preload_macro_clipboard(st);
+        if !clipboard_ready && macro_needs_clipboard(st, '\t') {
+            return KeyDecision::NeedsClipboard;
+        }
         return map_action(
             st.engine.process_delimiter('\t'),
             Some(VK_TAB),
@@ -878,11 +1175,21 @@ fn dispatch_typing_key_untraced(st: &mut AppState, vk: u16, scan: u32, focus: HW
             st,
         );
     }
-    let Some(ch) = translate_vk_to_char(vk, scan, st.shift_down, st.caps_lock_on) else {
-        return KeyDecision::Pass;
+    let ch = match translate_vk_to_char(vk, scan, st.shift_down, st.caps_lock_on) {
+        KeyText::Char(ch) => ch,
+        KeyText::Untracked => {
+            st.engine.reset_word();
+            return KeyDecision::Pass;
+        }
+        KeyText::None => {
+            if vk == VK_APPS {
+                st.engine.reset_word();
+            }
+            return KeyDecision::Pass;
+        }
     };
-    if st.engine.is_active_delimiter(ch) {
-        maybe_preload_macro_clipboard(st);
+    if !clipboard_ready && st.engine.is_active_delimiter(ch) && macro_needs_clipboard(st, ch) {
+        return KeyDecision::NeedsClipboard;
     }
     let trailing = if ch == ' ' { Some(VK_SPACE) } else { None };
     map_action(
@@ -909,7 +1216,11 @@ fn is_hotkey_repeat(st: &mut AppState, vk: u16, now: Instant) -> bool {
 fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecision {
     let fg_now = unsafe { GetForegroundWindow() } as usize;
     if crate::ui_popup::is_popup_hwnd(fg_now) {
-        with_state(|st| st.ctrl_shift = CtrlShiftTap::Idle);
+        with_state(|st| {
+            track_modifiers(st, vk, is_down);
+            track_caps_lock_key(st, vk, is_down);
+            st.ctrl_shift = CtrlShiftTap::Idle;
+        });
         return KeyDecision::Pass;
     }
     let cached_fg = with_state(|st| st.fg_hwnd);
@@ -920,17 +1231,13 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
 
     let mut fx = KeySideEffects::new();
 
-    let decision = with_state(|st| {
+    let mut typing_focus = ptr::null_mut();
+    let mut decision = with_state(|st| {
+        track_modifiers(st, vk, is_down);
         let hold_key = st.engine.config().hold_english_key;
-        update_modifier_flags(st, hold_key, vk, is_down);
         if crate::ui_extras::is_typing_preview(fg_now) || st.keyboard_relayed {
             st.ctrl_shift = CtrlShiftTap::Idle;
-            if vk == VK_CAPITAL {
-                if is_down && !st.caps_key_down {
-                    st.caps_lock_on = !st.caps_lock_on;
-                }
-                st.caps_key_down = is_down;
-            }
+            track_caps_lock_key(st, vk, is_down);
             return KeyDecision::Pass;
         }
         if is_down
@@ -941,6 +1248,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
         }
         if st.suspend_typing_for_hotkey {
             st.ctrl_shift = CtrlShiftTap::Idle;
+            track_caps_lock_key(st, vk, is_down);
             return KeyDecision::Pass;
         }
         if let Some(d) = handle_hold_english(st, hold_key, vk, is_down, is_up, &mut fx) {
@@ -951,16 +1259,8 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
             st.ctrl_shift = CtrlShiftTap::Idle;
             return d;
         }
-        if vk == VK_CAPITAL {
-            if is_down && !st.caps_key_down {
-                st.caps_key_down = true;
-                if !st.ctrl_down && !st.alt_down && !st.win_down {
-                    st.caps_lock_on = !st.caps_lock_on;
-                }
-            } else if is_up {
-                st.caps_key_down = false;
-            }
-        }
+        track_caps_lock_key(st, vk, is_down);
+        track_alt_tap(st, vk, is_down);
         if is_down && matches!(vk, VK_TAB | VK_RETURN) && st.engine.config().show_caret_osd {
             fx.notify_hwnd = st.main_window();
             if fx.caret_osd.is_none() {
@@ -979,8 +1279,19 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
         if let Some(d) = check_hotkey_decision(st, vk, is_down, is_up, &mut fx) {
             return d;
         }
-        dispatch_typing_key(st, vk, scan, focus)
+        typing_focus = focus;
+        dispatch_typing_key(st, vk, scan, focus, false)
     });
+    if matches!(decision, KeyDecision::NeedsClipboard) {
+        let (clipboard, in_time) = read_clipboard_for_macro();
+        decision = with_state(|st| {
+            finish_with_clipboard(st, vk, scan, typing_focus, clipboard, in_time)
+        });
+    }
+
+    if fx.mask_modifier_tap {
+        send_mask_key();
+    }
 
     if fx.send_os_capslock {
         send_capslock_tap();
@@ -1079,10 +1390,29 @@ fn map_action(
     }
 }
 
-fn translate_vk_to_char(vk: u16, scan: u32, shift_down: bool, caps_on: bool) -> Option<char> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyText {
+    None,
+    Char(char),
+    Untracked,
+}
+
+fn key_text(count: i32, unit: u16) -> KeyText {
+    match count {
+        0 => KeyText::None,
+        1 => match char::from_u32(u32::from(unit)) {
+            Some(ch) if ch.is_control() => KeyText::None,
+            Some(ch) => KeyText::Char(ch),
+            None => KeyText::Untracked,
+        },
+        _ => KeyText::Untracked,
+    }
+}
+
+fn translate_vk_to_char(vk: u16, scan: u32, shift_down: bool, caps_on: bool) -> KeyText {
     let mut state = [0u8; 256];
     let _ = unsafe { GetKeyboardState(state.as_mut_ptr()) };
-    if shift_down || unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0 {
+    if shift_down || key_is_down(VK_SHIFT) {
         state[VK_SHIFT as usize] = 0x80;
     } else {
         state[VK_SHIFT as usize] = 0;
@@ -1113,10 +1443,7 @@ fn translate_vk_to_char(vk: u16, scan: u32, shift_down: bool, caps_on: bool) -> 
             hkl,
         )
     };
-    if count != 1 {
-        return None;
-    }
-    char::from_u32(out[0] as u32).filter(|c| !c.is_control())
+    key_text(count, out[0])
 }
 
 #[cfg(test)]
@@ -1174,6 +1501,254 @@ mod tests {
         desk.pointer_left();
         desk.capture_mouse();
         assert_ne!(letters_touched_here("vieejt"), 0);
+    }
+
+    fn typing_state(cfg: Config) -> AppState {
+        AppState::new(Config { disable_on_non_us_layout: false, ..cfg })
+    }
+
+    fn press(st: &mut AppState, vk: u16) -> KeyDecision {
+        track_modifiers(st, vk, true);
+        dispatch_typing_key(st, vk, 0, ptr::null_mut(), false)
+    }
+
+    fn press_letters(st: &mut AppState, keys: &str) {
+        for key in keys.bytes() {
+            press(st, u16::from(key.to_ascii_uppercase()));
+        }
+    }
+
+    #[test]
+    fn a_remapped_ctrl_shortcut_reaches_the_app_instead_of_adding_a_tone() {
+        let mut st = typing_state(Config::default());
+        press_letters(&mut st, "to");
+        assert_eq!(st.engine.current_word(), "to");
+        crate::state::test_keys::hold(&[VK_LCONTROL]);
+        assert!(matches!(press(&mut st, b'S'.into()), KeyDecision::Pass));
+        assert!(st.ctrl_down);
+        assert_eq!(st.engine.current_word(), "");
+        crate::state::test_keys::hold(&[]);
+        press_letters(&mut st, "to");
+        assert!(!st.ctrl_down);
+        assert!(matches!(press(&mut st, b'S'.into()), KeyDecision::Inject(_)));
+    }
+
+    #[test]
+    fn a_win_key_released_on_the_lock_screen_does_not_block_ctrl_shift() {
+        let mut st = AppState::new(Config::default());
+        track_modifiers(&mut st, VK_LWIN, true);
+        assert!(st.win_down);
+        let mut switched = false;
+        for (vk, down, held) in [
+            (VK_LCONTROL, true, &[][..]),
+            (VK_LSHIFT, true, &[VK_LCONTROL][..]),
+            (VK_LSHIFT, false, &[VK_LCONTROL, VK_LSHIFT][..]),
+            (VK_LCONTROL, false, &[VK_LCONTROL][..]),
+        ] {
+            crate::state::test_keys::hold(held);
+            let mut fx = KeySideEffects::new();
+            track_modifiers(&mut st, vk, down);
+            check_hotkey_decision(&mut st, vk, down, !down, &mut fx);
+            switched |= fx.should_save;
+        }
+        crate::state::test_keys::hold(&[]);
+        assert!(switched);
+    }
+
+    #[test]
+    fn a_swallowed_hold_key_is_not_read_back_as_a_held_modifier() {
+        let mut st = AppState::new(Config {
+            hold_english_key: HoldEnglishKey::RightCtrl,
+            ..Config::default()
+        });
+        track_modifiers(&mut st, VK_RCONTROL, true);
+        assert!(!st.ctrl_down);
+        track_modifiers(&mut st, b'A'.into(), true);
+        assert!(!st.ctrl_down);
+    }
+
+    #[test]
+    fn keys_typed_by_another_program_end_the_current_word() {
+        let mut st = typing_state(Config::default());
+        press_letters(&mut st, "ma");
+        for harmless in [VK_LSHIFT, VK_MASK, VK_NUMLOCK, VK_F24, 0xAD] {
+            note_foreign_key(&mut st, harmless, true);
+        }
+        note_foreign_key(&mut st, b'X'.into(), false);
+        assert_eq!(st.engine.current_word(), "ma");
+        note_foreign_key(&mut st, b'X'.into(), true);
+        assert_eq!(st.engine.current_word(), "");
+        assert!(matches!(press(&mut st, b'S'.into()), KeyDecision::Pass));
+
+        press_letters(&mut st, "baf");
+        note_foreign_key(&mut st, VK_BACK, true);
+        assert_eq!(st.engine.current_word(), "");
+        let caps = st.caps_lock_on;
+        note_foreign_key(&mut st, VK_CAPITAL, true);
+        assert_ne!(st.caps_lock_on, caps);
+    }
+
+    #[test]
+    fn two_shift_clicks_do_not_switch_the_mode() {
+        let mut st = AppState::new(Config {
+            switch_preset: SwitchPreset::ShiftShift,
+            ..Config::default()
+        });
+        for msg in [WM_LBUTTONDOWN, WM_MOUSEWHEEL] {
+            for _ in 0..2 {
+                assert!(!hotkey_event(&mut st, VK_LSHIFT, true));
+                handle_mouse_action(&mut st, msg);
+                assert!(!hotkey_event(&mut st, VK_LSHIFT, false));
+            }
+        }
+        assert!(!hotkey_event(&mut st, VK_LSHIFT, true));
+        assert!(!hotkey_event(&mut st, VK_LSHIFT, false));
+        assert!(!hotkey_event(&mut st, VK_LSHIFT, true));
+        assert!(hotkey_event(&mut st, VK_LSHIFT, false));
+    }
+
+    #[test]
+    fn hotkeys_with_alt_or_win_ask_for_a_mask_key() {
+        let combo = |alt, win_cmd, ctrl| mskey_core::HotkeyCombo {
+            ctrl,
+            alt,
+            shift: false,
+            win_cmd,
+            key_code: u32::from(b'J'),
+        };
+        for (alt, win, ctrl) in [(true, false, false), (false, true, false), (false, false, true)] {
+            for slot in 0..3 {
+                let mut cfg = Config { switch_preset: SwitchPreset::Custom, ..Config::default() };
+                match slot {
+                    0 => cfg.custom_switch_hotkey = combo(alt, win, ctrl),
+                    1 => cfg.clipboard_convert_hotkey = combo(alt, win, ctrl),
+                    _ => cfg.convert_selection_hotkey = combo(alt, win, ctrl),
+                }
+                let mut st = AppState::new(cfg);
+                (st.alt_down, st.win_down, st.ctrl_down) = (alt, win, ctrl);
+                let mut fx = KeySideEffects::new();
+                let decision = check_hotkey_decision(&mut st, b'J'.into(), true, false, &mut fx);
+                assert!(matches!(decision, Some(KeyDecision::Consume)), "slot {slot}");
+                assert_eq!(fx.mask_modifier_tap, !ctrl, "slot {slot}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_clipboard_is_read_only_for_a_word_that_needs_it() {
+        let macro_entry = |shortcut: &str, expansion: &str| mskey_core::MacroEntry {
+            shortcut: shortcut.into(),
+            expansion: expansion.into(),
+            enabled: true,
+        };
+        let mut st = typing_state(Config {
+            macro_enabled: true,
+            macros: vec![macro_entry("dan", "[{clipboard}]"), macro_entry("fn", "x")],
+            ..Config::default()
+        });
+        for word in ["mot", "fn"] {
+            press_letters(&mut st, word);
+            assert!(!matches!(press(&mut st, VK_SPACE), KeyDecision::NeedsClipboard), "{word}");
+        }
+        press_letters(&mut st, "dan");
+        assert!(matches!(press(&mut st, VK_SPACE), KeyDecision::NeedsClipboard));
+        let done = finish_with_clipboard(
+            &mut st, VK_SPACE, 0, ptr::null_mut(), Some("abc".into()), true,
+        );
+        assert!(matches!(done, KeyDecision::Inject(p) if p.text == "[abc]"));
+
+        press_letters(&mut st, "dan");
+        assert!(matches!(press(&mut st, VK_SPACE), KeyDecision::NeedsClipboard));
+        let late = finish_with_clipboard(&mut st, VK_SPACE, 0, ptr::null_mut(), None, false);
+        assert!(matches!(late, KeyDecision::Pass));
+        assert_eq!(st.engine.current_word(), "");
+    }
+
+    #[test]
+    fn backspace_after_tab_or_enter_does_not_bring_back_the_previous_field() {
+        for boundary in [VK_TAB, VK_RETURN] {
+            let mut st = typing_state(Config::default());
+            press_letters(&mut st, "ba");
+            press(&mut st, boundary);
+            assert!(matches!(press(&mut st, VK_BACK), KeyDecision::Pass));
+            press_letters(&mut st, "an");
+            assert_eq!(st.engine.current_word(), "an");
+        }
+    }
+
+    #[test]
+    fn dead_keys_the_menu_key_and_a_lone_alt_end_the_word() {
+        assert_eq!(key_text(-1, 0x27), KeyText::Untracked);
+        assert_eq!(key_text(2, 0x27), KeyText::Untracked);
+        assert_eq!(key_text(0, 0), KeyText::None);
+        assert_eq!(key_text(1, 0x1B), KeyText::None);
+        assert_eq!(key_text(1, 0x61), KeyText::Char('a'));
+        assert_eq!(key_text(1, 0xD800), KeyText::Untracked);
+
+        let mut st = typing_state(Config::default());
+        press_letters(&mut st, "to");
+        press(&mut st, VK_APPS);
+        assert_eq!(st.engine.current_word(), "");
+
+        press_letters(&mut st, "to");
+        track_alt_tap(&mut st, VK_LMENU, true);
+        track_alt_tap(&mut st, VK_LMENU, true);
+        assert_eq!(st.engine.current_word(), "to");
+        track_alt_tap(&mut st, VK_LMENU, false);
+        assert_eq!(st.engine.current_word(), "");
+        assert!(matches!(press(&mut st, b'F'.into()), KeyDecision::Pass));
+
+        st.engine.reset_all();
+        press_letters(&mut st, "to");
+        track_alt_tap(&mut st, VK_LMENU, true);
+        track_alt_tap(&mut st, b'Z'.into(), true);
+        track_alt_tap(&mut st, b'Z'.into(), false);
+        track_alt_tap(&mut st, VK_LMENU, false);
+        assert_eq!(st.engine.current_word(), "to");
+    }
+
+    #[test]
+    fn hooks_are_reinstalled_only_when_they_look_dead() {
+        let on_time = Duration::from_millis(5010);
+        assert_eq!(reinstall_reason(false, on_time, 0, None), None);
+        assert_eq!(reinstall_reason(false, on_time, -40, None), None);
+        assert_eq!(reinstall_reason(true, on_time, 0, None), Some("missing"));
+        assert_eq!(reinstall_reason(false, Duration::from_secs(9), 0, None), Some("stalled"));
+        assert_eq!(reinstall_reason(false, on_time, 2500, None), Some("silent"));
+        let recent = Some(Duration::from_secs(5));
+        assert_eq!(reinstall_reason(false, on_time, 2500, recent), None);
+        assert_eq!(reinstall_reason(false, on_time, 2500, Some(SILENT_RETRY)), Some("silent"));
+    }
+
+    #[test]
+    fn a_macro_does_not_wait_for_the_clipboard_after_the_hook_ran_out_of_time() {
+        let _call = HookCall::entered_at(Instant::now() - crate::hook_send::hook_budget());
+        assert_eq!(read_clipboard_for_macro(), (None, false));
+    }
+
+    #[test]
+    fn only_a_dead_keyboard_hook_makes_the_typing_state_stale() {
+        assert!(keys_went_unseen("missing", true));
+        assert!(!keys_went_unseen("missing", false));
+        assert!(keys_went_unseen("stalled", false));
+        assert!(keys_went_unseen("silent", false));
+        for pending in [false, true] {
+            assert!(caps_lock_is_settled("missing", pending));
+            assert!(caps_lock_is_settled("silent", pending));
+            assert_eq!(caps_lock_is_settled("stalled", pending), !pending);
+        }
+    }
+
+    #[test]
+    fn caps_lock_is_counted_once_per_press_with_any_modifier() {
+        let mut st = AppState::new(Config::default());
+        st.ctrl_down = true;
+        track_caps_lock_key(&mut st, VK_CAPITAL, true);
+        track_caps_lock_key(&mut st, VK_CAPITAL, true);
+        assert!(st.caps_lock_on);
+        track_caps_lock_key(&mut st, VK_CAPITAL, false);
+        track_caps_lock_key(&mut st, VK_CAPITAL, true);
+        assert!(!st.caps_lock_on);
     }
 
     #[test]
@@ -1311,6 +1886,7 @@ mod tests {
             browser_suggest_2: false,
             use_clipboard: false,
             standard_key_send: false,
+            scan_code_keys: false,
             compatible_hook: false,
             paste_via_shift_insert: false,
             send_delay_ms: 0,
@@ -1435,7 +2011,9 @@ mod tests {
                     let vk = ch.to_ascii_uppercase() as u16;
                     assert_eq!(forward_typing_key_with(vk, literal, submit), Delivery::Complete);
                 }
-                KeyDecision::Consume => panic!("unexpected swallowed key"),
+                KeyDecision::Consume | KeyDecision::NeedsClipboard => {
+                    panic!("unexpected swallowed key")
+                }
             }
             field.deliver(&mut queued, events_to_deliver(ch));
         }

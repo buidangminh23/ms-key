@@ -9,7 +9,7 @@ use std::ptr;
 use mskey_core::{Config, Engine, EngineAction, InputMethod};
 
 use crate::config_store::{
-    export_config_json, import_config_json, load_last_esc_word, save_last_esc_word,
+    export_config_json, load_last_esc_word, local_utc_offset_secs, save_last_esc_word,
 };
 use crate::gio_ffi::cstr;
 use crate::gtk_dialogs::pick_file_path;
@@ -20,19 +20,23 @@ use crate::gtk_ffi::{
     gtk_scrolled_window_set_policy,
     gtk_spin_button_get_value_as_int, gtk_spin_button_new_with_range, gtk_spin_button_set_value,
     gtk_text_buffer_delete, gtk_text_buffer_get_insert, gtk_text_buffer_get_iter_at_mark,
-    gtk_text_buffer_get_iter_at_offset, gtk_text_buffer_insert_at_cursor, gtk_text_iter_get_offset,
+    gtk_text_buffer_get_iter_at_offset, gtk_text_buffer_insert_at_cursor, gtk_text_buffer_place_cursor,
+    gtk_text_iter_get_offset,
     gtk_text_view_get_buffer, gtk_text_view_new, gtk_widget_destroy, gtk_widget_grab_focus,
     gtk_widget_set_hexpand, gtk_widget_set_size_request, gtk_widget_set_vexpand,
 };
 use crate::gtk_helpers::{
     create_modal_gtk, get_input_method, get_toggle, make_button, make_check, make_entry_placeholder,
-    make_frame, make_hbox, make_input_method_combo, make_label, make_vbox, pack, read_entry,
-    read_textview, run_modal_gtk, set_input_method, set_label_text, set_toggle, write_textview,
+    make_frame, make_hbox, make_input_method_combo, make_label, make_vbox, pack, read_clipboard_gtk,
+    read_entry, read_textview, run_modal_gtk, set_input_method, set_label_text, set_toggle,
+    show_info_modal, write_textview,
 };
 use crate::keyval::{
     IBUS_CONTROL_MASK, IBUS_MOD1_MASK, IBUS_MOD4_MASK, KEY_BACKSPACE, KEY_ESCAPE,
-    is_modifier_keyval, is_navigation_keyval, keyval_to_char,
+    KEY_KP_ENTER, KEY_KP_TAB, KEY_RETURN, KEY_TAB, is_modifier_keyval, is_navigation_keyval,
+    keyval_to_char,
 };
+use crate::linux_extra::{import_json_over, read_text_file};
 use crate::gtk_theme::{add_css_class, set_language_button};
 
 struct ExtrasWidgets {
@@ -115,7 +119,7 @@ pub fn show_sandbox_dialog(parent: *mut GtkWindow, cfg: Config) {
     pack(root, footer, false, false, 0);
     unsafe { gtk_container_add(dialog, root) };
 
-    let state = SandboxWidgets { engine: Engine::new(cfg), editor, mode_button, preview_hint };
+    let state = SandboxWidgets { engine: sandbox_engine(cfg), editor, mode_button, preview_hint };
     sync_sandbox_controls(&state);
     SANDBOX_DLG.with(|cell| *cell.borrow_mut() = Some(state));
     connect_signal(method, "changed", on_sandbox_method as *const c_void, 0);
@@ -128,6 +132,36 @@ pub fn show_sandbox_dialog(parent: *mut GtkWindow, cfg: Config) {
     unsafe { gtk_widget_grab_focus(editor) };
     run_modal_gtk(dialog);
     SANDBOX_DLG.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn sandbox_engine(cfg: Config) -> Engine {
+    let wants_clipboard = cfg.macros.iter().any(|m| m.enabled && m.expansion.contains("{clipboard}"));
+    let mut engine = Engine::new(cfg);
+    engine.set_clock_offset_secs(i64::from(local_utc_offset_secs()));
+    if wants_clipboard {
+        engine.set_clipboard_text(Some(read_clipboard_gtk()));
+    }
+    engine
+}
+
+fn sandbox_action(engine: &mut Engine, keyval: u32) -> Option<EngineAction> {
+    match keyval {
+        KEY_ESCAPE => Some(engine.process_escape()),
+        KEY_BACKSPACE => Some(engine.process_backspace()),
+        KEY_TAB | KEY_KP_TAB | KEY_RETURN | KEY_KP_ENTER => {
+            let delimiter = if matches!(keyval, KEY_TAB | KEY_KP_TAB) { '\t' } else { '\n' };
+            let action = engine.process_key(delimiter);
+            if action == EngineAction::PassThrough {
+                engine.reset_word();
+            }
+            Some(action)
+        }
+        _ if is_navigation_keyval(keyval) => {
+            engine.reset_word();
+            None
+        }
+        _ => Some(engine.process_key(keyval_to_char(keyval)?)),
+    }
 }
 
 fn sync_sandbox_controls(state: &SandboxWidgets) {
@@ -270,25 +304,51 @@ unsafe extern "C" fn on_extras_changed(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_extras_export(_: *mut GtkWidget, _: *mut c_void) {
+    const TITLE: &str = "Xuất cấu hình JSON";
     read_extras_widgets();
     let pair = EXTRAS_DLG.with(|c| c.borrow().as_ref().map(|w| (w.dlg, w.cfg.clone())));
     if let Some((dlg, cfg)) = pair
-        && let Some(path) = pick_file_path(dlg, "Xuất cấu hình JSON", true, "mskey-config.json") {
-            let _ = export_config_json(Path::new(&path), &cfg);
-        }
+        && let Some(path) = pick_file_path(dlg, TITLE, true, "mskey-config.json")
+    {
+        let message = match export_config_json(Path::new(&path), &cfg) {
+            Ok(()) => format!("Đã xuất cấu hình ra {path}."),
+            Err(err) => format!("Không xuất được cấu hình. {err}"),
+        };
+        show_info_modal(dlg, TITLE, &message);
+    }
 }
 
 unsafe extern "C" fn on_extras_import(_: *mut GtkWidget, _: *mut c_void) {
-    let dlg = EXTRAS_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg).unwrap_or(ptr::null_mut()));
-    if let Some(path) = pick_file_path(dlg, "Nhập cấu hình JSON", false, "")
-        && let Ok(imported) = import_config_json(Path::new(&path)) {
+    const TITLE: &str = "Nhập cấu hình JSON";
+    read_extras_widgets();
+    let Some((dlg, current)) = EXTRAS_DLG.with(|c| c.borrow().as_ref().map(|w| (w.dlg, w.cfg.clone())))
+    else {
+        return;
+    };
+    let Some(path) = pick_file_path(dlg, TITLE, false, "") else {
+        return;
+    };
+    let message = match read_text_file(Path::new(&path)).and_then(|raw| import_json_over(&current, &raw)) {
+        Ok((imported, lossy)) => {
+            let mut message = format!(
+                "Đã đọc cấu hình, tổng cộng {} mục gõ tắt và {} từ trong từ điển. Bấm Lưu để áp dụng.",
+                imported.macros.len(),
+                imported.user_dict_words.len()
+            );
+            if lossy {
+                message.push_str(" Vài mục không đọc được đã bị bỏ qua.");
+            }
             EXTRAS_DLG.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.cfg = imported;
                 }
             });
             sync_extras_widgets();
+            message
         }
+        Err(err) => format!("Không nhập được cấu hình. {err}"),
+    };
+    show_info_modal(dlg, TITLE, &message);
 }
 
 unsafe extern "C" fn on_sandbox_clear(_: *mut GtkWidget, _: *mut c_void) {
@@ -351,29 +411,22 @@ unsafe extern "C" fn on_sandbox_key(
         });
         return 0;
     }
-    let action = SANDBOX_DLG.with(|c| {
+    let outcome = SANDBOX_DLG.with(|c| {
         let mut b = c.borrow_mut();
-        let st = b.as_mut()?;
-        if e.keyval == KEY_ESCAPE {
-            let act = st.engine.process_escape();
-            let word = st.engine.last_word_for_dict();
-            save_last_esc_word(word.as_deref());
-            LAST_SANDBOX_ESC.with(|lc| *lc.borrow_mut() = word);
-            return Some(act);
-        }
-        if e.keyval == KEY_BACKSPACE {
-            return Some(st.engine.process_backspace());
-        }
-        if is_navigation_keyval(e.keyval) {
-            st.engine.reset_word();
+        let engine = &mut b.as_mut()?.engine;
+        let Some(EngineAction::Replace { backspaces, text }) = sandbox_action(engine, e.keyval) else {
             return None;
-        }
-        let ch = keyval_to_char(e.keyval)?;
-        Some(st.engine.process_key(ch))
+        };
+        let undone = if e.keyval == KEY_ESCAPE { engine.last_word_for_dict() } else { None };
+        Some((backspaces, text, engine.take_pending_cursor_left(), undone))
     });
-    let Some(EngineAction::Replace { backspaces, text }) = action else {
+    let Some((backspaces, text, cursor_left, undone)) = outcome else {
         return 0;
     };
+    if undone.is_some() {
+        save_last_esc_word(undone.as_deref());
+        LAST_SANDBOX_ESC.with(|last| *last.borrow_mut() = undone);
+    }
     unsafe {
         let buf = gtk_text_view_get_buffer(tv);
         let mark = gtk_text_buffer_get_insert(buf);
@@ -389,6 +442,14 @@ unsafe extern "C" fn on_sandbox_key(
         if !text.is_empty() {
             let ct = cstr(&text);
             gtk_text_buffer_insert_at_cursor(buf, ct.as_ptr(), -1);
+        }
+        if cursor_left > 0 {
+            let mut caret = GtkTextIter { dummy: [0; 80] };
+            gtk_text_buffer_get_iter_at_mark(buf, &mut caret, mark);
+            let steps = c_int::try_from(cursor_left).unwrap_or(c_int::MAX);
+            let target = gtk_text_iter_get_offset(&caret).saturating_sub(steps).max(0);
+            gtk_text_buffer_get_iter_at_offset(buf, &mut caret, target);
+            gtk_text_buffer_place_cursor(buf, &caret);
         }
     }
     1
@@ -406,29 +467,22 @@ fn dedup_words(words: Vec<String>) -> Vec<String> {
     out
 }
 
+fn merge_visible_words(all: &[String], displayed: &[String], visible: &[String]) -> Vec<String> {
+    let was_displayed: HashSet<String> = displayed.iter().map(|w| w.to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    let hidden = all.iter().filter(|w| !was_displayed.contains(&w.to_lowercase()));
+    hidden.chain(visible).filter(|w| seen.insert(w.to_lowercase())).cloned().collect()
+}
+
 fn sync_visible_into_all(st: &mut DictWidgets) {
-    let edited_visible: Vec<String> = read_textview(st.tv)
+    let visible: Vec<String> = read_textview(st.tv)
         .lines()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    let was_displayed: HashSet<String> =
-        st.displayed_words.iter().map(|w| w.to_lowercase()).collect();
-    let mut merged = Vec::new();
-    let mut seen = HashSet::new();
-    for w in &st.all_words {
-        let low = w.to_lowercase();
-        if !was_displayed.contains(&low) && seen.insert(low) {
-            merged.push(w.clone());
-        }
-    }
-    for w in edited_visible {
-        if seen.insert(w.to_lowercase()) {
-            merged.push(w);
-        }
-    }
-    st.all_words = merged;
+    st.all_words = merge_visible_words(&st.all_words, &st.displayed_words, &visible);
+    st.displayed_words = visible;
 }
 
 fn apply_dict_filter(st: &mut DictWidgets) {
@@ -554,32 +608,39 @@ unsafe extern "C" fn on_dict_add_esc(_: *mut GtkWidget, _: *mut c_void) {
 }
 
 unsafe extern "C" fn on_dict_import(_: *mut GtkWidget, _: *mut c_void) {
+    const TITLE: &str = "Nhập từ điển cá nhân (.txt)";
     let dlg = DICT_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg).unwrap_or(ptr::null_mut()));
-    if let Some(path) = pick_file_path(dlg, "Nhập từ điển cá nhân (.txt)", false, "")
-        && let Ok(raw) = fs::read_to_string(path)
-    {
-        let imported = Config::parse_user_dict_text(&raw);
-        DICT_DLG.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                sync_visible_into_all(st);
-                let before = st.all_words.len();
-                for w in imported {
-                    if !st.all_words.iter().any(|ex| ex.eq_ignore_ascii_case(&w)) {
-                        st.all_words.push(w);
-                    }
+    let Some(path) = pick_file_path(dlg, TITLE, false, "") else {
+        return;
+    };
+    let imported = match read_text_file(Path::new(&path)) {
+        Ok(raw) => Config::parse_user_dict_text(&raw),
+        Err(err) => {
+            show_info_modal(dlg, TITLE, &format!("Không nhập được từ điển. {err}"));
+            return;
+        }
+    };
+    DICT_DLG.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            sync_visible_into_all(st);
+            let before = st.all_words.len();
+            for w in imported {
+                if !st.all_words.iter().any(|ex| ex.eq_ignore_ascii_case(&w)) {
+                    st.all_words.push(w);
                 }
-                let added = st.all_words.len().saturating_sub(before);
-                apply_dict_filter(st);
-                set_label_text(
-                    st.lbl_status,
-                    &format!("Đã nhập {added} từ mới (tổng {} từ)", st.all_words.len()),
-                );
             }
-        });
-    }
+            let added = st.all_words.len().saturating_sub(before);
+            apply_dict_filter(st);
+            set_label_text(
+                st.lbl_status,
+                &format!("Đã nhập {added} từ mới (tổng {} từ)", st.all_words.len()),
+            );
+        }
+    });
 }
 
 unsafe extern "C" fn on_dict_export(_: *mut GtkWidget, _: *mut c_void) {
+    const TITLE: &str = "Xuất từ điển cá nhân (.txt)";
     let pair = DICT_DLG.with(|c| {
         let mut b = c.borrow_mut();
         let st = b.as_mut()?;
@@ -588,14 +649,16 @@ unsafe extern "C" fn on_dict_export(_: *mut GtkWidget, _: *mut c_void) {
         Some((st.dlg, tmp.format_user_dict_text(), st.all_words.len()))
     });
     if let Some((dlg, txt, count)) = pair
-        && let Some(path) = pick_file_path(dlg, "Xuất từ điển cá nhân (.txt)", true, "user-dict.txt")
-        && fs::write(path, txt).is_ok()
+        && let Some(path) = pick_file_path(dlg, TITLE, true, "user-dict.txt")
     {
-        DICT_DLG.with(|c| {
-            if let Some(st) = c.borrow().as_ref() {
-                set_label_text(st.lbl_status, &format!("Đã xuất {count} từ ra tệp .txt"));
-            }
-        });
+        match fs::write(path, txt) {
+            Ok(()) => DICT_DLG.with(|c| {
+                if let Some(st) = c.borrow().as_ref() {
+                    set_label_text(st.lbl_status, &format!("Đã xuất {count} từ ra tệp .txt"));
+                }
+            }),
+            Err(err) => show_info_modal(dlg, TITLE, &format!("Không xuất được từ điển. {err}")),
+        }
     }
 }
 
@@ -616,5 +679,59 @@ unsafe extern "C" fn on_dict_save(_: *mut GtkWidget, _: *mut c_void) {
 unsafe extern "C" fn on_dict_cancel(_: *mut GtkWidget, _: *mut c_void) {
     if let Some(dlg) = DICT_DLG.with(|c| c.borrow().as_ref().map(|w| w.dlg)) {
         unsafe { gtk_widget_destroy(dlg) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mskey_core::MacroEntry;
+
+    use super::*;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn engine_with_macro(expansion: &str, tab_only: bool) -> Engine {
+        Engine::new(Config {
+            macro_enabled: true,
+            macro_trigger_tab_only: tab_only,
+            macros: vec![MacroEntry { shortcut: "vn".into(), expansion: expansion.into(), enabled: true }],
+            ..Config::default()
+        })
+    }
+
+    #[test]
+    fn a_corrected_word_is_kept_once() {
+        let all = words(&["ẩn", "hiện"]);
+        let first = words(&["hiện", "abx"]);
+        let merged = merge_visible_words(&all, &words(&["hiện"]), &first);
+        assert_eq!(merged, words(&["ẩn", "hiện", "abx"]));
+        let second = merge_visible_words(&merged, &first, &words(&["hiện", "abc"]));
+        assert_eq!(second, words(&["ẩn", "hiện", "abc"]));
+    }
+
+    #[test]
+    fn tab_and_enter_expand_macros_in_the_sandbox() {
+        for (key, tab_only) in [(KEY_RETURN, false), (KEY_TAB, false), (KEY_TAB, true)] {
+            let mut engine = engine_with_macro("Việt {cursor}Nam", tab_only);
+            for ch in ['v', 'n'] {
+                sandbox_action(&mut engine, ch as u32);
+            }
+            let Some(EngineAction::Replace { text, .. }) = sandbox_action(&mut engine, key) else {
+                panic!("the macro did not expand");
+            };
+            assert!(text.starts_with("Việt Nam"));
+            assert!(engine.take_pending_cursor_left() >= 3);
+        }
+    }
+
+    #[test]
+    fn escape_without_an_undo_is_passed_through() {
+        let mut engine = Engine::new(Config::default());
+        for ch in "ban".chars() {
+            sandbox_action(&mut engine, ch as u32);
+        }
+        assert_eq!(sandbox_action(&mut engine, KEY_ESCAPE), Some(EngineAction::PassThrough));
     }
 }

@@ -219,10 +219,11 @@ pub fn checksum_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
         })
 }
 
-fn norm_arch(arch: &str) -> (&'static str, &'static str) {
+fn norm_arch(arch: &str) -> Option<(&'static str, &'static str)> {
     match arch.to_ascii_lowercase().as_str() {
-        "aarch64" | "arm64" => ("arm64", "arm64"),
-        _ => ("x64", "amd64"),
+        "aarch64" | "arm64" => Some(("arm64", "arm64")),
+        "x86_64" | "amd64" | "x64" => Some(("x64", "amd64")),
+        _ => None,
     }
 }
 
@@ -235,7 +236,7 @@ pub fn preferred_windows_asset<'a>(
     arch: &str,
     prefer_installer: bool,
 ) -> Option<&'a ReleaseAsset> {
-    let (win_arch, _) = norm_arch(arch);
+    let (win_arch, _) = norm_arch(arch)?;
     let matches_win = |name: &str| {
         let low = name.to_ascii_lowercase();
         !is_cli_asset(&low) && (low.contains("windows") || low.contains("-win-"))
@@ -272,12 +273,6 @@ pub fn preferred_windows_asset<'a>(
                 matches_win(&a.name) && low.ends_with(".exe") && arch_matches(&a.name)
             })
         })
-        .or_else(|| {
-            assets.iter().find(|a| {
-                let low = a.name.to_ascii_lowercase();
-                matches_win(&a.name) && (low.ends_with(".zip") || low.ends_with(".exe"))
-            })
-        })
 }
 
 pub fn preferred_linux_asset<'a>(
@@ -285,7 +280,7 @@ pub fn preferred_linux_asset<'a>(
     arch: &str,
     prefer_deb: bool,
 ) -> Option<&'a ReleaseAsset> {
-    let (_, lin_arch) = norm_arch(arch);
+    let (_, lin_arch) = norm_arch(arch)?;
     let is_deb = |name: &str| {
         let low = name.to_ascii_lowercase();
         !is_cli_asset(&low) && low.ends_with(".deb")
@@ -304,7 +299,6 @@ pub fn preferred_linux_asset<'a>(
         .iter()
         .find(|a| is_tar(&a.name) && arch_ok(&a.name))
         .or_else(|| assets.iter().find(|a| is_deb(&a.name) && arch_ok(&a.name)))
-        .or_else(|| assets.iter().find(|a| is_tar(&a.name)))
 }
 
 pub fn preferred_macos_asset(assets: &[ReleaseAsset], prefer_zip: bool) -> Option<&ReleaseAsset> {
@@ -333,12 +327,13 @@ pub fn preferred_cli_asset<'a>(
     os: &str,
     arch: &str,
 ) -> Option<&'a ReleaseAsset> {
-    let (win_arch, lin_arch) = norm_arch(arch);
+    let (win_arch, lin_arch) = norm_arch(arch)?;
     let os_low = os.to_ascii_lowercase();
     let (os_key, arch_key, ext) = match os_low.as_str() {
         "windows" => ("windows", win_arch, ".zip"),
         "macos" | "darwin" => ("macos", "universal", ".tar.gz"),
-        _ => ("linux", lin_arch, ".tar.gz"),
+        "linux" => ("linux", lin_arch, ".tar.gz"),
+        _ => return None,
     };
     assets.iter().find(|a| {
         let low = a.name.to_ascii_lowercase();

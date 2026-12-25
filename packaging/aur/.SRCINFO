@@ -20,6 +20,6 @@ pkgbase = mskey
 	conflicts = mskey-git
 	options = !lto
 	source = mskey-0.2.24.tar.gz::https://github.com/buidangminh23/ms-key/archive/refs/tags/v0.2.24.tar.gz
-	sha256sums = SKIP
+	sha256sums = 5e2dbfbf01861c09375131268106278a02a9cebdf649e4776fdcfd4259706ab2
 
 pkgname = mskey

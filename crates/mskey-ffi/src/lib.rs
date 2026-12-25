@@ -1,15 +1,20 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, CString, c_char};
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::panic::catch_unwind;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use mskey_core::{
     CaseTransform, Charset, Config, ConvertEncoding, Engine, EngineAction,
     convert_text, convert_with_encoding, detect_convert_encoding, normalize_tone_style, trace,
     update,
 };
+use serde_json::{Map, Value};
 
 pub struct MsKeyHandle {
     engine: Mutex<Engine>,
@@ -51,6 +56,83 @@ fn from_c_str(ptr: *const c_char) -> Option<String> {
         .to_str()
         .ok()
         .map(ToOwned::to_owned)
+}
+
+fn from_c_str_lossy(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+}
+
+fn load_config(config_json: *const c_char) -> Option<Config> {
+    from_c_str_lossy(config_json)
+        .and_then(|raw| Config::load_json(&raw))
+        .map(|(config, _)| config)
+}
+
+fn read_config_object(path: &Path) -> io::Result<Option<Map<String, Value>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let raw = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    if Config::load_json(raw).is_none() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(serde_json::from_str(raw)?))
+}
+
+fn modified_at(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
+fn replace_file(path: &Path, body: &str) -> io::Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = target.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut staged = target.as_os_str().to_owned();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    let staged = PathBuf::from(staged);
+    let written = File::create(&staged).and_then(|mut file| {
+        file.write_all(body.as_bytes())?;
+        if let Ok(meta) = fs::metadata(&target) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()
+    });
+    let replaced = written.and_then(|()| fs::rename(&staged, &target));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    replaced
+}
+
+fn store_vietnamese_enabled(path: &Path, sync_path: Option<&Path>, enabled: bool) -> io::Result<()> {
+    let local = read_config_object(path)?;
+    let newer_shared = sync_path
+        .filter(|sync| *sync != path && modified_at(sync) > modified_at(path))
+        .and_then(|sync| read_config_object(sync).ok().flatten());
+    let mut fields = match (newer_shared, local) {
+        (Some(mut shared), local) => {
+            let own_sync_path = local.and_then(|mut fields| fields.remove("sync_config_path"));
+            shared.insert(
+                "sync_config_path".to_string(),
+                own_sync_path.unwrap_or_else(|| Value::String(String::new())),
+            );
+            shared
+        }
+        (None, Some(local)) => local,
+        (None, None) => serde_json::from_str(&Config::default().to_json_pretty()?)?,
+    };
+    fields.insert("vietnamese_enabled".to_string(), Value::Bool(enabled));
+    replace_file(path, &serde_json::to_string_pretty(&fields)?)
 }
 
 fn trace_kind(kind: Option<&str>) -> &'static str {
@@ -124,9 +206,7 @@ fn encode_convert_encoding(enc: ConvertEncoding) -> u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mskey_create(config_json: *const c_char) -> *mut MsKeyHandle {
     catch_unwind(|| {
-        let cfg = from_c_str(config_json)
-            .and_then(|raw| Config::from_json_str(&raw).ok())
-            .unwrap_or_default();
+        let cfg = load_config(config_json).unwrap_or_default();
         Box::into_raw(Box::new(MsKeyHandle {
             engine: Mutex::new(Engine::new(cfg)),
         }))
@@ -181,10 +261,7 @@ pub unsafe extern "C" fn mskey_set_config_json(
         let Some(h) = (unsafe { handle.as_ref() }) else {
             return false;
         };
-        let Some(raw) = from_c_str(config_json) else {
-            return false;
-        };
-        let Ok(cfg) = Config::from_json_str(&raw) else {
+        let Some(cfg) = load_config(config_json) else {
             return false;
         };
         let mut guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,9 +274,8 @@ pub unsafe extern "C" fn mskey_set_config_json(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mskey_load_config_json(raw_json: *const c_char) -> *mut c_char {
     catch_unwind(|| {
-        from_c_str(raw_json)
-            .and_then(|raw| Config::load_json(&raw))
-            .and_then(|(cfg, _)| cfg.to_json_pretty().ok())
+        load_config(raw_json)
+            .and_then(|cfg| cfg.to_json_pretty().ok())
             .map(|s| to_c_string(&s))
             .unwrap_or(ptr::null_mut())
     })
@@ -371,7 +447,7 @@ pub unsafe extern "C" fn mskey_set_clipboard_text(
     let _ = catch_unwind(|| {
         if let Some(h) = unsafe { handle.as_ref() } {
             let mut guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
-            guard.set_clipboard_text(from_c_str(text));
+            guard.set_clipboard_text(from_c_str_lossy(text));
         }
     });
 }
@@ -578,6 +654,52 @@ pub unsafe extern "C" fn mskey_is_active_delimiter(handle: *mut MsKeyHandle, cod
         };
         let guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
         guard.is_active_delimiter(ch)
+    })
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mskey_is_word_delimiter(codepoint: u32) -> bool {
+    char::from_u32(codepoint).is_some_and(Engine::is_word_delimiter)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_needs_clipboard(handle: *mut MsKeyHandle, codepoint: u32) -> bool {
+    catch_unwind(|| {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let Some(ch) = char::from_u32(codepoint) else {
+            return false;
+        };
+        let guard = h.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = guard.config();
+        let typed = [guard.current_word(), guard.raw_word()].map(|word| word.to_lowercase());
+        cfg.macro_enabled
+            && (!cfg.macro_trigger_tab_only || ch == '\t')
+            && guard.is_active_delimiter(ch)
+            && !typed[0].is_empty()
+            && cfg.macros.iter().any(|m| {
+                m.enabled
+                    && m.expansion.contains("{clipboard}")
+                    && typed.contains(&m.shortcut.to_lowercase())
+            })
+    })
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mskey_save_vietnamese_enabled(
+    config_path: *const c_char,
+    sync_path: *const c_char,
+    enabled: bool,
+) -> bool {
+    catch_unwind(|| {
+        let Some(path) = from_c_str(config_path).filter(|path| !path.is_empty()) else {
+            return false;
+        };
+        let sync = from_c_str(sync_path).filter(|sync| !sync.is_empty()).map(PathBuf::from);
+        store_vietnamese_enabled(Path::new(&path), sync.as_deref(), enabled).is_ok()
     })
     .unwrap_or(false)
 }

@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use crate::config::Charset;
 use crate::converter::{
     TCVN3_LOWER, VNI_TABLE, apply_case_transform, convert_text, from_tcvn3, from_vni,
@@ -69,24 +71,33 @@ pub fn detect_charset(input: &str) -> Charset {
 
 pub fn detect_convert_encoding(input: &str) -> ConvertEncoding {
     let mut has_non_ascii_latin1 = false;
-    let mut has_wide = false;
+    let mut has_non_ascii_letter = false;
+    let mut has_wide_letter = false;
     for ch in input.chars() {
         if is_combining_vi_mark(ch) {
             return ConvertEncoding::UnicodeComposite;
         }
+        if ch.is_ascii() {
+            continue;
+        }
+        let is_letter = ch.is_alphabetic();
+        has_non_ascii_letter |= is_letter;
         if (ch as u32) > 0x00FF {
-            has_wide = true;
-        } else if !ch.is_ascii() {
+            has_wide_letter |= is_letter;
+        } else {
             has_non_ascii_latin1 = true;
         }
     }
-    if has_wide {
+    if has_wide_letter {
         return ConvertEncoding::Unicode;
     }
     if has_non_ascii_latin1 {
-        return detect_latin1_encoding(input);
+        let detected = detect_latin1_encoding(input);
+        if detected != ConvertEncoding::Unicode || has_non_ascii_letter {
+            return detected;
+        }
     }
-    if count_viqr_cues(input) > 0 {
+    if looks_like_viqr(input) {
         ConvertEncoding::Viqr
     } else {
         ConvertEncoding::Unicode
@@ -115,10 +126,24 @@ pub fn convert_with_encoding(
 
 pub fn to_viqr(unicode: &str) -> String {
     let mut out = String::with_capacity(unicode.len());
-    for ch in unicode.chars() {
+    let mut open_vowel: Option<(BaseVowel, Tone)> = None;
+    let mut after_plain_d = false;
+    let mut chars = unicode.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let previous_vowel = open_vowel.take();
+        let follows_plain_d = std::mem::take(&mut after_plain_d);
         match ch {
             'đ' => out.push_str("dd"),
             'Đ' => out.push_str("DD"),
+            '\\' => out.push_str("\\\\"),
+            'd' | 'D' => {
+                if follows_plain_d || matches!(chars.peek(), Some('đ' | 'Đ')) {
+                    out.push('\\');
+                } else {
+                    after_plain_d = true;
+                }
+                out.push(ch);
+            }
             _ => {
                 if let Some((base, tone, upper)) = decode_vowel(ch) {
                     out.push(encode_vowel(strip_vowel_diacritic(base), Tone::None, upper));
@@ -128,7 +153,11 @@ pub fn to_viqr(unicode: &str) -> String {
                     if let Some(t) = viqr_tone_char(tone) {
                         out.push(t);
                     }
+                    open_vowel = Some((base, tone));
                 } else {
+                    if previous_vowel.is_some_and(|(base, tone)| viqr_would_absorb(base, tone, ch)) {
+                        out.push('\\');
+                    }
                     out.push(ch);
                 }
             }
@@ -137,46 +166,90 @@ pub fn to_viqr(unicode: &str) -> String {
     out
 }
 
+fn viqr_would_absorb(base: BaseVowel, tone: Tone, ch: char) -> bool {
+    tone == Tone::None
+        && (parse_viqr_tone(ch).is_some()
+            || (strip_vowel_diacritic(base) == base && apply_viqr_modifier(base, ch).is_some()))
+}
+
+struct ViqrUnit {
+    ch: char,
+    len: usize,
+    modified: bool,
+    tone: Tone,
+    escaped: bool,
+}
+
+impl ViqrUnit {
+    fn literal(ch: char) -> Self {
+        Self {
+            ch,
+            len: 1,
+            modified: false,
+            tone: Tone::None,
+            escaped: false,
+        }
+    }
+}
+
+fn is_viqr_escape(chars: &[char], backslash: usize) -> bool {
+    let is_d = |idx: usize| matches!(chars.get(idx), Some('d' | 'D'));
+    match chars.get(backslash + 1) {
+        Some('^' | '(' | '+' | '\'' | '`' | '?' | '~' | '.' | '\\') => true,
+        Some('d' | 'D') => {
+            backslash.checked_sub(1).is_some_and(is_d) || (is_d(backslash + 2) && is_d(backslash + 3))
+        }
+        _ => false,
+    }
+}
+
+fn decode_viqr_unit(chars: &[char], start: usize) -> ViqrUnit {
+    let ch = chars[start];
+    if ch == '\\' && is_viqr_escape(chars, start) {
+        return ViqrUnit {
+            len: 2,
+            escaped: true,
+            ..ViqrUnit::literal(chars[start + 1])
+        };
+    }
+    if matches!(ch, 'd' | 'D') && matches!(chars.get(start + 1), Some('d' | 'D')) {
+        return ViqrUnit {
+            len: 2,
+            modified: true,
+            ..ViqrUnit::literal(if ch == 'D' { 'Đ' } else { 'đ' })
+        };
+    }
+    let Some((plain, Tone::None, upper)) = decode_vowel(ch) else {
+        return ViqrUnit::literal(ch);
+    };
+    if strip_vowel_diacritic(plain) != plain {
+        return ViqrUnit::literal(ch);
+    }
+    let mut len = 1;
+    let modifier = chars
+        .get(start + len)
+        .and_then(|&next| apply_viqr_modifier(plain, next));
+    len += usize::from(modifier.is_some());
+    let tone = chars.get(start + len).and_then(|&next| parse_viqr_tone(next));
+    len += usize::from(tone.is_some());
+    let tone = tone.unwrap_or(Tone::None);
+    ViqrUnit {
+        ch: encode_vowel(modifier.unwrap_or(plain), tone, upper),
+        len,
+        modified: modifier.is_some(),
+        tone,
+        escaped: false,
+    }
+}
+
 pub fn from_viqr(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            if matches!(next, '^' | '(' | '+' | '\'' | '`' | '?' | '~' | '.' | '\\') {
-                out.push(next);
-                i += 2;
-                continue;
-            }
-        }
-        if matches!(ch, 'd' | 'D')
-            && i + 1 < chars.len()
-            && matches!(chars[i + 1], 'd' | 'D')
-        {
-            out.push(if ch == 'D' { 'Đ' } else { 'đ' });
-            i += 2;
-            continue;
-        }
-        if let Some((mut base, mut tone, upper)) = decode_vowel(ch)
-            && tone == Tone::None && strip_vowel_diacritic(base) == base {
-                if i + 1 < chars.len()
-                    && let Some(mod_base) = apply_viqr_modifier(base, chars[i + 1]) {
-                        base = mod_base;
-                        i += 1;
-                    }
-                if i + 1 < chars.len()
-                    && let Some(t) = parse_viqr_tone(chars[i + 1]) {
-                        tone = t;
-                        i += 1;
-                    }
-                out.push(encode_vowel(base, tone, upper));
-                i += 1;
-                continue;
-            }
-        out.push(ch);
-        i += 1;
+        let unit = decode_viqr_unit(&chars, i);
+        out.push(unit.ch);
+        i += unit.len;
     }
     out
 }
@@ -188,50 +261,126 @@ fn is_combining_vi_mark(ch: char) -> bool {
     )
 }
 
+#[derive(Default)]
+struct WordEvidence {
+    confirmed: usize,
+    failed: usize,
+}
+
+impl WordEvidence {
+    fn outweighs(&self, unicode_words: usize) -> bool {
+        self.confirmed > unicode_words && self.confirmed > self.failed
+    }
+}
+
+fn is_plausible_vietnamese(word: &str) -> bool {
+    if dict::is_vietnamese_word(word, true) {
+        return true;
+    }
+    let chars: Vec<char> = word.chars().collect();
+    crate::syllable::parse_syllable(&chars, false)
+        .is_some_and(|parsed| crate::syllable::is_valid_complete_syllable(&parsed, false))
+}
+
+fn has_inner_uppercase(word: &str) -> bool {
+    word.chars()
+        .zip(word.chars().skip(1))
+        .any(|(a, b)| a.is_lowercase() && b.is_uppercase())
+}
+
+fn is_letter_product(word: &str) -> bool {
+    let mut chars = word.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next(), chars.next()),
+        (Some(a), Some('×'), Some(b), None) if a.is_ascii_alphabetic() && b.is_ascii_alphabetic()
+    )
+}
+
+fn count_unicode_words(input: &str, decode: impl Fn(&str) -> String) -> usize {
+    input
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_ascii() && word.chars().any(is_vietnamese_letter))
+        .filter(|word| !has_inner_uppercase(word) && decode(word) != *word)
+        .filter(|word| is_plausible_vietnamese(word))
+        .count()
+}
+
+fn is_vietnamese_letter(ch: char) -> bool {
+    !ch.is_ascii() && decode_vowel(ch).is_some()
+}
+
+fn collect_legacy_evidence(
+    input: &str,
+    is_word_char: impl Fn(char) -> bool,
+    decode: impl Fn(&str) -> String,
+) -> WordEvidence {
+    let mut evidence = WordEvidence::default();
+    for word in input.split(|c: char| !is_word_char(c)) {
+        if word.is_ascii() || is_letter_product(word) {
+            continue;
+        }
+        let decoded = decode(word);
+        if decoded == word || decoded.chars().nth(1).is_none() {
+            continue;
+        }
+        if dict::is_vietnamese_word(&decoded, true) {
+            evidence.confirmed += 1;
+        } else if !is_plausible_vietnamese(&decoded) {
+            evidence.failed += 1;
+        }
+    }
+    evidence
+}
+
 fn detect_latin1_encoding(input: &str) -> ConvertEncoding {
+    let tcvn3 = collect_legacy_evidence(
+        input,
+        |c| c.is_alphanumeric() || is_tcvn3_code(c),
+        from_tcvn3,
+    );
+    let vni = collect_legacy_evidence(input, char::is_alphanumeric, from_vni);
+    match (
+        tcvn3.outweighs(count_unicode_words(input, from_tcvn3)),
+        vni.outweighs(count_unicode_words(input, from_vni)),
+    ) {
+        (false, false) => ConvertEncoding::Unicode,
+        (true, false) => ConvertEncoding::Tcvn3,
+        (false, true) => ConvertEncoding::VniWindows,
+        (true, true) => {
+            let (tcvn3_marks, vni_marks) = count_legacy_marks(input);
+            let by_words = (tcvn3.confirmed + vni.failed).cmp(&(vni.confirmed + tcvn3.failed));
+            match by_words.then(tcvn3_marks.cmp(&vni_marks)) {
+                Ordering::Greater => ConvertEncoding::Tcvn3,
+                Ordering::Less => ConvertEncoding::VniWindows,
+                Ordering::Equal => ConvertEncoding::Unicode,
+            }
+        }
+    }
+}
+
+fn count_legacy_marks(input: &str) -> (usize, usize) {
     let chars: Vec<char> = input.chars().collect();
-    let mut vni_score: i32 = 0;
-    let mut tcvn_score: i32 = 0;
-    let mut uni_score: i32 = 0;
+    let mut tcvn3 = 0;
+    let mut vni = 0;
     let mut i = 0;
     while i < chars.len() {
         if i + 1 < chars.len() && is_vni_two_char(chars[i], chars[i + 1]) {
-            vni_score += 5;
+            vni += 1;
             i += 2;
             continue;
         }
-        if !chars[i].is_ascii() {
-            if is_tcvn3_exclusive(chars[i]) {
-                tcvn_score += 5;
-            } else if chars[i] == 'à' || chars[i] == 'À' {
-                uni_score += 2;
-            }
+        if is_tcvn3_exclusive(chars[i]) {
+            tcvn3 += 1;
         }
         i += 1;
     }
-    for word in input.split(|c: char| !c.is_alphanumeric()) {
-        if word.is_ascii() {
-            continue;
-        }
-        if dict::is_vietnamese_word(word, true) {
-            uni_score += 4;
-        }
-        let dt = from_tcvn3(word);
-        if dt != word && dict::is_vietnamese_word(&dt, true) {
-            tcvn_score += 6;
-        }
-        let dv = from_vni(word);
-        if dv != word && dict::is_vietnamese_word(&dv, true) {
-            vni_score += 6;
-        }
-    }
-    if tcvn_score > vni_score && tcvn_score > uni_score {
-        ConvertEncoding::Tcvn3
-    } else if vni_score > tcvn_score && vni_score > uni_score {
-        ConvertEncoding::VniWindows
-    } else {
-        ConvertEncoding::Unicode
-    }
+    (tcvn3, vni)
+}
+
+fn is_tcvn3_code(ch: char) -> bool {
+    TCVN3_LOWER
+        .iter()
+        .any(|&(uni, tcvn)| tcvn == ch && !uni.is_ascii())
 }
 
 fn is_vni_two_char(a: char, b: char) -> bool {
@@ -262,10 +411,7 @@ fn is_tcvn3_exclusive(ch: char) -> bool {
     ) {
         return false;
     }
-    let in_tcvn3 = TCVN3_LOWER
-        .iter()
-        .any(|&(uni, tcvn)| tcvn == ch && !uni.is_ascii());
-    if !in_tcvn3 {
+    if !is_tcvn3_code(ch) {
         return false;
     }
     !VNI_TABLE
@@ -273,39 +419,81 @@ fn is_tcvn3_exclusive(ch: char) -> bool {
         .any(|&(uni, vni)| !uni.is_ascii() && vni.chars().count() == 1 && vni.starts_with(ch))
 }
 
-fn count_viqr_cues(input: &str) -> usize {
-    let chars: Vec<char> = input.chars().collect();
-    let mut cues = 0;
-    for i in 0..chars.len() {
-        let ch = chars[i];
-        let at_word_start = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
-        if at_word_start
-            && matches!(ch, 'd' | 'D')
-            && i + 2 < chars.len()
-            && matches!(chars[i + 1], 'd' | 'D')
-            && chars[i + 2].is_ascii_alphabetic()
-        {
-            cues += 1;
+#[derive(Default)]
+struct ViqrEvidence {
+    cued: usize,
+    supporting: usize,
+    failed: usize,
+}
+
+fn looks_like_viqr(input: &str) -> bool {
+    let mut evidence = ViqrEvidence::default();
+    for token in input.split_whitespace() {
+        if token.contains("://") || token.contains(['=', '&', '@', '_']) {
+            continue;
         }
-        let lower = ch.to_ascii_lowercase();
-        if matches!(lower, 'a' | 'e' | 'o' | 'u') && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            let mod_hit = (next == '^' && matches!(lower, 'a' | 'e' | 'o'))
-                || (next == '(' && lower == 'a')
-                || (next == '+' && matches!(lower, 'o' | 'u'));
-            if mod_hit {
-                cues += 1;
+        collect_viqr_evidence(token, &mut evidence);
+    }
+    evidence.cued > 0 && evidence.cued + evidence.supporting > evidence.failed
+}
+
+fn collect_viqr_evidence(token: &str, evidence: &mut ViqrEvidence) {
+    let chars: Vec<char> = token.chars().collect();
+    let count = |wanted: char| chars.iter().filter(|&&c| c == wanted).count();
+    let has_balanced_parens = count('(') == count(')');
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let mut units = Vec::new();
+        while i < chars.len() {
+            let unit = decode_viqr_unit(&chars, i);
+            if unit.escaped || !unit.ch.is_alphabetic() {
+                break;
             }
+            i += unit.len;
+            units.push(unit);
         }
-        if matches!(lower, 'a' | 'e' | 'i' | 'o' | 'u' | 'y')
-            && i + 2 < chars.len()
-            && matches!(chars[i + 1], '`' | '~' | '?')
-            && chars[i + 2].is_ascii_alphabetic()
-        {
-            cues += 1;
+        if units.is_empty() {
+            i += decode_viqr_unit(&chars, i).len;
+            continue;
+        }
+        let touches_digit = (start > 0 && chars[start - 1].is_ascii_digit())
+            || chars.get(i).is_some_and(char::is_ascii_digit);
+        let is_call = has_balanced_parens && chars[start..i].contains(&'(');
+        if !touches_digit && !is_call {
+            weigh_viqr_word(&chars[start..i], &units, evidence);
         }
     }
-    cues
+}
+
+fn weigh_viqr_word(raw: &[char], units: &[ViqrUnit], evidence: &mut ViqrEvidence) {
+    let Some((last, body)) = units.split_last() else {
+        return;
+    };
+    let changed_inside = body.iter().any(|u| u.modified || u.tone != Tone::None);
+    if body.is_empty() || !(changed_inside || last.modified) {
+        return;
+    }
+    let mut word: String = units.iter().map(|u| u.ch).collect();
+    let mut plausible = is_plausible_vietnamese(&word);
+    if !plausible
+        && last.tone != Tone::None
+        && let Some((base, _, upper)) = decode_vowel(last.ch)
+    {
+        word.pop();
+        word.push(encode_vowel(base, Tone::None, upper));
+        plausible = is_plausible_vietnamese(&word);
+    }
+    let is_formula = matches!(raw, [_, '^' | '+', _]);
+    let has_cue = units.iter().any(|u| u.modified)
+        || body
+            .iter()
+            .any(|u| matches!(u.tone, Tone::Grave | Tone::Tilde | Tone::HookAbove));
+    match (plausible, has_cue && !is_formula) {
+        (true, true) => evidence.cued += 1,
+        (true, false) => evidence.supporting += 1,
+        (false, _) => evidence.failed += 1,
+    }
 }
 
 fn viqr_modifier_char(base: BaseVowel) -> Option<char> {

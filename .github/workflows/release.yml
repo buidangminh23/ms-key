@@ -128,11 +128,12 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential curl ca-certificates git pkg-config libgtk-3-dev xvfb xauth
+            build-essential curl ca-certificates git pkg-config libgtk-3-dev xvfb xauth \
+            cmake libfcitx5core-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p mskey-core -p mskey-ffi -p mskey-cli -p mskey-linux
-      - run: bash scripts/package-linux.sh dist
+      - run: REQUIRE_FCITX5=1 bash scripts/package-linux.sh dist
       - name: Package CLI
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
@@ -153,6 +154,10 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/mskey_*_amd64.deb
           test "$(dpkg-query -W -f='${Version}' mskey)" = "${GITHUB_REF_NAME#v}"
           grep -q '<exec>/usr/bin/mskey-linux --ibus</exec>' /usr/share/ibus/component/mskey.xml
+          ADDON="$(dpkg -L mskey | grep '/fcitx5/mskey\.so$')"
+          test -s /usr/share/fcitx5/addon/mskey.conf
+          test -s /usr/share/fcitx5/inputmethod/mskey.conf
+          if ldd -r "$ADDON" 2>&1 | grep -E 'not found|undefined symbol'; then exit 1; fi
           xvfb-run -a /usr/bin/mskey-linux --verify-smoke /tmp/smoke.txt
           head -n1 /tmp/smoke.txt
           apt-get remove -y mskey
@@ -170,11 +175,12 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential curl ca-certificates git pkg-config libgtk-3-dev xvfb xauth
+            build-essential curl ca-certificates git pkg-config libgtk-3-dev xvfb xauth \
+            cmake libfcitx5core-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p mskey-core -p mskey-ffi -p mskey-cli -p mskey-linux
-      - run: bash scripts/package-linux.sh dist
+      - run: REQUIRE_FCITX5=1 bash scripts/package-linux.sh dist
       - name: Package CLI
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
@@ -195,6 +201,10 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/mskey_*_arm64.deb
           test "$(dpkg-query -W -f='${Version}' mskey)" = "${GITHUB_REF_NAME#v}"
           grep -q '<exec>/usr/bin/mskey-linux --ibus</exec>' /usr/share/ibus/component/mskey.xml
+          ADDON="$(dpkg -L mskey | grep '/fcitx5/mskey\.so$')"
+          test -s /usr/share/fcitx5/addon/mskey.conf
+          test -s /usr/share/fcitx5/inputmethod/mskey.conf
+          if ldd -r "$ADDON" 2>&1 | grep -E 'not found|undefined symbol'; then exit 1; fi
           xvfb-run -a /usr/bin/mskey-linux --verify-smoke /tmp/smoke.txt
           head -n1 /tmp/smoke.txt
           apt-get remove -y mskey

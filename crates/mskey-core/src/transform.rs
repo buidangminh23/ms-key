@@ -128,13 +128,22 @@ fn classify_custom(ch: char, lower: char, config: &Config) -> KeyRole {
         return KeyRole::Tone(Tone::DotBelow);
     } else if lower == map.remove_tone.to_ascii_lowercase() {
         return KeyRole::RemoveTone;
-    } else if lower == map.circumflex_a.to_ascii_lowercase() {
-        return KeyRole::Circumflex(Some(VowelFamily::A));
-    } else if lower == map.circumflex_e.to_ascii_lowercase() {
-        return KeyRole::Circumflex(Some(VowelFamily::E));
-    } else if lower == map.circumflex_o.to_ascii_lowercase() {
-        return KeyRole::Circumflex(Some(VowelFamily::O));
-    } else if lower == map.d_stroke.to_ascii_lowercase() {
+    }
+    let circumflex: Vec<VowelFamily> = [
+        (map.circumflex_a, VowelFamily::A),
+        (map.circumflex_e, VowelFamily::E),
+        (map.circumflex_o, VowelFamily::O),
+    ]
+    .into_iter()
+    .filter(|(key, _)| lower == key.to_ascii_lowercase())
+    .map(|(_, family)| family)
+    .collect();
+    match circumflex.as_slice() {
+        [] => {}
+        [family] => return KeyRole::Circumflex(Some(*family)),
+        _ => return KeyRole::Circumflex(None),
+    }
+    if lower == map.d_stroke.to_ascii_lowercase() {
         return KeyRole::DStroke;
     }
     let is_ho = lower == map.horn_o.to_ascii_lowercase();
@@ -204,7 +213,9 @@ pub fn try_apply_d_stroke(
     if chars.is_empty() {
         return TransformOutcome::Ignored;
     }
-    if !is_d_or_d_stroke(chars[0]) {
+    let stroked_abbreviation =
+        chars.len() > 1 && matches!(chars[0], 'đ' | 'Đ') && is_consonant_abbreviation(chars);
+    if !is_d_or_d_stroke(chars[0]) || stroked_abbreviation {
         return try_apply_abbreviation_d_stroke(chars);
     }
     if !free_tone && chars.len() > 1 {
@@ -234,9 +245,31 @@ pub fn try_apply_circumflex(
     family_filter: Option<VowelFamily>,
     config: &Config,
 ) -> TransformOutcome {
+    if !config.spelling_check {
+        match circumflex_pass(chars, family_filter, config, true) {
+            TransformOutcome::Ignored => {}
+            outcome => return outcome,
+        }
+    }
+    circumflex_pass(chars, family_filter, config, config.spelling_check)
+}
+
+fn follows_with_family(chars: &[char], idx: usize, families: &[VowelFamily]) -> bool {
+    chars
+        .get(idx + 1)
+        .and_then(|&c| decode_vowel(c))
+        .is_some_and(|(base, _, _)| families.contains(&base_family(base)))
+}
+
+fn circumflex_pass(
+    chars: &mut Vec<char>,
+    family_filter: Option<VowelFamily>,
+    config: &Config,
+    strict: bool,
+) -> TransformOutcome {
     let mut candidate = chars.clone();
     let parsed = parse_syllable(&candidate, config.allow_fjwz);
-    if config.spelling_check && parsed.is_none() {
+    if strict && parsed.is_none() {
         return TransformOutcome::Ignored;
     }
     let indices = vowel_scan_order(&candidate, parsed.as_ref().map(|p| p.vowel_start), config.free_tone);
@@ -257,7 +290,13 @@ pub fn try_apply_circumflex(
             return TransformOutcome::Reverted;
         }
         candidate[idx] = encode_vowel(next_base, tone, upper);
-        if validate_candidate(&candidate, config) {
+        let accepted = if strict {
+            is_spelled_candidate(&candidate, config)
+        } else {
+            !(base_family(base) == VowelFamily::O
+                && follows_with_family(&candidate, idx, &[VowelFamily::A, VowelFamily::E]))
+        };
+        if accepted {
             reanchor_tone(&mut candidate, config);
             *chars = candidate;
             return TransformOutcome::Applied;
@@ -330,9 +369,24 @@ pub fn try_apply_horn_family(
     if let Some(outcome) = try_apply_uo_compound_horn(chars, family_filter, config) {
         return outcome;
     }
+    if !config.spelling_check {
+        match horn_pass(chars, family_filter, config, true) {
+            TransformOutcome::Ignored => {}
+            outcome => return outcome,
+        }
+    }
+    horn_pass(chars, family_filter, config, config.spelling_check)
+}
+
+fn horn_pass(
+    chars: &mut Vec<char>,
+    family_filter: Option<VowelFamily>,
+    config: &Config,
+    strict: bool,
+) -> TransformOutcome {
     let mut candidate = chars.clone();
     let parsed = parse_syllable(&candidate, config.allow_fjwz);
-    if config.spelling_check && parsed.is_none() {
+    if strict && parsed.is_none() {
         return TransformOutcome::Ignored;
     }
     let indices = vowel_scan_order(&candidate, parsed.as_ref().map(|p| p.vowel_start), config.free_tone);
@@ -360,7 +414,12 @@ pub fn try_apply_horn_family(
             return TransformOutcome::Reverted;
         }
         candidate[idx] = encode_vowel(next_base, tone, upper);
-        if validate_candidate(&candidate, config) {
+        let accepted = if strict {
+            is_spelled_candidate(&candidate, config)
+        } else {
+            !(fam == VowelFamily::O && follows_with_family(&candidate, idx, &[VowelFamily::A]))
+        };
+        if accepted {
             reanchor_tone(&mut candidate, config);
             *chars = candidate;
             return TransformOutcome::Applied;
@@ -519,18 +578,18 @@ pub fn reanchor_tone(chars: &mut [char], config: &Config) {
 }
 
 fn clear_all_tones(chars: &mut [char], parsed: &crate::syllable::ParsedSyllable) {
-    for offset in 0..parsed.vowels.len() {
-        let idx = parsed.vowel_start + offset;
-        if let Some((base, _, upper)) = decode_vowel(chars[idx]) {
-            chars[idx] = encode_vowel(base, Tone::None, upper);
+    for ch in chars.iter_mut().take(parsed.vowel_start + parsed.vowels.len()) {
+        if let Some((base, _, upper)) = decode_vowel(*ch) {
+            *ch = encode_vowel(base, Tone::None, upper);
         }
     }
 }
 
 fn validate_candidate(candidate: &[char], config: &Config) -> bool {
-    if !config.spelling_check {
-        return true;
-    }
+    !config.spelling_check || is_spelled_candidate(candidate, config)
+}
+
+fn is_spelled_candidate(candidate: &[char], config: &Config) -> bool {
     if let Some(parsed) = parse_syllable(candidate, config.allow_fjwz)
         && is_valid_typing_prefix(&parsed, config.allow_fjwz)
     {

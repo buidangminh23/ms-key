@@ -1,6 +1,7 @@
 use mskey_core::{Charset, Config, HoldEnglishKey, InputMethod, Mechanism, SwitchPreset, ThemeMode};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::HFONT;
+use windows_sys::Win32::UI::Controls::EM_GETMODIFY;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_SETCURSEL, SW_HIDE, SW_SHOW, SendMessageW, ShowWindow,
@@ -493,7 +494,10 @@ pub fn sync_controls_from_config(
         t.lbl_conv_sel_hotkey,
         &format!("Chuyển đổi vùng chọn: {}", format_hotkey(cfg.convert_selection_hotkey)),
     );
-    if unsafe { GetFocus() } != t.edit_sync_path && read_window_text(t.edit_sync_path) != cfg.sync_config_path {
+    let editing = unsafe {
+        GetFocus() == t.edit_sync_path || SendMessageW(t.edit_sync_path, EM_GETMODIFY, 0, 0) != 0
+    };
+    if !editing && read_window_text(t.edit_sync_path) != cfg.sync_config_path {
         write_window_text(t.edit_sync_path, &cfg.sync_config_path);
     }
 }

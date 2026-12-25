@@ -13,7 +13,8 @@ use mskey_core::update::{
 
 use crate::args::match_value_opt;
 use crate::help::topic_help;
-use crate::io_util::{read_utf8_input, strip_bom, write_text_output};
+use crate::io_util::{StagedFile, read_utf8_input, strip_bom, write_text_output};
+use crate::self_replace::{replace_executable, replaceable_executable};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpdateTarget {
@@ -42,6 +43,7 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
     let mut check_only = false;
     let mut download = false;
     let mut apply = false;
+    let mut force = false;
     let mut json_mode = false;
     let mut target: Option<UpdateTarget> = None;
     let mut to_dir: Option<PathBuf> = None;
@@ -84,6 +86,10 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
                 apply = true;
                 i += 1;
             }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -94,6 +100,9 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
 
     if check_only && (download || apply) {
         return Err("--check cannot be combined with --download or --apply".to_string());
+    }
+    if force && !apply {
+        return Err("--force can only be used with --apply".to_string());
     }
     if apply && to_dir.is_some() {
         return Err(
@@ -131,6 +140,16 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
         write_text_output(None, &out)?;
         return Ok(ExitCode::SUCCESS);
     }
+
+    if apply && !newer && !force {
+        write_text_output(None, &format_up_to_date(current, &info, json_mode)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let apply_target = if apply {
+        Some(replaceable_executable()?)
+    } else {
+        None
+    };
 
     let asset = selected.ok_or_else(|| {
         format!(
@@ -170,17 +189,20 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
         .next()
         .unwrap_or("mskey-update.bin");
     let pkg_path = dest_dir.join(file_name);
-    download_asset_url(&asset.download_url, &pkg_path, allow_file)?;
+    let partial = StagedFile::beside(&pkg_path, "part");
+    download_asset_url(&asset.download_url, partial.path(), allow_file)?;
 
-    let actual_sha = sha256_file(&pkg_path)
+    let actual_sha = sha256_file(partial.path())
         .map_err(|e| format!("failed to compute SHA-256: {e}"))?;
     if !verify_sha256_match(&sums, &asset.name, &actual_sha) {
-        let _ = fs::remove_file(&pkg_path);
         return Err(format!("SHA-256 verification failed for {}", asset.name));
     }
+    partial
+        .persist(&pkg_path)
+        .map_err(|e| format!("failed to save '{}': {e}", pkg_path.display()))?;
 
-    if apply {
-        let exe_path = install_cli_archive(&pkg_path, &dest_dir)?;
+    if let Some(exe_path) = apply_target {
+        install_cli_archive(&pkg_path, &dest_dir, &exe_path)?;
         drop(work_dir);
         if json_mode {
             let payload = serde_json::json!({
@@ -393,7 +415,20 @@ fn archive_root_binary(unpack_dir: &Path, bin_name: &str) -> Result<PathBuf, Str
     }
 }
 
-fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, String> {
+fn powershell_quote(raw: &str) -> String {
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('\'');
+    for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn install_cli_archive(pkg_path: &Path, work_dir: &Path, exe: &Path) -> Result<(), String> {
     let unpack_dir = work_dir.join("unpacked");
     fs::create_dir(&unpack_dir)
         .map_err(|e| format!("failed to create unpack directory: {e}"))?;
@@ -401,9 +436,9 @@ fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, Stri
     let lower = pkg_path.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".zip") && cfg!(windows) {
         let ps = format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            pkg_path.to_string_lossy().replace('\'', "''"),
-            unpack_dir.to_string_lossy().replace('\'', "''"),
+            "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+            powershell_quote(&pkg_path.to_string_lossy()),
+            powershell_quote(&unpack_dir.to_string_lossy()),
         );
         let out = Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", &ps])
@@ -430,34 +465,28 @@ fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, Stri
 
     let bin_name = if cfg!(windows) { "mskey.exe" } else { "mskey" };
     let new_bin = archive_root_binary(&unpack_dir, bin_name)?;
-    let cur_exe = env::current_exe()
-        .map_err(|e| format!("failed to locate current executable: {e}"))?;
+    replace_executable(&new_bin, exe)
+}
 
-    if cfg!(windows) {
-        let old_exe = cur_exe.with_extension("exe.old");
-        let _ = fs::remove_file(&old_exe);
-        fs::rename(&cur_exe, &old_exe)
-            .map_err(|e| format!("failed to stage existing executable: {e}"))?;
-        if let Err(e) = fs::copy(&new_bin, &cur_exe) {
-            let _ = fs::rename(&old_exe, &cur_exe);
-            return Err(format!("failed to install updated executable: {e}"));
-        }
-        let _ = fs::remove_file(&old_exe);
-    } else {
-        let tmp_new = cur_exe.with_extension("new");
-        fs::copy(&new_bin, &tmp_new)
-            .map_err(|e| format!("failed to copy new executable: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_new, fs::Permissions::from_mode(0o755));
-        }
-        if let Err(e) = fs::rename(&tmp_new, &cur_exe) {
-            let _ = fs::remove_file(&tmp_new);
-            return Err(format!("failed to replace executable: {e}"));
-        }
+fn format_up_to_date(
+    current: &str,
+    info: &ReleaseInfo,
+    json_mode: bool,
+) -> Result<String, String> {
+    if json_mode {
+        let payload = serde_json::json!({
+            "status": "up_to_date",
+            "current_version": current,
+            "latest_version": info.version,
+        });
+        let pretty = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize JSON: {e}"))?;
+        return Ok(format!("{pretty}\n"));
     }
-    Ok(cur_exe)
+    Ok(format!(
+        "mskey {current} is already up to date (latest release: {}); use --force to install that release anyway\n",
+        info.version
+    ))
 }
 
 fn format_check_output(
@@ -541,6 +570,12 @@ mod tests {
         fs::write(path.join("package.bin"), "bytes").expect("write into private dir");
         drop(created);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn powershell_paths_escape_every_single_quote_form() {
+        assert_eq!(powershell_quote("C:\\a b"), "'C:\\a b'");
+        assert_eq!(powershell_quote("O'Neil\u{2019}s"), "'O''Neil\u{2019}\u{2019}s'");
     }
 
     #[test]

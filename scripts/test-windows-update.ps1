@@ -65,6 +65,11 @@ static class Fixture {
         if (Array.IndexOf(args, "--decoy") >= 0) { RunUpdatedWindow(dir); return 0; }
         if (Array.IndexOf(args, "/S") >= 0) {
             string install = string.Join(" ", args).Split(new string[] {"/D="}, StringSplitOptions.None)[1];
+            if (Array.IndexOf(args, "/NOLAUNCH") < 0) return 3;
+            if (File.Exists(Path.Combine(install, "skip"))) {
+                File.WriteAllText(Path.Combine(install, "version.txt"), "new");
+                return 0;
+            }
             File.Copy(Path.Combine(dir, "replacement.exe"), Path.Combine(install, "MSKey.exe"), true);
             File.WriteAllText(Path.Combine(install, "Uninstall.exe"), "new uninstaller");
             File.WriteAllText(Path.Combine(install, "version.txt"), "new");
@@ -135,6 +140,7 @@ function Test-UpdateCase([string]$name) {
         Copy-Item -LiteralPath $replacement -Destination (Join-Path $stage 'replacement.exe')
         [IO.File]::WriteAllText((Join-Path $app 'Uninstall.exe'), 'previous uninstaller')
         [IO.File]::WriteAllText((Join-Path $app 'version.txt'), 'previous')
+        if ($name -eq 'skipping installer') { [IO.File]::WriteAllText((Join-Path $app 'skip'), '') }
         if ($name -eq 'hung installer') { [IO.File]::WriteAllText((Join-Path $app 'hang'), '') }
     } else {
         Compress-Archive -LiteralPath $replacement -DestinationPath (Join-Path $stage 'package.zip')
@@ -148,16 +154,35 @@ function Test-UpdateCase([string]$name) {
     $parent = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
     $runner = $null
     $decoy = $null
+    $lock = $null
+    $denied = $null
     try {
         Wait-ForFile (Join-Path $app 'parent.pid') $parent
         if ($name -eq 'wrong class') {
             $decoy = Start-Process -FilePath $previous -ArgumentList '--decoy' -WindowStyle Hidden -PassThru
             Wait-ForFile (Join-Path $root 'window-created.pid') $decoy
         }
+        if ($name -eq 'read-only folder') {
+            $denied = New-Object Security.AccessControl.FileSystemAccessRule(
+                [Security.Principal.WindowsIdentity]::GetCurrent().User, 'CreateFiles', 'Deny')
+            $acl = [IO.Directory]::GetAccessControl($app)
+            $acl.AddAccessRule($denied)
+            [IO.Directory]::SetAccessControl($app, $acl)
+        }
         $argsLine = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" {2}' -f $scriptPath,$caseDir,$parent.Id
         $stderr = Join-Path $caseDir 'stderr.txt'
         $runner = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $argsLine -WindowStyle Hidden -PassThru -RedirectStandardError $stderr
         $null = $runner.Handle
+        if ($name -eq 'read-only folder') {
+            Assert-True ($runner.WaitForExit(25000)) "$name did not finish."
+            Assert-True ($runner.ExitCode -eq 1) "$name did not report failure."
+            $reason = [IO.File]::ReadAllText((Join-Path $stage 'update-error.txt'))
+            Assert-True ($reason -match 'cannot be updated in this folder') "Unexpected error: $reason"
+            Assert-True (!(Test-Path -LiteralPath (Join-Path $stage 'ready'))) 'The app was told to close.'
+            Assert-True (!$parent.HasExited) 'The running app was closed.'
+            Write-Host "Passed: $name"
+            return
+        }
         try {
             Wait-ForFile (Join-Path $stage 'ready') $runner
         } catch {
@@ -166,7 +191,15 @@ function Test-UpdateCase([string]$name) {
             }
             throw
         }
+        $pinnedFile = if ($installer) { Join-Path $stage 'setup.exe' } else { Join-Path $stage 'package.zip' }
+        $swapped = $true
+        try { [IO.File]::Open($pinnedFile, 'Open', 'Write', 'ReadWrite, Delete').Dispose() } catch { $swapped = $false }
+        Assert-True (!$swapped) 'The verified package can still be replaced.'
         $parent.Kill()
+        if ($name -eq 'locked target') {
+            $parent.WaitForExit()
+            $lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+        }
         Assert-True ($runner.WaitForExit(25000)) "$name did not finish."
         if ($name -like 'success*') {
             if ($runner.ExitCode -ne 0) {
@@ -182,7 +215,12 @@ function Test-UpdateCase([string]$name) {
             Assert-True ($runner.ExitCode -eq 1) "$name did not report failure."
             $reason = [IO.File]::ReadAllText((Join-Path $stage 'update-error.txt'))
             Assert-True ($reason -notmatch 'Recovery:') "Recovery failed: $reason"
-            if ($installer) {
+            if ($name -eq 'skipping installer') {
+                Assert-True ($reason -match 'did not replace MSKey.exe') "Unexpected error: $reason"
+                Assert-True ([IO.File]::ReadAllText((Join-Path $app 'version.txt')) -ceq 'previous') 'Registry version was not restored.'
+            } elseif ($name -eq 'locked target') {
+                Assert-True (!(Test-Path -LiteralPath (Join-Path $app 'updated.pid'))) 'The replacement was launched.'
+            } elseif ($installer) {
                 Assert-True ($reason -match 'installer timed out') "Unexpected error: $reason"
                 $installerPid = [int][IO.File]::ReadAllText((Join-Path $app 'installer.pid'))
                 $alive = Get-Process -Id $installerPid -ErrorAction SilentlyContinue
@@ -201,6 +239,12 @@ function Test-UpdateCase([string]$name) {
         Assert-True ((Get-FileHash -LiteralPath $exe).Hash -eq (Get-FileHash -LiteralPath $expectedExe).Hash) "Incorrect installed executable after $name."
         Write-Host "Passed: $name"
     } finally {
+        if ($lock) { $lock.Dispose() }
+        if ($denied) {
+            $acl = [IO.Directory]::GetAccessControl($app)
+            [void]$acl.RemoveAccessRule($denied)
+            [IO.Directory]::SetAccessControl($app, $acl)
+        }
         if ($decoy -and !$decoy.HasExited) { $decoy.Kill(); $decoy.WaitForExit() }
         if ($runner -and !$runner.HasExited) { $runner.Kill(); $runner.WaitForExit() }
         foreach ($process in (Get-Process -Name MSKey,setup -ErrorAction SilentlyContinue)) {
@@ -228,11 +272,13 @@ try {
     Assert-True ($helper.Contains('WaitForExit(120000)')) 'Update the test override for the installer deadline.'
     Assert-True ($helper.Contains('ElapsedMilliseconds -ge 20000')) 'Update the test override for the startup deadline.'
     $helper = $helper.Replace('ElapsedMilliseconds -ge 20000', 'ElapsedMilliseconds -ge 1500')
+    Assert-True ($helper.Contains('ElapsedMilliseconds -ge 10000')) 'Update the test override for the replacement deadline.'
+    $helper = $helper.Replace('ElapsedMilliseconds -ge 10000', 'ElapsedMilliseconds -ge 1000')
     $helper = $helper.Replace('New-Object -ComObject WScript.Shell', 'New-FixturePopup')
     $runScript = $fixturePreamble + [Environment]::NewLine + $helper.Replace('WaitForExit(120000)', 'WaitForExit(1500)')
     [IO.File]::WriteAllText($scriptPath, $runScript, [Text.Encoding]::UTF8)
     Assert-True ($helper.Contains('$packageSha256')) 'The helper no longer checks the package hash.'
-    foreach ($name in 'success archive','success installer','success pinned archive','success pinned installer','hung installer','rejected startup','hung window','wrong class') {
+    foreach ($name in 'success archive','success installer','success pinned archive','success pinned installer','skipping installer','read-only folder','locked target','hung installer','rejected startup','hung window','wrong class') {
         Test-UpdateCase $name
     }
 } finally {
