@@ -28,6 +28,7 @@ public struct KeyActionResult: Equatable, Sendable {
 public final class RustEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: OpaquePointer?
+    private var sentClockOffset: Int?
 
     public init(configJSON: String? = nil) {
         if let json = configJSON {
@@ -78,16 +79,22 @@ public final class RustEngine: @unchecked Sendable {
         defer { lock.unlock() }
         guard let h = handle else { return false }
         let ok = json.withCString { mskey_set_config_json(h, $0) }
-        mskey_set_clock_offset(h, Int64(TimeZone.current.secondsFromGMT()))
+        sendClockOffset(TimeZone.current.secondsFromGMT(), to: h)
         return ok
     }
 
-    public func syncClockOffset() {
+    @discardableResult
+    public func syncClockOffset(_ seconds: Int = TimeZone.current.secondsFromGMT()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let h = handle {
-            mskey_set_clock_offset(h, Int64(TimeZone.current.secondsFromGMT()))
-        }
+        guard let h = handle, sentClockOffset != seconds else { return false }
+        sendClockOffset(seconds, to: h)
+        return true
+    }
+
+    private func sendClockOffset(_ seconds: Int, to handle: OpaquePointer) {
+        mskey_set_clock_offset(handle, Int64(seconds))
+        sentClockOffset = seconds
     }
 
     public func isActiveDelimiter(scalar: UInt32) -> Bool {

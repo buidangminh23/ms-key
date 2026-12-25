@@ -118,11 +118,9 @@ struct SaveFailureCard: View {
     let failure: ConfigSaveFailure
     let retry: () -> Void
 
-    static let title = "Chưa lưu được thay đổi"
-
     var body: some View {
         SettingsRowLayout(
-            label: Self.title,
+            label: failure.title,
             detail: "\((failure.path as NSString).abbreviatingWithTildeInPath)\n\(failure.reason)"
         ) {
             Button(SettingsAction.retrySave.label, action: retry).buttonStyle(FlatButtonStyle())

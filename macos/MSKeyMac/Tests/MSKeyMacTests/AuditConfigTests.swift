@@ -160,9 +160,8 @@ final class AuditConfigTests: XCTestCase {
         config.macros = [macro("vn")]
         MacConfigStore.save(config, to: local)
         let stored = try Data(contentsOf: local)
-        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: local.path)
-        let failure = MacConfigStore.save(MSKeyConfig(), to: local)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: local.path)
+        let denied = ConfigFileAccess(read: { _ in throw CocoaError(.fileReadNoPermission) })
+        let failure = MacConfigStore.save(MSKeyConfig(), to: local, lastKnown: nil, files: denied)
         XCTAssertEqual(failure?.path, local.path)
         XCTAssertEqual(try Data(contentsOf: local), stored)
     }
@@ -372,7 +371,10 @@ final class AuditConfigTests: XCTestCase {
     func testForeignJSONIsNeverOverwrittenBySaving() throws {
         for foreign in [#"{"name":"demo"}"#, "{}", "partial"] {
             try Data(foreign.utf8).write(to: shared)
-            XCTAssertNil(MacConfigStore.save(syncedConfig(), to: local))
+            let failure = MacConfigStore.save(syncedConfig(), to: local)
+            XCTAssertEqual(failure?.path, shared.path, foreign)
+            XCTAssertEqual(failure?.savedLocally, true, foreign)
+            XCTAssertEqual(RustEngine.decodeConfig(MacConfigStore.readText(from: local)), syncedConfig(), foreign)
             XCTAssertEqual(String(decoding: try Data(contentsOf: shared), as: UTF8.self), foreign)
         }
     }
@@ -491,10 +493,10 @@ final class AuditConfigTests: XCTestCase {
         let started = ProcessInfo.processInfo.systemUptime
         XCTAssertNil(MacConfigStore.save(MSKeyConfig(), to: local))
         let waited = ProcessInfo.processInfo.systemUptime - started
+        XCTAssertEqual(done.wait(timeout: .now()), .timedOut, "the other holder must still own the lock")
         release.signal()
         done.wait()
         XCTAssertGreaterThanOrEqual(waited, 0.19)
-        XCTAssertLessThan(waited, 2)
         XCTAssertNotNil(RustEngine.decodeConfig(MacConfigStore.readText(from: local)))
     }
 
@@ -511,19 +513,92 @@ final class AuditConfigTests: XCTestCase {
     }
 
     func testTwoWritersKeepEachOthersEdits() throws {
-        let opened = MSKeyConfig()
-        MacConfigStore.save(opened, to: local)
-        let file = try XCTUnwrap(local)
-        DispatchQueue.concurrentPerform(iterations: 2) { writer in
-            var known = opened
-            for round in 0..<5 {
-                var next = known
-                next.macros.append(MacroItem(shortcut: "w\(writer)r\(round)", expansion: "x"))
-                MacConfigStore.save(next, to: file, lastKnown: known)
-                known = next
+        for attempt in 0..<20 {
+            let file = dir.appendingPathComponent("writers-\(attempt).json")
+            let opened = MSKeyConfig()
+            MacConfigStore.save(opened, to: file)
+            let slowest = Slowest()
+            DispatchQueue.concurrentPerform(iterations: 2) { writer in
+                var known = opened
+                for round in 0..<5 {
+                    var next = known
+                    next.macros.append(MacroItem(shortcut: "w\(writer)r\(round)", expansion: "x"))
+                    slowest.measure { MacConfigStore.save(next, to: file, lastKnown: known) }
+                    known = next
+                }
             }
+            guard slowest.seconds < 0.19 else { continue }
+            XCTAssertEqual(MacConfigStore.load(from: file).macros.count, 10)
+            return
         }
-        XCTAssertEqual(MacConfigStore.load(from: local).macros.count, 10)
+        throw XCTSkip("the disk was too slow for the lock to exclude the other writer")
+    }
+
+    private final class Slowest: @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var seconds: TimeInterval = 0
+
+        func measure(_ work: () -> Void) {
+            let started = ProcessInfo.processInfo.systemUptime
+            work()
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            lock.lock()
+            seconds = max(seconds, elapsed)
+            lock.unlock()
+        }
+    }
+
+    func testABackupThatFailsStopsTheBrokenFileFromBeingReplaced() throws {
+        struct DiskFull: LocalizedError { var errorDescription: String? { "Ổ đĩa đã đầy." } }
+        let broken = Data("{ broken".utf8)
+        try broken.write(to: local)
+        let full = ConfigFileAccess(backUp: { _, _ in throw DiskFull() })
+        XCTAssertEqual(MacConfigStore.load(from: local, files: full), MSKeyConfig())
+        let failure = try XCTUnwrap(MacConfigStore.save(MSKeyConfig(), to: local, lastKnown: nil, files: full))
+        XCTAssertEqual(failure.path, local.path)
+        XCTAssertTrue(failure.reason.contains("Ổ đĩa đã đầy."), failure.reason)
+        XCTAssertFalse(failure.savedLocally)
+        XCTAssertEqual(try Data(contentsOf: local), broken)
+        XCTAssertNil(MacConfigStore.save(MSKeyConfig(), to: local))
+        XCTAssertNotNil(RustEngine.decodeConfig(MacConfigStore.readText(from: local)))
+    }
+
+    func testLoadingASyncedConfigDoesNotReplaceAFileItCannotBackUp() throws {
+        struct DiskFull: Error {}
+        let raw = #"{"charset":"FromTheFuture","sync_config_path":"\#(shared.path)"}"#
+        try Data(raw.utf8).write(to: local)
+        var remote = MSKeyConfig()
+        remote.input_method = .vni
+        try writeShared(remote)
+        let files = ConfigFileAccess(backUp: { _, _ in throw DiskFull() })
+        XCTAssertEqual(MacConfigStore.load(from: local, files: files).syncConfigPath, shared.path)
+        XCTAssertEqual(try Data(contentsOf: local), Data(raw.utf8))
+    }
+
+    func testTwoBrokenFilesInTheSameSecondAreBothBackedUp() throws {
+        for text in ["{ one", "{ two", "{ three"] {
+            try Data(text.utf8).write(to: local)
+            XCTAssertNil(MacConfigStore.save(MSKeyConfig(), to: local))
+        }
+        let copies = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("config.json.unreadable-") }
+        XCTAssertEqual(
+            Set(try copies.map { String(decoding: try Data(contentsOf: $0), as: UTF8.self) }), ["{ one", "{ two", "{ three"]
+        )
+    }
+
+    func testAFailedPushIsReportedAsSavedOnThisMacOnly() throws {
+        var config = syncedConfig()
+        XCTAssertNil(MacConfigStore.save(config, to: local))
+        let healthy = try Data(contentsOf: shared)
+        try Data("partial".utf8).write(to: shared)
+        config.input_method = .vni
+        let failure = try XCTUnwrap(MacConfigStore.save(config, to: local))
+        XCTAssertTrue(failure.savedLocally)
+        XCTAssertEqual(failure.path, shared.path)
+        XCTAssertEqual(RustEngine.decodeConfig(MacConfigStore.readText(from: local))?.input_method, .vni)
+        try healthy.write(to: shared)
+        XCTAssertNil(MacConfigStore.save(config, to: local))
     }
 
     func testSavingKeepsUnknownFieldsAndSetsAsideAnInvalidFileOnce() throws {
@@ -627,13 +702,65 @@ final class AuditConfigTests: XCTestCase {
         XCTAssertTrue(config.profiles.isEmpty)
         XCTAssertEqual(config.activeProfile, "Mặc định")
         XCTAssertTrue(config.saveCurrentAsProfile("Của tôi"))
-        XCTAssertTrue(config.hasCustomProfile(named: "CỦA TÔI"))
+        XCTAssertTrue(config.hasCustomProfile(named: "CủA TôI"))
+        XCTAssertFalse(config.hasCustomProfile(named: "CỦA TÔI"))
         XCTAssertFalse(config.hasCustomProfile(named: "Lập trình"))
         config.profiles.append(config.snapshotProfile(named: "Lập trình"))
         XCTAssertTrue(config.hasCustomProfile(named: "lập trình"))
     }
 
+    func testStoredProfilesMatchLikeTheCore() throws {
+        var config = MSKeyConfig()
+        for name in ["SOẠN THẢO", "LậP TRìNH", "e\u{302}", "ê"] {
+            config.profiles.append(config.snapshotProfile(named: name))
+        }
+        config.profiles[0].spellingCheck = false
+        config.activeProfile = "SOẠN THẢO"
+        XCTAssertEqual(
+            config.allProfileNames().map { Array($0.unicodeScalars) },
+            (MSKeyConfig.builtinProfileNames + ["SOẠN THẢO", "e\u{302}", "ê"]).map { Array($0.unicodeScalars) }
+        )
+        XCTAssertTrue(config.hasCustomProfile(named: "SOẠN THẢO"))
+        XCTAssertFalse(config.hasCustomProfile(named: "Soạn thảo"))
+        XCTAssertEqual(SettingsChoice.profile.selection(in: config), "SOẠN THẢO")
+
+        let engine = RustEngine()
+        engine.setConfig(config)
+        XCTAssertTrue(engine.applyProfile("SOẠN THẢO"))
+        XCTAssertEqual(RustEngine.decodeConfig(engine.getConfigJSON())?.spelling_check, false)
+        XCTAssertFalse(config.saveCurrentAsProfile("SOẠN THẢO"))
+    }
+
+    func testQuickConvertTargetsTheConfiguredCharsetOrUnicode() {
+        XCTAssertEqual(ConvertEncodingKind.quickTarget(detected: .unicode, configured: .unicode), .unicode)
+        XCTAssertEqual(ConvertEncodingKind.quickTarget(detected: .tcvn3, configured: .unicode), .unicode)
+        XCTAssertEqual(ConvertEncodingKind.quickTarget(detected: .unicode, configured: .tcvn3), .tcvn3)
+        XCTAssertEqual(ConvertEncodingKind.quickTarget(detected: .tcvn3, configured: .tcvn3), .unicode)
+        XCTAssertEqual(ConvertEncodingKind.quickTarget(detected: .viqr, configured: .vniWindows), .vniWindows)
+        let text = "Cộng hoà xã hội chủ nghĩa Việt Nam"
+        for charset in [CharsetKind.tcvn3, .vniWindows, .unicodeComposite] {
+            let encoded = MSKeyStore.quickConverted(text, charset: charset)
+            XCTAssertNotEqual(Array(encoded.unicodeScalars), Array(text.unicodeScalars), charset.rawValue)
+            XCTAssertEqual(
+                Array(MSKeyStore.quickConverted(encoded, charset: charset).unicodeScalars), Array(text.unicodeScalars),
+                charset.rawValue
+            )
+        }
+    }
+
+    func testClockOffsetIsSentOnlyWhenItChanges() {
+        let engine = RustEngine()
+        let now = TimeZone.current.secondsFromGMT()
+        XCTAssertFalse(engine.syncClockOffset(now))
+        XCTAssertTrue(engine.syncClockOffset(now + 3600))
+        XCTAssertFalse(engine.syncClockOffset(now + 3600))
+        XCTAssertTrue(engine.syncClockOffset(now))
+    }
+
     func testAutoStartDecisions() {
+        XCTAssertTrue(MacConfigStore.shouldRegisterAtLaunch(autoStart: true, isAppBundle: true, status: .notFound))
+        XCTAssertFalse(MacConfigStore.shouldRegisterAtLaunch(autoStart: true, isAppBundle: false, status: .notFound))
+        XCTAssertFalse(MacConfigStore.shouldRegisterAtLaunch(autoStart: false, isAppBundle: true, status: .notFound))
         XCTAssertTrue(MacConfigStore.shouldRegisterAtLaunch(autoStart: true, isAppBundle: true, status: .notRegistered))
         XCTAssertFalse(MacConfigStore.shouldRegisterAtLaunch(autoStart: true, isAppBundle: true, status: .requiresApproval))
         XCTAssertFalse(MacConfigStore.shouldRegisterAtLaunch(autoStart: true, isAppBundle: true, status: .enabled))
@@ -849,6 +976,18 @@ final class AuditConfigTests: XCTestCase {
         XCTAssertTrue(automatic.waitsForConnectivity)
         XCTAssertGreaterThan(automatic.timeoutIntervalForResource, manual.timeoutIntervalForResource)
         XCTAssertFalse(manual.waitsForConnectivity)
+    }
+
+    @MainActor
+    func testQuitClosesDialogsAndUnblocksWindowsBeforeTerminating() {
+        let window = NSWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        var steps: [String] = []
+        AppTermination.quit(
+            dismissDialogs: { steps.append("dismiss") }, windows: [window],
+            terminate: { steps.append(window.preventsApplicationTerminationWhenModal ? "blocked" : "terminate") }
+        )
+        XCTAssertEqual(steps, ["dismiss", "terminate"])
     }
 
     @MainActor

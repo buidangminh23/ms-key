@@ -97,7 +97,7 @@ public final class MenuBarController: NSObject {
         let profileMenu = NSMenu()
         for name in store.config.allProfileNames() {
             let it = makeItem(name, action: #selector(onPickProfile(_:)), rep: name)
-            it.state = store.config.activeProfile.caseInsensitiveCompare(name) == .orderedSame ? .on : .off
+            it.state = store.config.activeProfile.equalsIgnoringASCIICase(name) ? .on : .off
             profileMenu.addItem(it)
         }
         let profileRoot = NSMenuItem(title: "Hồ sơ", action: nil, keyEquivalent: "")
@@ -231,7 +231,7 @@ public final class MenuBarController: NSObject {
             alert.runModal()
         }
     }
-    @objc private func onQuit() { NSApp.terminate(nil) }
+    @objc private func onQuit() { store?.quit() }
 
     @objc private func onPickMethod(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,

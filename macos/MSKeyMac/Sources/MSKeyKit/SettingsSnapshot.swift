@@ -72,6 +72,16 @@ enum SettingsSnapshot {
         failing.updateConfig { $0.free_tone.toggle() }
         try renderWindow(failing, theme, size: size, name: "extra-save-failure", into: folder)
 
+        let unsynced = fixtureStore { _, _ in
+            ConfigSaveFailure(
+                path: "/Users/nguyenvana/Documents/mskey-config.json", reason: "Không đọc hoặc ghi được tệp đồng bộ.",
+                savedLocally: true
+            )
+        }
+        unsynced.navigation.open(.tone)
+        unsynced.updateConfig { $0.free_tone.toggle() }
+        try renderWindow(unsynced, theme, size: size, name: "extra-sync-failure", into: folder)
+
         for (name, query) in [("extra-search", "chinh ta"), ("extra-no-match", "xyz")] {
             let store = fixtureStore()
             store.navigation.query = query

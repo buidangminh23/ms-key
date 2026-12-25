@@ -399,9 +399,7 @@ public final class UpdateChecker: ObservableObject {
                     try await Self.startUpdateHelper(prepared)
                     transition(.restarting, "Đang mở lại MS Key sau khi cập nhật…")
                     watchRestart()
-                    dismissDialogs?()
-                    Self.allowTerminationWithOpenSheets()
-                    NSApp.terminate(nil)
+                    AppTermination.quit(dismissDialogs: dismissDialogs)
                     return
                 }
 
@@ -793,5 +791,18 @@ struct UpdateHandoff: Codable, Sendable {
             throw UpdateFailure("\(URL(fileURLWithPath: path).lastPathComponent) đã hết thời gian chờ.")
         }
         guard process.terminationStatus == 0 else { throw UpdateFailure(message) }
+    }
+}
+
+@MainActor
+enum AppTermination {
+    static func quit(
+        dismissDialogs: (() -> Void)?,
+        windows: [NSWindow] = NSApp.windows,
+        terminate: () -> Void = { NSApp.terminate(nil) }
+    ) {
+        dismissDialogs?()
+        UpdateChecker.allowTerminationWithOpenSheets(in: windows)
+        terminate()
     }
 }

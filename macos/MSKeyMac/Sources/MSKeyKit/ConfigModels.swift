@@ -144,6 +144,10 @@ public enum HoldEnglishKey: String, Codable, CaseIterable, Sendable, Identifiabl
     case rightCtrl = "RightCtrl"
     case capsLock = "CapsLock"
 
+    static let macChoices = allCases.filter { $0 != .capsLock }
+
+    var macEffective: HoldEnglishKey { self == .capsLock ? .none : self }
+
     public var id: String { rawValue }
     public var label: String {
         switch self {
@@ -634,14 +638,14 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
 
     public func hasCustomProfile(named name: String) -> Bool {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return profiles.contains { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+        return profiles.contains { $0.name.equalsIgnoringASCIICase(clean) }
     }
 
     public func allProfileNames() -> [String] {
         var names = Self.builtinProfileNames
         for p in profiles {
             let trimmed = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !names.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            if !trimmed.isEmpty && !names.contains(where: { $0.equalsIgnoringASCIICase(trimmed) }) {
                 names.append(trimmed)
             }
         }
@@ -674,7 +678,7 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !Self.isBuiltinProfileName(clean) else { return false }
         let snap = snapshotProfile(named: clean)
-        if let idx = profiles.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+        if let idx = profiles.firstIndex(where: { $0.name.equalsIgnoringASCIICase(clean) }) {
             profiles[idx] = snap
         } else {
             profiles.append(snap)
@@ -684,12 +688,32 @@ public struct MSKeyConfig: Codable, Equatable, Sendable {
     }
 }
 
-extension MacroItem {
-    var key: String {
-        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(String.UnicodeScalarView(trimmed.unicodeScalars.map { scalar in
+extension String {
+    var asciiLowercased: String {
+        String(String.UnicodeScalarView(unicodeScalars.map { scalar in
             ("A"..."Z").contains(scalar) ? UnicodeScalar(UInt8(scalar.value + 0x20)) : scalar
         }))
+    }
+
+    func equalsIgnoringASCIICase(_ other: String) -> Bool {
+        asciiLowercased.unicodeScalars.elementsEqual(other.asciiLowercased.unicodeScalars)
+    }
+}
+
+extension MSKeyConfig {
+    var showsSwitchIndicator: Bool { show_switch_osd || showCaretOsd }
+}
+
+extension ConvertEncodingKind {
+    static func quickTarget(detected: ConvertEncodingKind, configured: CharsetKind) -> ConvertEncodingKind {
+        let target = ConvertEncodingKind(rawValue: configured.ffiCode) ?? .unicode
+        return detected == target ? .unicode : target
+    }
+}
+
+extension MacroItem {
+    var key: String {
+        shortcut.trimmingCharacters(in: .whitespacesAndNewlines).asciiLowercased
     }
 
     static func findTyped(_ typed: String, in macros: [MacroItem]) -> Int? {
@@ -816,6 +840,31 @@ extension MSKeyConfig {
 public struct ConfigSaveFailure: Error, Equatable, Sendable {
     public let path: String
     public let reason: String
+    public let savedLocally: Bool
+
+    init(path: String, reason: String, savedLocally: Bool = false) {
+        self.path = path
+        self.reason = reason
+        self.savedLocally = savedLocally
+    }
+
+    var title: String { savedLocally ? "Chưa đồng bộ được thay đổi" : "Chưa lưu được thay đổi" }
+
+    var alertTitle: String {
+        savedLocally ? "Không đồng bộ được cấu hình MS Key" : "Không lưu được cấu hình MS Key"
+    }
+
+    var alertDetail: String {
+        let outcome = savedLocally
+            ? "Thay đổi đã được lưu trên máy này."
+            : "Thay đổi chỉ có hiệu lực tới khi thoát MS Key."
+        return "\(path)\n\(reason)\n\(outcome)"
+    }
+}
+
+struct ConfigFileAccess: Sendable {
+    var read: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+    var backUp: @Sendable (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
 }
 
 public enum ConfigImportFailure: Error, Equatable, Sendable {
@@ -861,16 +910,19 @@ public enum MacConfigStore {
     }
 
     public static func load(from primaryFile: URL) -> MSKeyConfig {
-        RustEngine.withConfigLock(at: primaryFile.path) { loadLocked(from: primaryFile) }
+        load(from: primaryFile, files: ConfigFileAccess())
     }
 
-    private static func loadLocked(from primaryFile: URL) -> MSKeyConfig {
-        guard let data = try? Data(contentsOf: primaryFile), !data.isEmpty else { return MSKeyConfig() }
+    static func load(from primaryFile: URL, files: ConfigFileAccess) -> MSKeyConfig {
+        RustEngine.withConfigLock(at: primaryFile.path) { loadLocked(from: primaryFile, files: files) }
+    }
+
+    private static func loadLocked(from primaryFile: URL, files: ConfigFileAccess) -> MSKeyConfig {
+        guard let data = try? files.read(primaryFile), !data.isEmpty else { return MSKeyConfig() }
         let text = storedText(data)
-        if RustEngine.decodeConfig(text) == nil {
-            setAside(data, of: primaryFile)
-        }
+        let hasBackup = RustEngine.decodeConfig(text) != nil || setAside(data, of: primaryFile, files: files) == nil
         guard let local = RustEngine.loadConfig(text) else { return MSKeyConfig() }
+        guard hasBackup else { return local }
         migrateSyncBase(of: primaryFile, syncPath: local.syncConfigPath)
         guard let syncURL = usableSyncURL(for: local, storedAt: primaryFile) else { return local }
         return RustEngine.loadSyncedConfig(at: primaryFile.path, syncPath: syncURL.path) ?? local
@@ -885,39 +937,66 @@ public enum MacConfigStore {
     public static func save(
         _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig? = nil
     ) -> ConfigSaveFailure? {
+        save(config, to: primaryFile, lastKnown: lastKnown, files: ConfigFileAccess())
+    }
+
+    static func save(
+        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig?, files: ConfigFileAccess
+    ) -> ConfigSaveFailure? {
         RustEngine.withConfigLock(at: primaryFile.path) {
-            saveLocked(config, to: primaryFile, lastKnown: lastKnown)
+            saveLocked(config, to: primaryFile, lastKnown: lastKnown, files: files)
         }
     }
 
     private static func saveLocked(
-        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig?
+        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig?, files: ConfigFileAccess
     ) -> ConfigSaveFailure? {
         let data: Data
         do {
             try FileManager.default.createDirectory(
                 at: primaryFile.deletingLastPathComponent(), withIntermediateDirectories: true
             )
-            data = try storedData(at: primaryFile)
+            data = try storedData(at: primaryFile, files: files)
         } catch {
             return ConfigSaveFailure(path: primaryFile.path, reason: error.localizedDescription)
         }
         var next = config
         if !data.isEmpty {
             let text = storedText(data)
-            if RustEngine.decodeConfig(text) == nil {
-                setAside(data, of: primaryFile)
+            if RustEngine.decodeConfig(text) == nil,
+               let failure = setAside(data, of: primaryFile, files: files) {
+                return failure
             }
             if let lastKnown, let stored = RustEngine.loadConfig(text) {
                 next = keepOutsideEdits(in: config, lastKnown: lastKnown, stored: stored, storedText: text)
             }
         }
         migrateSyncBase(of: primaryFile, syncPath: next.syncConfigPath)
+        let sharedURL = sharedSyncURL(for: next, storedAt: primaryFile)
         let syncURL = usableSyncURL(for: next, storedAt: primaryFile)
-        if RustEngine.saveSyncedConfig(next, at: primaryFile.path, syncPath: syncURL?.path) {
-            return nil
+        if !RustEngine.saveSyncedConfig(next, at: primaryFile.path, syncPath: syncURL?.path),
+           let failure = writeConfigData(next, to: primaryFile) {
+            return failure
         }
-        return writeConfigData(next, to: primaryFile)
+        guard let sharedURL else { return nil }
+        guard syncURL != nil else {
+            return ConfigSaveFailure(
+                path: sharedURL.path, reason: "Tệp đồng bộ không phải cấu hình MS Key.", savedLocally: true
+            )
+        }
+        return isPushed(next, from: primaryFile) ? nil : ConfigSaveFailure(
+            path: sharedURL.path, reason: "Không đọc hoặc ghi được tệp đồng bộ.", savedLocally: true
+        )
+    }
+
+    private static func isPushed(_ config: MSKeyConfig, from primaryFile: URL) -> Bool {
+        var clean = config
+        clean.custom_keymap = config.custom_keymap.normalized()
+        guard let text = readText(from: syncBaseFile(of: primaryFile)),
+              jsonObject(text)?["unconfirmed_base"] as? Bool != true,
+              let pushed = RustEngine.loadConfig(text),
+              let wanted = RustEngine.encodeConfig(clean).flatMap(RustEngine.loadConfig) else { return false }
+        return pushed == wanted
     }
 
     private static func keepOutsideEdits(
@@ -937,9 +1016,9 @@ public enum MacConfigStore {
         return merged
     }
 
-    private static func storedData(at file: URL) throws -> Data {
+    private static func storedData(at file: URL, files: ConfigFileAccess) throws -> Data {
         do {
-            return try Data(contentsOf: file)
+            return try files.read(file)
         } catch CocoaError.fileReadNoSuchFile {
             return Data()
         }
@@ -949,10 +1028,15 @@ public enum MacConfigStore {
         decodeText(data) ?? String(decoding: data, as: UTF8.self)
     }
 
-    private static func usableSyncURL(for config: MSKeyConfig, storedAt primaryFile: URL) -> URL? {
+    private static func sharedSyncURL(for config: MSKeyConfig, storedAt primaryFile: URL) -> URL? {
         guard let syncURL = resolveSyncURL(from: config.syncConfigPath)?.absoluteURL,
               syncURL.resolvingSymlinksInPath().standardizedFileURL
                   != primaryFile.resolvingSymlinksInPath().standardizedFileURL else { return nil }
+        return syncURL
+    }
+
+    private static func usableSyncURL(for config: MSKeyConfig, storedAt primaryFile: URL) -> URL? {
+        guard let syncURL = sharedSyncURL(for: config, storedAt: primaryFile) else { return nil }
         guard let data = try? Data(contentsOf: syncURL), let text = decodeText(data) else { return syncURL }
         if jsonObject(text) != nil, !hasConfigKeys(text) { return nil }
         if String(data: data, encoding: .utf8) == nil {
@@ -1063,17 +1147,26 @@ public enum MacConfigStore {
         return next
     }
 
-    private static func setAside(_ data: Data, of file: URL) {
+    private static func setAside(_ data: Data, of file: URL, files: ConfigFileAccess) -> ConfigSaveFailure? {
         let directory = file.deletingLastPathComponent()
         let prefix = "\(file.lastPathComponent).unreadable-"
         let copies = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         guard !copies.contains(where: {
             $0.lastPathComponent.hasPrefix(prefix) && (try? Data(contentsOf: $0)) == data
-        }) else { return }
-        let stamp = Int(Date().timeIntervalSince1970)
-        let copy = directory
-            .appendingPathComponent("\(prefix)\(stamp).bak")
-        try? data.write(to: copy, options: .atomic)
+        }) else { return nil }
+        let names = Set(copies.map(\.lastPathComponent))
+        var stamp = Int(Date().timeIntervalSince1970)
+        while names.contains("\(prefix)\(stamp).bak") { stamp += 1 }
+        let copy = directory.appendingPathComponent("\(prefix)\(stamp).bak")
+        do {
+            try files.backUp(data, copy)
+            return nil
+        } catch {
+            return ConfigSaveFailure(
+                path: file.path,
+                reason: "Không sao lưu được tệp cấu hình bị hỏng nên chưa ghi đè: \(error.localizedDescription)"
+            )
+        }
     }
 
     @discardableResult
@@ -1195,7 +1288,7 @@ public enum MacConfigStore {
 
     @available(macOS 13.0, *)
     static func shouldRegisterAtLaunch(autoStart: Bool, isAppBundle: Bool, status: SMAppService.Status) -> Bool {
-        autoStart && isAppBundle && status == .notRegistered
+        autoStart && isAppBundle && (status == .notRegistered || status == .notFound)
     }
 
     @available(macOS 13.0, *)

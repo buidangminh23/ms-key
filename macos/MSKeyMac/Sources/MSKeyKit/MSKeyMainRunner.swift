@@ -150,7 +150,7 @@ public final class MSKeyStore: ObservableObject {
                 if userInitiated {
                     self.config.vietnamese_enabled = ve
                     self.persistConfig()
-                    if self.config.show_switch_osd {
+                    if self.config.showsSwitchIndicator {
                         MacOSDHud.shared.show(vietnamese: ve, nearCaret: self.config.showCaretOsd)
                     }
                 }
@@ -233,8 +233,9 @@ public final class MSKeyStore: ObservableObject {
     }
 
     private func persistConfig() {
-        guard let failure = writeConfig(config, lastKnownConfig) else {
-            lastKnownConfig = config
+        let result = writeConfig(config, lastKnownConfig)
+        if result?.savedLocally != false { lastKnownConfig = config }
+        guard let failure = result else {
             saveFailureReported = false
             if saveFailure != nil { saveFailure = nil }
             return
@@ -245,9 +246,7 @@ public final class MSKeyStore: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.showsSaveFailureInWindow else { return }
             self.saveFailureNotice.present(
-                "Không lưu được cấu hình MS Key",
-                "\(failure.path)\n\(failure.reason)\nThay đổi chỉ có hiệu lực tới khi thoát MS Key.",
-                over: self.mainWindow
+                failure.alertTitle, failure.alertDetail, over: self.mainWindow
             )
         }
     }
@@ -255,6 +254,10 @@ public final class MSKeyStore: ObservableObject {
     private var showsSaveFailureInWindow: Bool {
         guard let mainWindow else { return false }
         return mainWindow.isVisible && !mainWindow.isMiniaturized
+    }
+
+    func quit() {
+        AppTermination.quit(dismissDialogs: { [weak self] in self?.activeSheet = nil })
     }
 
     func retrySave() {
@@ -284,6 +287,7 @@ public final class MSKeyStore: ObservableObject {
     }
 
     public func refreshTapHealth() {
+        rust.syncClockOffset()
         refreshKeyboardLayout()
         let trusted = EventTapManager.hasAccessibilityPermission(prompt: false)
         focusMonitor.synchronize(trusted: trusted)
@@ -330,7 +334,7 @@ public final class MSKeyStore: ObservableObject {
         if config.beep_on_switch {
             NSSound.beep()
         }
-        if config.show_switch_osd {
+        if config.showsSwitchIndicator {
             MacOSDHud.shared.show(vietnamese: next, nearCaret: config.showCaretOsd)
         }
     }
@@ -377,9 +381,9 @@ public final class MSKeyStore: ObservableObject {
     public func deleteCustomProfile(named name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let wasActive = config.activeProfile.caseInsensitiveCompare(trimmed) == .orderedSame
+        let wasActive = config.activeProfile.equalsIgnoringASCIICase(trimmed)
         updateConfig { cfg in
-            cfg.profiles.removeAll { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
+            cfg.profiles.removeAll { $0.name.equalsIgnoringASCIICase(trimmed) }
             if wasActive { cfg.activeProfile = MSKeyConfig.builtinProfileNames[0] }
         }
         if wasActive { applyProfile(MSKeyConfig.builtinProfileNames[0]) }
@@ -437,9 +441,14 @@ public final class MSKeyStore: ObservableObject {
     public func quickConvertPasteboard() {
         let pb = NSPasteboard.general
         guard let raw = pb.string(forType: .string), !raw.isEmpty else { return }
-        let out = RustEngine.convertWithEncoding(raw, from: .auto, to: .unicode, caseMode: 0)
         pb.clearContents()
-        pb.setString(out, forType: .string)
+        pb.setString(Self.quickConverted(raw, charset: config.charset), forType: .string)
+    }
+
+    nonisolated static func quickConverted(_ text: String, charset: CharsetKind) -> String {
+        let detected = RustEngine.detectCharset(text)
+        let target = ConvertEncodingKind.quickTarget(detected: detected, configured: charset)
+        return RustEngine.convertWithEncoding(text, from: detected, to: target, caseMode: 0)
     }
 
     public func importEVKeyTreePanel() {

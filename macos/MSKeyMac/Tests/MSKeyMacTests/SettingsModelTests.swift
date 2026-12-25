@@ -1,4 +1,6 @@
 import AppKit
+import Carbon
+import SwiftUI
 import XCTest
 @testable import MSKeyKit
 
@@ -115,7 +117,7 @@ final class SettingsModelTests: XCTestCase {
         store.choose(.method, InputMethodKind.vni.rawValue)
         XCTAssertEqual(store.config.input_method, .vni)
         XCTAssertEqual(store.saveFailure, failure)
-        XCTAssertEqual(SaveFailureCard.title, "Chưa lưu được thay đổi")
+        XCTAssertEqual(failure.title, "Chưa lưu được thay đổi")
         XCTAssertEqual(SettingsAction.retrySave.label, "Thử lại")
 
         store.perform(.retrySave)
@@ -171,6 +173,114 @@ final class SettingsModelTests: XCTestCase {
         }
         XCTAssertTrue(hasRow(false))
         XCTAssertFalse(hasRow(true))
+    }
+
+    func testSyncFailureIsShownButTheSavedChangeBecomesTheNewBaseline() {
+        let failure = ConfigSaveFailure(path: "/tmp/shared.json", reason: "Mất kết nối.", savedLocally: true)
+        var baselines: [MSKeyConfig] = []
+        let store = SettingsSnapshot.fixtureStore { _, lastKnown in
+            baselines.append(lastKnown)
+            return failure
+        }
+        let opened = store.config
+        store.updateConfig { $0.modern_tone.toggle() }
+        let first = store.config
+        store.updateConfig { $0.free_tone.toggle() }
+        XCTAssertEqual(baselines, [opened, first])
+        XCTAssertEqual(store.saveFailure, failure)
+        XCTAssertEqual(failure.title, "Chưa đồng bộ được thay đổi")
+        XCTAssertTrue(failure.alertDetail.hasSuffix("Thay đổi đã được lưu trên máy này."))
+    }
+
+    func testCaretIndicatorIsIndependentOfTheSwitchPopup() throws {
+        for popup in [true, false] {
+            var config = MSKeyConfig()
+            config.show_switch_osd = popup
+            config.showCaretOsd = false
+            XCTAssertEqual(config.showsSwitchIndicator, popup)
+            config.showCaretOsd = true
+            XCTAssertTrue(config.showsSwitchIndicator)
+            let rows = groups(SettingsSnapshot.fixtureStore(config: config)).flatMap(\.rows)
+            XCTAssertTrue(try XCTUnwrap(rows.first { $0.id == "show_caret_osd" }).isEnabled)
+        }
+    }
+
+    func testCapsLockIsNotOfferedAsTheHoldKeyButItsSyncedValueIsKept() {
+        var config = MSKeyConfig()
+        config.holdEnglishKey = .capsLock
+        XCTAssertFalse(SettingsChoice.holdKey.options(in: config).contains { $0.id == HoldEnglishKey.capsLock.rawValue })
+        XCTAssertEqual(SettingsChoice.holdKey.selection(in: config), HoldEnglishKey.none.rawValue)
+        let store = SettingsSnapshot.fixtureStore(config: config)
+        store.updateConfig { $0.modern_tone.toggle() }
+        XCTAssertEqual(store.config.holdEnglishKey, .capsLock)
+        store.choose(.holdKey, HoldEnglishKey.rightCtrl.rawValue)
+        XCTAssertEqual(store.config.holdEnglishKey, .rightCtrl)
+    }
+
+    func testDeletingTheActiveProfileRestoresTheDefaultSettings() {
+        let store = SettingsSnapshot.fixtureStore()
+        store.updateConfig {
+            $0.spelling_check = false
+            _ = $0.saveCurrentAsProfile("Của tôi")
+        }
+        store.deleteCustomProfile(named: "của tôi")
+        XCTAssertTrue(store.config.profiles.isEmpty)
+        XCTAssertEqual(store.config.activeProfile, MSKeyConfig.builtinProfileNames[0])
+        XCTAssertTrue(store.config.spelling_check)
+    }
+
+    func testDeletingAnotherProfileKeepsTheCurrentSettings() {
+        let store = SettingsSnapshot.fixtureStore()
+        store.updateConfig {
+            _ = $0.saveCurrentAsProfile("Nháp")
+            $0.spelling_check = false
+            _ = $0.saveCurrentAsProfile("Của tôi")
+        }
+        store.deleteCustomProfile(named: "Nháp")
+        XCTAssertEqual(store.config.activeProfile, "Của tôi")
+        XCTAssertFalse(store.config.spelling_check)
+    }
+
+    func testSmokeStepsTypeVietnameseAndLayOutTheSettingsWindow() throws {
+        let engine = RustEngine()
+        var typed = ""
+        for scalar in "tieengs Vieejt ".unicodeScalars {
+            let action = engine.processKey(scalar: scalar.value)
+            if action.replace {
+                typed.removeLast(min(Int(action.backspaces), typed.count))
+                typed.append(action.text)
+            } else {
+                typed.append(Character(scalar))
+            }
+        }
+        XCTAssertEqual(typed, "tiếng Việt ")
+        var writes = 0
+        let store = SettingsSnapshot.fixtureStore { _, _ in
+            writes += 1
+            return nil
+        }
+        let host = NSHostingView(rootView: SettingsView(store: store))
+        host.frame = NSRect(origin: .zero, size: SettingsWindow.defaultSize)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.bounds.size, SettingsWindow.defaultSize)
+        XCTAssertLessThanOrEqual(host.fittingSize.width, SettingsWindow.defaultSize.width)
+        XCTAssertFalse(host.subviews.isEmpty)
+        XCTAssertNil(host.window)
+        XCTAssertEqual(writes, 0)
+    }
+
+    func testPreviewFieldIgnoresFunctionKeys() throws {
+        func scalar(_ code: Int, _ text: String) throws -> UInt32? {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: UInt16(code)
+            ))
+            return TypingPreviewTextView.scalar(of: event)
+        }
+        XCTAssertNil(try scalar(kVK_F5, "\u{F708}"))
+        XCTAssertNil(try scalar(kVK_ForwardDelete, "\u{F728}"))
+        XCTAssertEqual(try scalar(kVK_ANSI_A, "a"), 0x61)
+        XCTAssertEqual(try scalar(kVK_Return, "\r"), 10)
     }
 
     func testPreviewFieldAppliesEngineOutputAtTheCaret() {

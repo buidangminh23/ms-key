@@ -49,7 +49,7 @@ enum SettingsChoice: CaseIterable, Sendable {
         case .switchPreset:
             return SwitchPresetKind.allCases.map { SettingsOption(id: $0.rawValue, label: $0.label) }
         case .holdKey:
-            return HoldEnglishKey.allCases.map { SettingsOption(id: $0.rawValue, label: $0.label) }
+            return HoldEnglishKey.macChoices.map { SettingsOption(id: $0.rawValue, label: $0.label) }
         case .mechanism:
             return MechanismKind.allCases.map { SettingsOption(id: $0.rawValue, label: $0.label) }
         case .delay:
@@ -67,9 +67,9 @@ enum SettingsChoice: CaseIterable, Sendable {
         case .charset: return config.charset.rawValue
         case .profile:
             let names = config.allProfileNames()
-            return names.first { $0.caseInsensitiveCompare(config.activeProfile) == .orderedSame } ?? config.activeProfile
+            return names.first { $0.equalsIgnoringASCIICase(config.activeProfile) } ?? config.activeProfile
         case .switchPreset: return config.switch_preset.rawValue
-        case .holdKey: return config.holdEnglishKey.rawValue
+        case .holdKey: return config.holdEnglishKey.macEffective.rawValue
         case .mechanism: return config.mechanism.rawValue
         case .delay: return String(config.send_delay_ms)
         case .theme: return config.theme.rawValue
@@ -344,8 +344,7 @@ enum SettingsCatalog {
                 ),
             ]))
         }
-        var caret = toggle("show_caret_osd", "Hiện V/E cạnh con trỏ", "", \.showCaretOsd)
-        caret.isEnabled = config.show_switch_osd
+        let caret = toggle("show_caret_osd", "Hiện V/E cạnh con trỏ", "", \.showCaretOsd)
         var autoStart = toggle("auto_start", "Khởi động cùng máy", "", \.auto_start)
         autoStart.notice = context.autoStartNotice
         let syncPath = config.syncConfigPath

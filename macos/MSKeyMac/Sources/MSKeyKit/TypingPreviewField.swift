@@ -112,11 +112,14 @@ final class TypingPreviewTextView: NSTextView {
         for _ in 0..<cursorLeft { moveLeft(nil) }
     }
 
-    private static func scalar(of event: NSEvent) -> UInt32? {
+    static func scalar(of event: NSEvent) -> UInt32? {
         switch Int(event.keyCode) {
         case kVK_Return, kVK_ANSI_KeypadEnter: return 10
         case kVK_Tab: return 9
-        default: return event.characters?.unicodeScalars.first?.value
+        default:
+            guard let scalar = event.characters?.unicodeScalars.first?.value,
+                  MacKeycode.isTypedScalar(scalar) else { return nil }
+            return scalar
         }
     }
 

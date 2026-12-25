@@ -68,7 +68,7 @@ extension MSKeyStore {
         case .installUpdate:
             UpdatePanelController.show()
             UpdateChecker.shared.installUpdate()
-        case .quit: NSApp.terminate(nil)
+        case .quit: quit()
         case .saveProfile, .editKeymap, .openDictionary, .openMacros, .addMacro, .openConverter, .restoreDefaults: break
         }
     }
