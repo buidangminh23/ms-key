@@ -91,14 +91,16 @@ public enum MacAppDetector {
     }
 
     public static func axCaretBoundsInCocoa() -> CGRect? {
-        guard AXIsProcessTrusted() else { return nil }
-        let sys = AXUIElementCreateSystemWide()
+        guard AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.1)
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+        guard AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
               let focused = focusedRef else {
             return nil
         }
         let axEl = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(axEl, 0.1)
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
               let rangeVal = rangeRef,
@@ -213,25 +215,24 @@ public enum MacAppDetector {
             return true
         }
         let sourceID = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
-        if sourceID.hasPrefix("com.apple.inputmethod.") {
-            return false
-        }
-        let usLayouts = [
-            "keylayout.US",
-            "keylayout.ABC",
-            "keylayout.British",
-            "keylayout.Australian",
-            "keylayout.Canadian",
-            "keylayout.USExtended",
-            "keylayout.USInternational-PC",
-        ]
-        if usLayouts.contains(where: { sourceID.contains($0) }) {
-            return true
-        }
-        if sourceID.contains("keylayout.") {
-            return false
-        }
-        return true
+        return isUSLayout(sourceID: sourceID)
+    }
+
+    private static let usLayoutNames: Set<String> = [
+        "US", "ABC", "ABC-India", "British", "British-PC", "Australian", "Canadian", "USExtended", "USInternational-PC",
+    ]
+
+    static func isUSLayout(sourceID: String) -> Bool {
+        if sourceID.hasPrefix("com.apple.inputmethod.") { return false }
+        guard let marker = sourceID.range(of: "keylayout.") else { return true }
+        return usLayoutNames.contains(String(sourceID[marker.upperBound...]))
+    }
+
+    @MainActor
+    static func currentLayoutData() -> CFData? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let pointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        return Unmanaged<CFData>.fromOpaque(pointer).takeUnretainedValue()
     }
 }
 
@@ -266,6 +267,7 @@ struct HotkeyRepeatGuard: Sendable {
 
 public struct MacHotkeyTracker: Sendable {
     private var ctrlShiftPrimed = false
+    private var chordTainted = false
     private var ctrlWasDown = false
     private var shiftWasDown = false
     private var shiftPressAt: TimeInterval?
@@ -283,8 +285,19 @@ public struct MacHotkeyTracker: Sendable {
         shiftPressAt = nil
         lastShiftTapAt = nil
         shiftTainted = false
-        alphaShiftWasDown = nil
         holdEnglishActive = false
+    }
+
+    mutating func forgetCapsLock() {
+        alphaShiftWasDown = nil
+    }
+
+    mutating func noteCapsLock(on: Bool) {
+        alphaShiftWasDown = on
+    }
+
+    mutating func taintHeldChord() {
+        if ctrlWasDown || shiftWasDown { chordTainted = true }
     }
 
     public mutating func updateHoldEnglish(
@@ -379,7 +392,11 @@ public struct MacHotkeyTracker: Sendable {
         let shift = (flags & UInt64(CGEventFlags.maskShift.rawValue)) != 0
         let alt = (flags & UInt64(CGEventFlags.maskAlternate.rawValue)) != 0
         let cmd = (flags & UInt64(CGEventFlags.maskCommand.rawValue)) != 0
+        let fn = (flags & UInt64(CGEventFlags.maskSecondaryFn.rawValue)) != 0
         let alphaShift = (flags & UInt64(CGEventFlags.maskAlphaShift.rawValue)) != 0
+        if ctrl || shift {
+            if alt || cmd || fn { chordTainted = true }
+        }
 
         let capsTriggered: Bool
         if quickCapslockSwitch {
@@ -399,6 +416,7 @@ public struct MacHotkeyTracker: Sendable {
         defer {
             ctrlWasDown = ctrl
             shiftWasDown = shift
+            if !ctrl && !shift { chordTainted = false }
         }
 
         if capsTriggered {
@@ -409,12 +427,12 @@ public struct MacHotkeyTracker: Sendable {
             shiftPressAt = nil
             lastShiftTapAt = nil
             shiftTainted = false
-            if alt || cmd {
+            if alt || cmd || chordTainted {
                 ctrlShiftPrimed = false
                 return .none
             }
             if ctrl && shift {
-                ctrlShiftPrimed = true
+                if !(ctrlWasDown && shiftWasDown) { ctrlShiftPrimed = true }
                 return .none
             }
             if ctrlShiftPrimed && (ctrlWasDown || shiftWasDown) && !ctrl && !shift {
@@ -477,6 +495,9 @@ public struct MacHotkeyTracker: Sendable {
         convertSelectionHotkey: HotkeyComboModel? = nil
     ) -> HotkeyEventSignal {
         ctrlShiftPrimed = false
+        if flags & (CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue) != 0 {
+            chordTainted = true
+        }
         shiftPressAt = nil
         lastShiftTapAt = nil
         shiftTainted = true
@@ -493,8 +514,9 @@ public struct MacHotkeyTracker: Sendable {
         case .altZ:
             let alt = (flags & UInt64(CGEventFlags.maskAlternate.rawValue)) != 0
             let ctrl = (flags & UInt64(CGEventFlags.maskControl.rawValue)) != 0
+            let shift = (flags & UInt64(CGEventFlags.maskShift.rawValue)) != 0
             let cmd = (flags & UInt64(CGEventFlags.maskCommand.rawValue)) != 0
-            if alt && !ctrl && !cmd && vk == 0x5A {
+            if alt && !ctrl && !shift && !cmd && vk == 0x5A {
                 return .toggleVE
             }
         case .ctrlSpace:
@@ -516,9 +538,7 @@ public struct MacHotkeyTracker: Sendable {
     }
 
     private func matchesCombo(_ combo: HotkeyComboModel, vk: UInt32, flags: UInt64) -> Bool {
-        guard combo.ctrl || combo.shift || combo.alt || combo.win_cmd || combo.key_code != 0 else {
-            return false
-        }
+        guard MacKeycode.isUsableGlobalHotkey(combo) else { return false }
         let ctrl = (flags & UInt64(CGEventFlags.maskControl.rawValue)) != 0
         let shift = (flags & UInt64(CGEventFlags.maskShift.rawValue)) != 0
         let alt = (flags & UInt64(CGEventFlags.maskAlternate.rawValue)) != 0

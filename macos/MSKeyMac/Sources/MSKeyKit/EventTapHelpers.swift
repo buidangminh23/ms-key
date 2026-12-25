@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import IOKit.hidsystem
 
 public enum MacKeycode {
     private static let vkMap: [Int: UInt32] = [
@@ -23,14 +24,80 @@ public enum MacKeycode {
         kVK_ANSI_Minus: 0xBD, kVK_ANSI_Period: 0xBE, kVK_ANSI_Slash: 0xBF,
         kVK_ANSI_Grave: 0xC0, kVK_ANSI_LeftBracket: 0xDB, kVK_ANSI_Backslash: 0xDC,
         kVK_ANSI_RightBracket: 0xDD, kVK_ANSI_Quote: 0xDE,
+        kVK_PageUp: 0x21, kVK_PageDown: 0x22, kVK_End: 0x23, kVK_Home: 0x24,
+        kVK_LeftArrow: 0x25, kVK_UpArrow: 0x26, kVK_RightArrow: 0x27, kVK_DownArrow: 0x28,
+        kVK_ANSI_Keypad0: 0x60, kVK_ANSI_Keypad1: 0x61, kVK_ANSI_Keypad2: 0x62, kVK_ANSI_Keypad3: 0x63,
+        kVK_ANSI_Keypad4: 0x64, kVK_ANSI_Keypad5: 0x65, kVK_ANSI_Keypad6: 0x66, kVK_ANSI_Keypad7: 0x67,
+        kVK_ANSI_Keypad8: 0x68, kVK_ANSI_Keypad9: 0x69,
+        kVK_ANSI_KeypadMultiply: 0x6A, kVK_ANSI_KeypadPlus: 0x6B, kVK_ANSI_KeypadMinus: 0x6D,
+        kVK_ANSI_KeypadDecimal: 0x6E, kVK_ANSI_KeypadDivide: 0x6F,
+        kVK_F13: 0x7C, kVK_F14: 0x7D, kVK_F15: 0x7E, kVK_F16: 0x7F,
+        kVK_F17: 0x80, kVK_F18: 0x81, kVK_F19: 0x82, kVK_F20: 0x83,
     ]
+
+    private static let unmappedKeyBase: UInt32 = 0x1_0000
 
     static let letterKeys = vkMap.filter { (0x41...0x5A).contains($0.value) }
         .sorted { $0.value < $1.value }
         .map { CGKeyCode($0.key) }
 
     public static func toPortableVK(_ keyCode: UInt16) -> UInt32 {
-        vkMap[Int(keyCode)] ?? UInt32(keyCode)
+        vkMap[Int(keyCode)] ?? (unmappedKeyBase | UInt32(keyCode))
+    }
+
+    public static func isMappedKey(_ keyCode: UInt16) -> Bool {
+        vkMap[Int(keyCode)] != nil
+    }
+
+    public static func isUsableGlobalHotkey(_ combo: HotkeyComboModel) -> Bool {
+        guard combo.key_code != 0 else { return false }
+        return combo.ctrl || combo.alt || combo.win_cmd || (0x70...0x7B).contains(combo.key_code)
+    }
+
+    static func isTypedScalar(_ scalar: UInt32) -> Bool {
+        scalar >= 0x20 && scalar != 0x7F && !(0xF700...0xF8FF).contains(scalar)
+    }
+
+    static func trailingKeyFlags(_ flags: CGEventFlags) -> CGEventFlags {
+        flags.intersection([.maskShift, .maskAlphaShift])
+    }
+
+    static func holdStrippedFlags(holdKey: HoldEnglishKey, flags: UInt64) -> UInt64? {
+        let control = CGEventFlags.maskControl.rawValue
+        let option = CGEventFlags.maskAlternate.rawValue
+        let command = CGEventFlags.maskCommand.rawValue
+        let held: UInt64
+        let rightDevice: UInt64
+        let leftDevice: UInt64
+        let others: UInt64
+        switch holdKey {
+        case .rightCtrl:
+            (held, rightDevice, leftDevice, others) = (control, 0x2000, 0x0001, option | command)
+        case .rightAlt:
+            (held, rightDevice, leftDevice, others) = (option, 0x0040, 0x0020, control | command)
+        case .none, .rightShift, .leftShift, .capsLock:
+            return nil
+        }
+        guard flags & held != 0, flags & leftDevice == 0, flags & others == 0 else { return nil }
+        return flags & ~(held | rightDevice)
+    }
+
+    static func characters(for keyCode: UInt16, flags: UInt64, layout: CFData, keyboardType: UInt32) -> String? {
+        guard let bytes = CFDataGetBytePtr(layout) else { return nil }
+        var modifiers: UInt32 = 0
+        if flags & CGEventFlags.maskShift.rawValue != 0 { modifiers |= UInt32(shiftKey >> 8) }
+        if flags & CGEventFlags.maskAlphaShift.rawValue != 0 { modifiers |= UInt32(alphaLock >> 8) }
+        var deadKeyState: UInt32 = 0
+        var length = 0
+        var units = [UniChar](repeating: 0, count: 4)
+        let status = bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { keyboard in
+            UCKeyTranslate(
+                keyboard, keyCode, UInt16(kUCKeyActionDown), modifiers, keyboardType,
+                OptionBits(1 << kUCKeyTranslateNoDeadKeysBit), &deadKeyState, units.count, &length, &units
+            )
+        }
+        guard status == noErr, length > 0 else { return nil }
+        return String(decoding: units.prefix(length), as: UTF16.self)
     }
 
     public static func isNavigationKey(_ keyCode: UInt16) -> Bool {
@@ -78,7 +145,6 @@ struct MacHeldKeys {
 struct SendOptions {
     let heldKeys: MacHeldKeys
     let useClipboard: Bool
-    let pasteShiftInsert: Bool
     let standardMode: Bool
     let delayMs: Int
     let browserFix1: Bool
@@ -87,7 +153,27 @@ struct SendOptions {
 
 let mskeyEventTag: Int64 = 0x4D53_4B59
 
+enum MacCapsLock {
+    static func setSystemState(_ on: Bool) -> Bool {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+        var connection: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connection) == KERN_SUCCESS else {
+            return false
+        }
+        defer { IOServiceClose(connection) }
+        return IOHIDSetModifierLockState(connection, Int32(kIOHIDCapsLockState), on) == KERN_SUCCESS
+    }
+}
+
 enum CGEventEmitter {
+    static let maxCallbackDelayMs = 200
+
+    static func stepDelay(_ delayMs: Int, steps: Int) -> Int {
+        steps > 0 ? min(delayMs, maxCallbackDelayMs / steps) : delayMs
+    }
+
     static func makeEventSource() -> CGEventSource? {
         guard let source = CGEventSource(stateID: .privateState) else { return nil }
         source.localEventsSuppressionInterval = 0
@@ -171,6 +257,56 @@ enum CGEventEmitter {
             usleep(UInt32(delayMs) * 1000)
         }
         return posted
+    }
+}
+
+final class MainWorkTicket: @unchecked Sendable {
+    private let lock = NSLock()
+    private var settled = false
+
+    func claim() -> Bool { settle() }
+    func cancel() -> Bool { settle() }
+
+    private func settle() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !settled else { return false }
+        settled = true
+        return true
+    }
+}
+
+enum MainWork {
+    private final class Box<T: Sendable>: @unchecked Sendable {
+        var value: T?
+    }
+
+    static func run<T: Sendable>(
+        waitMs: Int, on queue: DispatchQueue = .main, _ work: @escaping @Sendable (MainWorkTicket) -> T?
+    ) -> T? {
+        let ticket = MainWorkTicket()
+        if queue === DispatchQueue.main && Thread.isMainThread { return work(ticket) }
+        let box = Box<T>()
+        let done = DispatchSemaphore(value: 0)
+        queue.async {
+            box.value = work(ticket)
+            done.signal()
+        }
+        if done.wait(timeout: .now() + .milliseconds(waitMs)) == .timedOut {
+            if ticket.cancel() { return nil }
+            done.wait()
+        }
+        return box.value
+    }
+}
+
+struct PendingClipboard {
+    let saved: [[(String, Data)]]
+    let injectedCount: Int
+
+    static func reusable(_ pending: PendingClipboard?, changeCount: Int) -> [[(String, Data)]]? {
+        guard let pending, pending.injectedCount == changeCount else { return nil }
+        return pending.saved
     }
 }
 

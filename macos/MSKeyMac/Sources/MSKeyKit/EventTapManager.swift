@@ -38,7 +38,14 @@ public final class EventTapManager: @unchecked Sendable {
     private var usesUSKeyboardLayout = true
     private var isSelectionPopupOpen = false
     private var pasteGeneration: UInt64 = 0
-    private var pendingSavedPasteboard: [[(String, Data)]]?
+    private var pendingClipboard: PendingClipboard?
+    private var clipboardCache: PendingClipboard?
+    private var selectionGeneration: UInt64 = 0
+    private var lastUserCommandUptime: TimeInterval = 0
+    private var captureSuspended = false
+    private var keyboardLayout: CFData?
+    private var holdStrippedKeys: Set<UInt16> = []
+    var setSystemCapsLock: @Sendable (Bool) -> Bool = MacCapsLock.setSystemState
     private let selectionQueue = DispatchQueue(label: "mskey.selection-convert")
     public var onSyncUI: (@Sendable (Bool, String, Bool) -> Void)?
     public var onConvertClipboard: (@Sendable () -> Void)?
@@ -164,6 +171,8 @@ public final class EventTapManager: @unchecked Sendable {
             return
         }
         heldKeys = MacHeldKeys()
+        holdStrippedKeys.removeAll()
+        hotkeys.forgetCapsLock()
         eventTap = tap
         runLoopSource = source
         tapRunLoop = rl
@@ -218,12 +227,28 @@ public final class EventTapManager: @unchecked Sendable {
         markBufferInactive("config")
         hotkeys.reset()
         activeApp = ""
+        clipboardCache = nil
         lock.unlock()
     }
 
-    func updateKeyboardLayout(isUS: Bool) {
+    public func setCaptureSuspended(_ suspended: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        guard captureSuspended != suspended else { return }
+        captureSuspended = suspended
+        rust.resetAll()
+        rust.setTemporaryEnglish(false)
+        hotkeys.reset()
+        hotkeys.forgetCapsLock()
+        markBufferInactive("suspend")
+    }
+
+    @MainActor
+    func updateKeyboardLayout(isUS: Bool) {
+        let layout = MacAppDetector.currentLayoutData()
+        lock.lock()
+        defer { lock.unlock() }
+        keyboardLayout = layout
         guard usesUSKeyboardLayout != isUS else { return }
         usesUSKeyboardLayout = isUS
         if config.disable_on_non_us_layout {
@@ -301,12 +326,18 @@ public final class EventTapManager: @unchecked Sendable {
         return SendOptions(
             heldKeys: heldKeys,
             useClipboard: config.use_clipboard_send || config.mechanism == .compatibleHook,
-            pasteShiftInsert: config.paste_via_shift_insert,
             standardMode: config.standard_key_send || MacAppDetector.isTerminalApp(activeApp),
             delayMs: delayMs,
             browserFix1: config.fix_browser_suggest_1 && isBrowser,
             browserFix2: config.fix_browser_suggest_2 && isBrowser
         )
+    }
+
+    private func consumePopupKey(_ keyCode: UInt16) {
+        lock.lock()
+        isSelectionPopupOpen = false
+        hotkeyRepeat.hold(keyCode)
+        lock.unlock()
     }
 
     private func clearSelectionPopupFlag() {
@@ -317,8 +348,8 @@ public final class EventTapManager: @unchecked Sendable {
 
     public func triggerConvertSelection(fromMenuBar: Bool = false) {
         lock.lock()
-        pasteGeneration &+= 1
-        pendingSavedPasteboard = nil
+        selectionGeneration &+= 1
+        let generation = selectionGeneration
         rust.resetAll()
         markBufferInactive("convert-selection")
         lock.unlock()
@@ -328,24 +359,30 @@ public final class EventTapManager: @unchecked Sendable {
             if fromMenuBar {
                 usleep(140_000)
             }
+            for _ in 0..<20 where self.hasPendingClipboard {
+                usleep(10_000)
+            }
             let prep = self.runOnMainSync { () -> (pid_t, CGPoint, [[(String, Data)]], Int) in
                 let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
                 let anchor = MacAppDetector.anchorPointNearCaretOrCursor()
                 let pb = NSPasteboard.general
+                self.restorePendingClipboard(on: pb)
                 let saved = PasteboardSnapshot.capture(pb)
                 let countBefore = pb.changeCount
                 return (pid, anchor, saved, countBefore)
             }
 
+            let copyPostedAt = ProcessInfo.processInfo.systemUptime
             CGEventEmitter.postVirtualKey(CGKeyCode(kVK_ANSI_C), flags: .maskCommand, delayMs: 0)
 
             var copied: String?
             var countAfterCopy = prep.3
-            for _ in 0..<18 {
+            for _ in 0..<100 where self.isCurrentSelection(generation) {
                 usleep(10_000)
                 let poll = self.runOnMainSync { () -> (Int, String?) in
                     let pb = NSPasteboard.general
-                    return (pb.changeCount, pb.string(forType: .string))
+                    let count = pb.changeCount
+                    return (count, count == prep.3 ? nil : pb.string(forType: .string))
                 }
                 if poll.0 != prep.3 {
                     countAfterCopy = poll.0
@@ -354,7 +391,16 @@ public final class EventTapManager: @unchecked Sendable {
                 }
             }
 
-            guard countAfterCopy != prep.3, let text = copied, !text.isEmpty else {
+            if countAfterCopy == prep.3 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) {
+                    self.restoreAfterLateCopy(
+                        prep.2, countBefore: prep.3, copyPostedAt: copyPostedAt, generation: generation
+                    )
+                }
+                return
+            }
+
+            guard let text = copied, !text.isEmpty else {
                 self.runOnMainSync {
                     let pb = NSPasteboard.general
                     if pb.changeCount != prep.3 {
@@ -420,7 +466,40 @@ public final class EventTapManager: @unchecked Sendable {
         }
     }
 
-    fileprivate func handleEvent(
+    private func isCurrentSelection(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return selectionGeneration == generation
+    }
+
+    static func lateCopyNeedsRestore(
+        countBefore: Int, countNow: Int, copyPostedAt: TimeInterval, lastUserCommand: TimeInterval
+    ) -> Bool {
+        countNow != countBefore && lastUserCommand < copyPostedAt
+    }
+
+    private func restoreAfterLateCopy(
+        _ saved: [[(String, Data)]], countBefore: Int, copyPostedAt: TimeInterval, generation: UInt64
+    ) {
+        let pb = NSPasteboard.general
+        lock.lock()
+        let needed = selectionGeneration == generation
+            && pendingClipboard == nil
+            && Self.lateCopyNeedsRestore(
+                countBefore: countBefore, countNow: pb.changeCount,
+                copyPostedAt: copyPostedAt, lastUserCommand: lastUserCommandUptime
+            )
+        lock.unlock()
+        if needed { PasteboardSnapshot.restore(saved, to: pb) }
+    }
+
+    private var hasPendingClipboard: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingClipboard != nil
+    }
+
+    func handleEvent(
         proxy: CGEventTapProxy,
         type: CGEventType,
         event: CGEvent
@@ -431,6 +510,8 @@ public final class EventTapManager: @unchecked Sendable {
             rust.resetAll()
             rust.setTemporaryEnglish(false)
             hotkeys.reset()
+            hotkeys.forgetCapsLock()
+            holdStrippedKeys.removeAll()
             markBufferInactive(type == .tapDisabledByTimeout ? "tap-timeout" : "tap-user-input", always: true)
             let tap = eventTap
             lock.unlock()
@@ -448,18 +529,28 @@ public final class EventTapManager: @unchecked Sendable {
             rust.resetWord()
             rust.setTemporaryEnglish(false)
             markBufferInactive("mouse")
+            lastUserCommandUptime = ProcessInfo.processInfo.systemUptime
+            hotkeys.taintHeldChord()
             hotkeys.reset()
             lock.unlock()
             return Unmanaged.passUnretained(event)
         }
+        lock.lock()
+        let suspended = captureSuspended
+        lock.unlock()
         if type == .flagsChanged {
-            return handleFlagsChanged(event)
+            return suspended ? Unmanaged.passUnretained(event) : handleFlagsChanged(event)
         }
         if type == .keyDown || type == .keyUp {
             let code = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-            if type == .keyDown && handleKeyDown(event, proxy: proxy) == nil { return nil }
+            if type == .keyDown && !suspended && handleKeyDown(event, proxy: proxy) == nil { return nil }
             lock.lock()
-            if type == .keyUp { hotkeyRepeat.release(UInt16(code)) }
+            if type == .keyUp {
+                hotkeyRepeat.release(UInt16(code))
+                if holdStrippedKeys.remove(UInt16(code)) != nil {
+                    stripHoldModifierInsideLock(event, keyCode: UInt16(code))
+                }
+            }
             heldKeys.set(code, down: type == .keyDown)
             lock.unlock()
         }
@@ -473,9 +564,11 @@ public final class EventTapManager: @unchecked Sendable {
         let sig = hotkeys.handleFlagsChanged(
             preset: config.switch_preset,
             flags: flags,
-            quickCapslockSwitch: config.quickCapslockSwitch,
+            quickCapslockSwitch: config.quickCapslockSwitch && config.holdEnglishKey != .capsLock,
             keyCode: keyCode
         )
+        let releasesCapsLock = sig == .toggleVE && Int(keyCode) == kVK_CapsLock && event.flags.contains(.maskAlphaShift)
+        if releasesCapsLock { hotkeys.noteCapsLock(on: false) }
         let holdChange = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: keyCode)
         if let holdState = holdChange {
             rust.setTemporaryEnglish(holdState)
@@ -486,10 +579,35 @@ public final class EventTapManager: @unchecked Sendable {
         if TypingTrace.isEnabled {
             traceFlagsChanged(event, keyCode: keyCode, hidden: hidden, hold: holdChange)
         }
+        if releasesCapsLock { releaseCapsLock() }
         if let uiSync {
             dispatchSyncUI(ve: uiSync.0, app: uiSync.1, beep: uiSync.2, userInitiated: true)
         }
         return Unmanaged.passUnretained(event)
+    }
+
+    private func releaseCapsLock() {
+        let setState = setSystemCapsLock
+        DispatchQueue.global(qos: .userInteractive).async {
+            guard !setState(false) else { return }
+            self.lock.lock()
+            self.hotkeys.noteCapsLock(on: true)
+            self.lock.unlock()
+        }
+    }
+
+    @discardableResult
+    private func stripHoldModifierInsideLock(_ event: CGEvent, keyCode: UInt16) -> Bool {
+        guard let layout = keyboardLayout,
+              let stripped = MacKeycode.holdStrippedFlags(holdKey: config.holdEnglishKey, flags: event.flags.rawValue),
+              let text = MacKeycode.characters(
+                for: keyCode, flags: stripped, layout: layout,
+                keyboardType: UInt32(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeyboardType))
+              ) else { return false }
+        event.flags = CGEventFlags(rawValue: stripped)
+        var units = Array(text.utf16)
+        event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+        return true
     }
 
     private struct KeyTrace {
@@ -513,19 +631,24 @@ public final class EventTapManager: @unchecked Sendable {
         let flags = event.flags.rawValue
 
         lock.lock()
+        if hotkeyRepeat.isRepeat(keyCode) {
+            trace.route = "hotkey-repeat"
+            lock.unlock()
+            return nil
+        }
         let popupOpen = isSelectionPopupOpen
         lock.unlock()
         if popupOpen {
             let modMask = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
             if Int(keyCode) == kVK_Escape {
                 trace.route = "popup"
-                clearSelectionPopupFlag()
+                consumePopupKey(keyCode)
                 Task { @MainActor in SelectionActionPanel.shared.cancel() }
                 return nil
             }
             if (flags & modMask) == 0, let choice = MacKeycode.selectionDigit(for: keyCode) {
                 trace.route = "popup"
-                clearSelectionPopupFlag()
+                consumePopupKey(keyCode)
                 Task { @MainActor in SelectionActionPanel.shared.triggerShortcutKey(choice) }
                 return nil
             }
@@ -538,11 +661,6 @@ public final class EventTapManager: @unchecked Sendable {
         let secureInput = IsSecureEventInputEnabled()
 
         lock.lock()
-        if hotkeyRepeat.isRepeat(keyCode) {
-            trace.route = "hotkey-repeat"
-            lock.unlock()
-            return nil
-        }
         if let holdState = hotkeys.updateHoldEnglish(holdKey: config.holdEnglishKey, flags: flags, keyCode: nil) {
             rust.setTemporaryEnglish(holdState)
             trace.hold = holdState
@@ -635,15 +753,17 @@ public final class EventTapManager: @unchecked Sendable {
         }
 
         let modMask = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
-        let hasAccelMod = (flags & modMask) != 0
+        if hotkeys.holdEnglishActive && effectiveVE && stripHoldModifierInsideLock(event, keyCode: keyCode) {
+            holdStrippedKeys.insert(keyCode)
+        }
+        let hasAccelMod = (event.flags.rawValue & modMask) != 0
         let inSandbox = sandboxFocused && focus?.pid == ProcessInfo.processInfo.processIdentifier
         if inSandbox || hasAccelMod {
             trace.route = hasAccelMod ? "accel" : "sandbox"
             if hasAccelMod {
                 rust.resetWord()
                 markBufferInactive("accel")
-                pasteGeneration &+= 1
-                pendingSavedPasteboard = nil
+                lastUserCommandUptime = ProcessInfo.processInfo.systemUptime
             }
             lock.unlock()
             if let s = pendingAppSync {
@@ -722,10 +842,8 @@ public final class EventTapManager: @unchecked Sendable {
             if tracing {
                 traceEngine("bksp", before: before, act: act)
             }
-            if restoresEngineWord {
-                previousWordFromEngine = false
-                bufferActive = true
-            }
+            if restoresEngineWord { previousWordFromEngine = false }
+            bufferActive = !rust.currentWord().isEmpty
             if act.replace {
                 cursorLeft = rust.takePendingCursorLeft()
             }
@@ -784,7 +902,7 @@ public final class EventTapManager: @unchecked Sendable {
         config.vietnamese_enabled = next
         rust.setEnabled(next)
         rust.resetAll()
-        rust.setTemporaryEnglish(false)
+        rust.setTemporaryEnglish(hotkeys.holdEnglishActive)
         markBufferInactive(next ? "toggle-vi" : "toggle-en", always: true)
         return (next, activeApp, config.beep_on_switch)
     }
@@ -910,7 +1028,8 @@ public final class EventTapManager: @unchecked Sendable {
         event.keyboardGetUnicodeString(maxStringLength: 4, actualStringLength: &length, unicodeString: &chars)
         guard (1...2).contains(length) else { return nil }
         let scalars = String(decoding: chars.prefix(length), as: UTF16.self).unicodeScalars
-        return scalars.count == 1 ? scalars.first?.value : nil
+        guard scalars.count == 1, let scalar = scalars.first?.value, MacKeycode.isTypedScalar(scalar) else { return nil }
+        return scalar
     }
 
     private func applyAction(
@@ -928,119 +1047,139 @@ public final class EventTapManager: @unchecked Sendable {
         var trailingVK: CGKeyCode?
         if (Int(triggerKeyCode) == kVK_Return || Int(triggerKeyCode) == kVK_ANSI_KeypadEnter), body.hasSuffix("\n") {
             body.removeLast()
-            trailingVK = CGKeyCode(kVK_Return)
+            trailingVK = CGKeyCode(triggerKeyCode)
         } else if Int(triggerKeyCode) == kVK_Tab, body.hasSuffix("\t") {
             body.removeLast()
-            trailingVK = CGKeyCode(kVK_Tab)
+            trailingVK = CGKeyCode(triggerKeyCode)
         }
+        let paste = opts.useClipboard && body.count > 1
+        let textSteps = opts.standardMode && !paste ? body.unicodeScalars.count : 1
+        let steps = act.backspaces + textSteps + cursorLeft + 4
+        let delayMs = CGEventEmitter.stepDelay(opts.delayMs, steps: steps)
 
         let tracing = TypingTrace.isEnabled
         let startedAt = tracing ? ProcessInfo.processInfo.systemUptime : 0
-        let pastes = tracing && !body.isEmpty && opts.useClipboard && body.count > 1
         if tracing {
             let text = TypingTrace.quoted(body, tail: 24)
             let trail = trailingVK.map { Self.traceHex($0) } ?? "-"
             let method: String
             if body.isEmpty {
                 method = "none"
-            } else if pastes {
-                method = opts.pasteShiftInsert ? "paste-shift-insert" : "paste-cmd-v"
+            } else if paste {
+                method = "paste-cmd-v"
             } else {
                 method = opts.standardMode ? "unicode-paced" : "unicode"
             }
             let fix = (opts.browserFix1 ? 1 : 0) + (opts.browserFix2 ? 2 : 0)
             TypingTrace.record(
                 "out",
-                "bs=\(act.backspaces) text=\(text) trail=\(trail) via=\(method) left=\(cursorLeft) delay=\(opts.delayMs) fix=\(fix)"
+                "bs=\(act.backspaces) text=\(text) trail=\(trail) via=\(method) left=\(cursorLeft) delay=\(delayMs) fix=\(fix)"
             )
         }
         var sentBackspaces = 0
         var sentScalars = 0
+        var pasted = false
         let unicodeKey = opts.heldKeys.unicodeKey(avoiding: triggerKeyCode)
         let deleteHeld = opts.heldKeys.contains(CGKeyCode(kVK_Delete))
 
         if act.backspaces > 0 {
             if opts.browserFix1 {
-                CGEventEmitter.postUnicodeText("\u{200B}", keyCode: unicodeKey, paceEachKey: true, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
-                CGEventEmitter.postBackspaces(1, delayMs: opts.delayMs, held: deleteHeld) { $0.tapPostEvent(proxy) }
+                CGEventEmitter.postUnicodeText("\u{200B}", keyCode: unicodeKey, paceEachKey: true, delayMs: delayMs) { $0.tapPostEvent(proxy) }
+                CGEventEmitter.postBackspaces(1, delayMs: delayMs, held: deleteHeld) { $0.tapPostEvent(proxy) }
             }
             if opts.browserFix2 {
-                CGEventEmitter.postVirtualKey(CGKeyCode(kVK_RightArrow), flags: [], delayMs: opts.delayMs, proxy: proxy)
+                CGEventEmitter.postVirtualKey(CGKeyCode(kVK_RightArrow), flags: [], delayMs: delayMs, proxy: proxy)
             }
             sentBackspaces = CGEventEmitter.postBackspaces(
-                act.backspaces, delayMs: opts.delayMs, held: deleteHeld && !opts.browserFix1
+                act.backspaces, delayMs: delayMs, held: deleteHeld && !opts.browserFix1
             ) { $0.tapPostEvent(proxy) }
         }
         if !body.isEmpty {
-            if opts.useClipboard && body.count > 1 {
-                emitViaPasteboard(body, pasteShiftInsert: opts.pasteShiftInsert, delayMs: opts.delayMs, proxy: proxy)
-            } else {
-                sentScalars = CGEventEmitter.postUnicodeText(body, keyCode: unicodeKey, paceEachKey: opts.standardMode, delayMs: opts.delayMs) { $0.tapPostEvent(proxy) }
+            pasted = paste && emitViaPasteboard(body, delayMs: delayMs, proxy: proxy)
+            if !pasted {
+                sentScalars = CGEventEmitter.postUnicodeText(body, keyCode: unicodeKey, paceEachKey: opts.standardMode, delayMs: delayMs) { $0.tapPostEvent(proxy) }
             }
         }
         if let trailingVK {
-            if opts.useClipboard && body.count > 1 { usleep(8000) }
-            CGEventEmitter.postVirtualKey(trailingVK, flags: [], delayMs: opts.delayMs, proxy: proxy)
-        } else if cursorLeft > 0 && opts.useClipboard && body.count > 1 {
+            if pasted { usleep(8000) }
+            CGEventEmitter.postVirtualKey(trailingVK, flags: MacKeycode.trailingKeyFlags(original.flags), delayMs: delayMs, proxy: proxy)
+        } else if cursorLeft > 0 && pasted {
             usleep(8000)
         }
         if cursorLeft > 0 {
             for _ in 0..<cursorLeft {
-                CGEventEmitter.postVirtualKey(CGKeyCode(kVK_LeftArrow), flags: [], delayMs: opts.delayMs, proxy: proxy)
+                CGEventEmitter.postVirtualKey(CGKeyCode(kVK_LeftArrow), flags: [], delayMs: delayMs, proxy: proxy)
             }
         }
         if tracing {
             let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
             let micros = Int(min(max(elapsed * 1_000_000, 0), 99_999_999))
-            let delivered = pastes ? "paste" : "\(sentScalars)/\(body.unicodeScalars.count)"
+            let delivered = pasted ? "paste" : "\(sentScalars)/\(body.unicodeScalars.count)"
             TypingTrace.record("send", "bs=\(sentBackspaces)/\(act.backspaces) text=\(delivered) us=\(micros)")
         }
         return nil
     }
 
-    private func emitViaPasteboard(_ text: String, pasteShiftInsert: Bool, delayMs: Int, proxy: CGEventTapProxy) {
-        let result = runOnMainSync { () -> (UInt64, Int) in
-            let pb = NSPasteboard.general
-            self.lock.lock()
-            let needSnapshot = self.pendingSavedPasteboard == nil
-            self.pasteGeneration &+= 1
-            let gen = self.pasteGeneration
-            self.lock.unlock()
+    static let clipboardWaitMs = 150
+    static let clipboardCacheSeconds = 30
 
-            let snapshot = needSnapshot ? PasteboardSnapshot.capture(pb) : nil
-            if let snapshot {
-                self.lock.lock()
-                if self.pendingSavedPasteboard == nil {
-                    self.pendingSavedPasteboard = snapshot
-                }
-                self.lock.unlock()
-            }
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-            return (gen, pb.changeCount)
+    private func emitViaPasteboard(_ text: String, delayMs: Int, proxy: CGEventTapProxy) -> Bool {
+        let injected = MainWork.run(waitMs: Self.clipboardWaitMs) { ticket in
+            self.injectClipboardText(text, ticket: ticket)
         }
+        guard let injected else { return false }
         if delayMs > 0 {
             usleep(UInt32(min(delayMs, 10)) * 1000)
         }
-        if pasteShiftInsert {
-            CGEventEmitter.postVirtualKey(CGKeyCode(kVK_Help), flags: .maskShift, delayMs: 0, proxy: proxy)
-        } else {
-            CGEventEmitter.postVirtualKey(CGKeyCode(kVK_ANSI_V), flags: .maskCommand, delayMs: 0, proxy: proxy)
-        }
-        let gen = result.0
-        let expectedCount = result.1
+        CGEventEmitter.postVirtualKey(CGKeyCode(kVK_ANSI_V), flags: .maskCommand, delayMs: 0, proxy: proxy)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(95 + delayMs)) {
-            let pb = NSPasteboard.general
             self.lock.lock()
-            guard self.pasteGeneration == gen else {
-                self.lock.unlock()
-                return
-            }
-            let saved = self.pendingSavedPasteboard
-            self.pendingSavedPasteboard = nil
+            let current = self.pasteGeneration == injected
             self.lock.unlock()
-            guard pb.changeCount == expectedCount, let saved else { return }
-            PasteboardSnapshot.restore(saved, to: pb)
+            if current { self.restorePendingClipboard(on: .general) }
+        }
+        return true
+    }
+
+    private func injectClipboardText(_ text: String, ticket: MainWorkTicket) -> UInt64? {
+        let pb = NSPasteboard.general
+        let count = pb.changeCount
+        lock.lock()
+        let known = PendingClipboard.reusable(pendingClipboard, changeCount: count)
+            ?? PendingClipboard.reusable(clipboardCache, changeCount: count)
+        lock.unlock()
+        let saved = known ?? PasteboardSnapshot.capture(pb)
+        guard ticket.claim() else {
+            if known == nil { cacheClipboard(saved, changeCount: count) }
+            return nil
+        }
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        lock.lock()
+        defer { lock.unlock() }
+        pasteGeneration &+= 1
+        pendingClipboard = PendingClipboard(saved: saved, injectedCount: pb.changeCount)
+        return pasteGeneration
+    }
+
+    private func restorePendingClipboard(on pb: NSPasteboard) {
+        lock.lock()
+        let pending = pendingClipboard
+        pendingClipboard = nil
+        lock.unlock()
+        guard let saved = PendingClipboard.reusable(pending, changeCount: pb.changeCount) else { return }
+        PasteboardSnapshot.restore(saved, to: pb)
+        cacheClipboard(saved, changeCount: pb.changeCount)
+    }
+
+    private func cacheClipboard(_ saved: [[(String, Data)]], changeCount: Int) {
+        lock.lock()
+        clipboardCache = PendingClipboard(saved: saved, injectedCount: changeCount)
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(Self.clipboardCacheSeconds)) {
+            self.lock.lock()
+            if self.clipboardCache?.injectedCount == changeCount { self.clipboardCache = nil }
+            self.lock.unlock()
         }
     }
 
