@@ -14,8 +14,8 @@ public enum InputMethodKind: String, Codable, CaseIterable, Sendable, Identifiab
         case .telex: return "Telex"
         case .vni: return "VNI"
         case .viqr: return "VIQR"
-        case .simpleTelex: return "Simple Telex"
-        case .custom: return "Tự định nghĩa"
+        case .simpleTelex: return "Telex giản lược"
+        case .custom: return "Tự đặt"
         }
     }
 }
@@ -120,8 +120,8 @@ public enum ThemeModeKind: String, Codable, CaseIterable, Sendable, Identifiable
     public var label: String {
         switch self {
         case .system: return "Theo hệ thống"
-        case .light: return "Sáng (Light)"
-        case .dark: return "Tối (Dark)"
+        case .light: return "Sáng"
+        case .dark: return "Tối"
         }
     }
 }
@@ -173,14 +173,18 @@ public struct HotkeyComboModel: Codable, Equatable, Sendable {
     }
 
     public var displayText: String {
-        guard key_code != 0 else { return "Chưa đặt" }
+        key_code == 0 ? "Chưa đặt" : displayKeys.joined(separator: " + ")
+    }
+
+    var displayKeys: [String] {
+        guard key_code != 0 else { return [] }
         var parts: [String] = []
         if ctrl { parts.append("Ctrl") }
         if alt { parts.append("Option") }
         if shift { parts.append("Shift") }
         if win_cmd { parts.append("Cmd") }
         parts.append(Self.keyName(for: key_code))
-        return parts.joined(separator: " + ")
+        return parts
     }
 
     private static func keyName(for vk: UInt32) -> String {

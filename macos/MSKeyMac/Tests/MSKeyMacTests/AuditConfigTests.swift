@@ -750,7 +750,7 @@ final class AuditConfigTests: XCTestCase {
         let suspending: [ActiveSheetKind] = [
             .customKeymap, .captureSwitchHotkey, .captureConvertHotkey, .captureUndoHotkey, .captureConvertSelectionHotkey,
         ]
-        let typing: [ActiveSheetKind] = [.macros, .converter, .sandbox, .extras, .userDict]
+        let typing: [ActiveSheetKind] = [.macros, .converter, .userDict, .addMacro, .saveProfile, .confirmReset]
         XCTAssertTrue(suspending.allSatisfy(\.suspendsTyping))
         XCTAssertFalse(typing.contains(where: \.suspendsTyping))
     }
