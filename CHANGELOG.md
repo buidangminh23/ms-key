@@ -36,6 +36,7 @@ All notable changes to MS Key are documented here. The format follows [Keep a Ch
 - Automated tests pass on Windows, Linux (IBus, Fcitx5 and the settings window) and macOS.
 - Every page and dialog was rendered on the three systems from the real window code and checked by eye.
 - Typing in real apps and the window on a live desktop were not checked by hand for this version.
+- Download sizes against 0.2.24: Windows installer 0.69 to 0.82 MB and macOS DMG 12.3 to 13.4 MB, from the new window. The Linux .deb grows from 0.74 to 2.23 MB, mostly because it now contains the Fcitx5 addon, which the earlier packages left out.
 - Options that only work on some systems are hidden elsewhere: "Chạy với quyền Admin" is Windows only, "Sửa tiếp từ trước con trỏ" is macOS and Linux only, and Fcitx5 does not use the clipboard, send delay and browser suggestion options.
 
 ### macOS installation

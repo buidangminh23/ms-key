@@ -1,6 +1,6 @@
 pkgbase = mskey
 	pkgdesc = Lightweight open-source Vietnamese input method (IBus engine, Fcitx5 addon, and CLI)
-	pkgver = 0.2.24
+	pkgver = 0.3.1
 	pkgrel = 1
 	url = https://github.com/buidangminh23/ms-key
 	arch = x86_64
@@ -19,7 +19,7 @@ pkgbase = mskey
 	conflicts = mskey-bin
 	conflicts = mskey-git
 	options = !lto
-	source = mskey-0.2.24.tar.gz::https://github.com/buidangminh23/ms-key/archive/refs/tags/v0.2.24.tar.gz
-	sha256sums = 5e2dbfbf01861c09375131268106278a02a9cebdf649e4776fdcfd4259706ab2
+	source = mskey-0.3.1.tar.gz::https://github.com/buidangminh23/ms-key/archive/refs/tags/v0.3.1.tar.gz
+	sha256sums = 4409fbbf98ee4571ac60e26d6ee7fbf08e26ead2a67cbae98b98884dfca7d7e1
 
 pkgname = mskey
