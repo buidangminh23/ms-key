@@ -61,6 +61,9 @@ public final class UpdateChecker: ObservableObject {
 
     private var operation: Operation = .check
     private var transferID: UUID?
+    var dismissDialogs: (() -> Void)?
+    private var checkTask: Task<Void, Never>?
+    private var automaticCheckPending = false
 
     public var isChecking: Bool { phase == .checking }
     public var isDownloading: Bool { [.downloading, .verifying, .installing, .restarting].contains(phase) }
@@ -238,16 +241,24 @@ public final class UpdateChecker: ObservableObject {
 
     public func checkForUpdates(manual: Bool) {
         if manual { UpdatePanelController.show() }
-        guard !isBusy else { return }
+        if manual && automaticCheckPending {
+            checkTask?.cancel()
+        } else if isBusy {
+            return
+        }
+        automaticCheckPending = !manual
         operation = .check
         release = nil
         downloadedURL = nil
         transition(.checking, "Đang kiểm tra cập nhật…")
 
-        Task {
+        let session = manual ? Self.metadataSession : Self.automaticCheckSession
+        checkTask = Task {
             do {
                 let url = URL(string: Self.latestReleaseAPI)!
-                let (data, response) = try await Self.metadataSession.data(for: request(url, timeout: 20, isAPI: true))
+                let (data, response) = try await session.data(for: request(url, timeout: 20, isAPI: true))
+                try Task.checkCancellation()
+                automaticCheckPending = false
                 try Self.requireSuccess(response)
                 guard let release = String(data: data, encoding: .utf8).flatMap(Self.parseReleaseJSON) else {
                     throw UpdateFailure("Dữ liệu phát hành từ GitHub không hợp lệ.")
@@ -264,6 +275,8 @@ public final class UpdateChecker: ObservableObject {
                     transition(.upToDate, "")
                 }
             } catch {
+                guard !Task.isCancelled else { return }
+                automaticCheckPending = false
                 transition(.failed, error.localizedDescription)
             }
         }
@@ -315,11 +328,15 @@ public final class UpdateChecker: ObservableObject {
         return request
     }
 
-    private static let metadataSession: URLSession = {
+    private static let metadataSession = URLSession(configuration: checkConfiguration(manual: true))
+    private static let automaticCheckSession = URLSession(configuration: checkConfiguration(manual: false))
+
+    nonisolated static func checkConfiguration(manual: Bool) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource = 60
-        return URLSession(configuration: configuration)
-    }()
+        configuration.waitsForConnectivity = !manual
+        configuration.timeoutIntervalForResource = manual ? 60 : 600
+        return configuration
+    }
 
     nonisolated fileprivate static func requireSuccess(_ response: URLResponse?) throws {
         guard let response = response as? HTTPURLResponse else {
@@ -381,6 +398,9 @@ public final class UpdateChecker: ObservableObject {
                     }.value
                     try await Self.startUpdateHelper(prepared)
                     transition(.restarting, "Đang mở lại MS Key sau khi cập nhật…")
+                    watchRestart()
+                    dismissDialogs?()
+                    Self.allowTerminationWithOpenSheets()
                     NSApp.terminate(nil)
                     return
                 }
@@ -394,6 +414,23 @@ public final class UpdateChecker: ObservableObject {
                 transition(.downloaded, "Đã xác minh và lưu gói cập nhật vào Downloads.")
             } catch {
                 transition(.failed, error.localizedDescription)
+            }
+        }
+    }
+
+    private func watchRestart() {
+        Task {
+            try? await Task.sleep(for: .seconds(30))
+            guard phase == .restarting else { return }
+            transition(.failed, "MS Key chưa thoát để hoàn tất cập nhật. Hãy đóng các hộp thoại đang mở rồi thử lại.")
+        }
+    }
+
+    static func allowTerminationWithOpenSheets(in windows: [NSWindow] = NSApp.windows) {
+        for window in windows {
+            window.preventsApplicationTerminationWhenModal = false
+            for sheet in window.sheets {
+                sheet.preventsApplicationTerminationWhenModal = false
             }
         }
     }

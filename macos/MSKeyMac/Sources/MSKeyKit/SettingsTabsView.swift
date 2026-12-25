@@ -6,6 +6,7 @@ public struct SettingsTabsView: View {
     @ObservedObject private var updater = UpdateChecker.shared
     public let selectedTab: Int
     @State private var profileNameInput = ""
+    @State private var profileMessage = ""
 
     public init(store: MSKeyStore, selectedTab: Int) {
         self.store = store
@@ -142,6 +143,12 @@ public struct SettingsTabsView: View {
 
             SettingsSection("Khởi động & giao diện") {
                 option("Khởi động cùng macOS", \.auto_start)
+                if let notice = store.autoStartNotice {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 option("Hiện bảng điều khiển khi mở", \.show_on_startup)
                 Divider()
                 Picker("Giao diện", selection: binding(\.theme)) {
@@ -164,13 +171,16 @@ public struct SettingsTabsView: View {
                     }
                     Spacer(minLength: 8)
                     Button("Xoá hồ sơ") { store.deleteCustomProfile(named: store.config.activeProfile) }
-                        .disabled(MSKeyConfig.builtinProfileNames.contains(store.config.activeProfile))
+                        .disabled(!store.config.hasCustomProfile(named: store.config.activeProfile))
                 }
                 Divider()
                 HStack(spacing: 8) {
                     TextField("Tên hồ sơ mới hoặc cập nhật", text: $profileNameInput)
                     Button("Lưu hồ sơ") { saveProfile() }
                         .disabled(profileName.isEmpty)
+                }
+                if !profileMessage.isEmpty {
+                    Text(profileMessage).font(.caption).foregroundStyle(.secondary)
                 }
             }
 
@@ -234,7 +244,11 @@ public struct SettingsTabsView: View {
     private func saveProfile() {
         let name = profileName
         guard !name.isEmpty else { return }
-        store.saveCurrentAsProfile(named: name)
+        guard store.saveCurrentAsProfile(named: name) else {
+            profileMessage = "\(name) là tên hồ sơ có sẵn. Hãy chọn tên khác."
+            return
+        }
+        profileMessage = ""
         profileNameInput = ""
     }
 
