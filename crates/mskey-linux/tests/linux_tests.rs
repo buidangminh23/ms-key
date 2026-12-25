@@ -814,6 +814,7 @@ fn undo_last_word_cursor_clipboard_hold_and_capslock() {
     assert!(!has_same);
     assert!(msg_same.contains("1.0.0"));
 
+    let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "amd64" };
     let release_with_assets = ReleaseInfo {
         tag_name: "v0.2.0".to_string(),
         version: "0.2.0".to_string(),
@@ -826,18 +827,18 @@ fn undo_last_word_cursor_clipboard_hold_and_capslock() {
                 size: 512,
             },
             ReleaseAsset {
-                name: "mskey_0.2.0_amd64.deb".to_string(),
-                download_url: "https://example.invalid/mskey_0.2.0_amd64.deb".to_string(),
+                name: format!("mskey_0.2.0_{arch}.deb"),
+                download_url: format!("https://example.invalid/mskey_0.2.0_{arch}.deb"),
                 size: 2048,
             },
             ReleaseAsset {
-                name: "MSKey-0.2.0-linux-amd64.tar.gz".to_string(),
-                download_url: "https://example.invalid/MSKey-0.2.0-linux-amd64.tar.gz".to_string(),
+                name: format!("MSKey-0.2.0-linux-{arch}.tar.gz"),
+                download_url: format!("https://example.invalid/MSKey-0.2.0-linux-{arch}.tar.gz"),
                 size: 4096,
             },
             ReleaseAsset {
-                name: "mskey-cli-0.2.0-linux-amd64.tar.gz".to_string(),
-                download_url: "https://example.invalid/mskey-cli-0.2.0-linux-amd64.tar.gz".to_string(),
+                name: format!("mskey-cli-0.2.0-linux-{arch}.tar.gz"),
+                download_url: format!("https://example.invalid/mskey-cli-0.2.0-linux-{arch}.tar.gz"),
                 size: 1024,
             },
         ],
@@ -846,6 +847,7 @@ fn undo_last_word_cursor_clipboard_hold_and_capslock() {
     assert!(selected.is_some());
     let (pkg, sums) = selected.unwrap();
     assert!(!pkg.name.starts_with("mskey-cli-"));
+    assert!(pkg.name.contains(arch));
     assert_eq!(sums.name, "SHA256SUMS");
     assert!(!linux_downloads_dir().as_os_str().is_empty());
 }

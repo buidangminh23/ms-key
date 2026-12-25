@@ -2,7 +2,7 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - 2026-12-25
+## [0.3.1] - 2026-12-25
 
 ### Added
 
@@ -41,7 +41,7 @@ All notable changes to MS Key are documented here. The format follows [Keep a Ch
 ### macOS installation
 
 ```sh
-curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.3.0/install-macos.sh | bash
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.3.1/install-macos.sh | bash
 ```
 
 ## [0.2.24] - 2026-12-23
