@@ -889,15 +889,17 @@ public enum MacConfigStore {
     private static func saveLocked(
         _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig?
     ) -> ConfigSaveFailure? {
+        let data: Data
         do {
             try FileManager.default.createDirectory(
                 at: primaryFile.deletingLastPathComponent(), withIntermediateDirectories: true
             )
+            data = try storedData(at: primaryFile)
         } catch {
             return ConfigSaveFailure(path: primaryFile.path, reason: error.localizedDescription)
         }
         var next = config
-        if let data = try? Data(contentsOf: primaryFile), !data.isEmpty {
+        if !data.isEmpty {
             let text = storedText(data)
             if RustEngine.decodeConfig(text) == nil {
                 setAside(data, of: primaryFile)
@@ -929,6 +931,14 @@ public enum MacConfigStore {
             merged.syncConfigPath = stored.syncConfigPath
         }
         return merged
+    }
+
+    private static func storedData(at file: URL) throws -> Data {
+        do {
+            return try Data(contentsOf: file)
+        } catch CocoaError.fileReadNoSuchFile {
+            return Data()
+        }
     }
 
     private static func storedText(_ data: Data) -> String {

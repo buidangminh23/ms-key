@@ -155,6 +155,48 @@ final class AuditConfigTests: XCTestCase {
         XCTAssertFalse(failure.reason.isEmpty)
     }
 
+    func testSaveNeverReplacesAConfigItCannotRead() throws {
+        var config = MSKeyConfig()
+        config.macros = [macro("vn")]
+        MacConfigStore.save(config, to: local)
+        let stored = try Data(contentsOf: local)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: local.path)
+        let failure = MacConfigStore.save(MSKeyConfig(), to: local)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: local.path)
+        XCTAssertEqual(failure?.path, local.path)
+        XCTAssertEqual(try Data(contentsOf: local), stored)
+    }
+
+    func testStoredHotkeysAreRepairedOnLoad() throws {
+        var config = MSKeyConfig()
+        config.undoLastWordHotkey = HotkeyComboModel(ctrl: false, alt: false, shift: true, key_code: 0x41)
+        config.switch_preset = .ctrlShift
+        config.custom_switch_hotkey = config.clipboard_convert_hotkey
+        try JSONEncoder().encode(config).write(to: local)
+        let loaded = MacConfigStore.load(from: local)
+        XCTAssertEqual(loaded.undoLastWordHotkey, MSKeyConfig().undoLastWordHotkey)
+        XCTAssertEqual(loaded.custom_switch_hotkey, MSKeyConfig().custom_switch_hotkey)
+    }
+
+    func testDisabledMacrosSurviveTheTextFormat() {
+        var config = MSKeyConfig()
+        config.macros = [macro("vn"), MacroItem(shortcut: "hn", expansion: "Hà Nội", enabled: false)]
+        let text = RustEngine.formatMacroText(config: config)
+        XCTAssertTrue(text.contains("#off hn:Hà Nội"), text)
+        XCTAssertEqual(RustEngine.parseMacroText(text), config.macros)
+    }
+
+    func testMacroAfterADotStaysAsTyped() {
+        var config = MSKeyConfig()
+        config.macros = [macro("vn", "Việt Nam")]
+        for (typed, expands) in [("vn", true), ("a.vn", false)] {
+            let engine = RustEngine()
+            engine.setConfig(config)
+            for scalar in typed.unicodeScalars { _ = engine.processKey(scalar: scalar.value) }
+            XCTAssertEqual(engine.processKey(scalar: 32).text.contains("Việt Nam"), expands, typed)
+        }
+    }
+
     func testChangeSavedWhileSyncFileIsUnreadableIsPushedLater() throws {
         var config = syncedConfig()
         MacConfigStore.save(config, to: local)
