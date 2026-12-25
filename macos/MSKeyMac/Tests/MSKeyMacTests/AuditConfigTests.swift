@@ -359,6 +359,131 @@ final class AuditConfigTests: XCTestCase {
         XCTAssertEqual(stored.macros.map(\.shortcut), ["cli"])
     }
 
+    private let machineKeys = ["vietnamese_enabled", "run_as_admin", "auto_start"]
+
+    private func fields(of url: URL) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    private func machineValues(_ config: MSKeyConfig) -> [Bool] {
+        [config.vietnamese_enabled, config.run_as_admin, config.auto_start]
+    }
+
+    func testMachineSettingsStayOutOfTheSharedFile() throws {
+        var config = syncedConfig()
+        config.vietnamese_enabled = false
+        config.run_as_admin = true
+        config.auto_start = false
+        XCTAssertNil(MacConfigStore.save(config, to: local))
+        let pushed = try fields(of: shared)
+        XCTAssertEqual(pushed["input_method"] as? String, "Telex")
+        XCTAssertTrue(machineKeys.allSatisfy { pushed[$0] == nil })
+        XCTAssertEqual(machineValues(MacConfigStore.load(from: local)), [false, true, false])
+    }
+
+    func testMachineSettingsWrittenByAnOlderVersionAreLeftAlone() throws {
+        var config = syncedConfig()
+        MacConfigStore.save(config, to: local)
+        try writeShared(MSKeyConfig())
+        config.vietnamese_enabled = false
+        config.run_as_admin = true
+        config.auto_start = false
+        config.input_method = .vni
+        MacConfigStore.save(config, to: local)
+        let pushed = try fields(of: shared)
+        XCTAssertEqual(pushed["input_method"] as? String, "Vni")
+        XCTAssertEqual(machineKeys.map { pushed[$0] as? Bool }, [true, false, true])
+    }
+
+    func testLoadingKeepsTheMachineSettingsOfThisMac() throws {
+        for hasBase in [true, false] {
+            var mine = syncedConfig()
+            mine.vietnamese_enabled = false
+            mine.run_as_admin = true
+            mine.auto_start = false
+            MacConfigStore.save(mine, to: local)
+            if !hasBase {
+                try FileManager.default.removeItem(at: MacConfigStore.syncBaseFile(of: local))
+            }
+            var remote = MSKeyConfig()
+            remote.input_method = .vni
+            try writeShared(remote)
+            let loaded = MacConfigStore.load(from: local)
+            XCTAssertEqual(loaded.input_method, .vni, "base: \(hasBase)")
+            XCTAssertEqual(machineValues(loaded), [false, true, false], "base: \(hasBase)")
+            try FileManager.default.removeItem(at: shared)
+        }
+    }
+
+    func testAdoptingASyncFileKeepsTheMachineSettingsOfThisMac() throws {
+        var current = MSKeyConfig()
+        current.vietnamese_enabled = false
+        current.run_as_admin = true
+        current.auto_start = false
+        var remote = MSKeyConfig()
+        remote.input_method = .vni
+        try writeShared(remote)
+        let adopted = try XCTUnwrap(MacConfigStore.adoptSyncFile(at: shared, current: current))
+        XCTAssertEqual(adopted.input_method, .vni)
+        XCTAssertEqual(machineValues(adopted), [false, true, false])
+    }
+
+    private func holdConfigLock(until release: DispatchSemaphore) -> DispatchSemaphore {
+        let path = local.path
+        let held = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            RustEngine.withConfigLock(at: path) {
+                held.signal()
+                release.wait()
+            }
+            done.signal()
+        }
+        held.wait()
+        return done
+    }
+
+    func testSavingWaitsForTheConfigLockButNotForever() throws {
+        let release = DispatchSemaphore(value: 0)
+        let done = holdConfigLock(until: release)
+        let started = ProcessInfo.processInfo.systemUptime
+        XCTAssertNil(MacConfigStore.save(MSKeyConfig(), to: local))
+        let waited = ProcessInfo.processInfo.systemUptime - started
+        release.signal()
+        done.wait()
+        XCTAssertGreaterThanOrEqual(waited, 0.19)
+        XCTAssertLessThan(waited, 2)
+        XCTAssertNotNil(RustEngine.decodeConfig(MacConfigStore.readText(from: local)))
+    }
+
+    func testLoadingAlsoWaitsForTheConfigLock() throws {
+        MacConfigStore.save(MSKeyConfig(), to: local)
+        let release = DispatchSemaphore(value: 0)
+        let done = holdConfigLock(until: release)
+        let started = ProcessInfo.processInfo.systemUptime
+        _ = MacConfigStore.load(from: local)
+        let waited = ProcessInfo.processInfo.systemUptime - started
+        release.signal()
+        done.wait()
+        XCTAssertGreaterThanOrEqual(waited, 0.19)
+    }
+
+    func testTwoWritersKeepEachOthersEdits() throws {
+        let opened = MSKeyConfig()
+        MacConfigStore.save(opened, to: local)
+        let file = try XCTUnwrap(local)
+        DispatchQueue.concurrentPerform(iterations: 2) { writer in
+            var known = opened
+            for round in 0..<5 {
+                var next = known
+                next.macros.append(MacroItem(shortcut: "w\(writer)r\(round)", expansion: "x"))
+                MacConfigStore.save(next, to: file, lastKnown: known)
+                known = next
+            }
+        }
+        XCTAssertEqual(MacConfigStore.load(from: local).macros.count, 10)
+    }
+
     func testSavingKeepsUnknownFieldsAndSetsAsideAnInvalidFileOnce() throws {
         var object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: JSONEncoder().encode(MSKeyConfig())) as? [String: Any]
@@ -551,6 +676,10 @@ final class AuditConfigTests: XCTestCase {
             "Tổ hợp Option + Z đang được dùng cho “Chuyển mã”. Hãy chọn tổ hợp khác."
         )
         XCTAssertNotNil(config.switchPresetRefusal(.ctrlSpace))
+        XCTAssertEqual(
+            RustEngine.switchPresetRefusal(config: config, preset: .altZ, shown: ""),
+            "Tổ hợp này đang được dùng cho “Chuyển mã”. Hãy chọn tổ hợp khác."
+        )
         XCTAssertNotNil(config.switchPresetRefusal(.custom))
         XCTAssertNil(config.switchPresetRefusal(.ctrlShift))
         XCTAssertNil(config.switchPresetRefusal(.shiftShift))

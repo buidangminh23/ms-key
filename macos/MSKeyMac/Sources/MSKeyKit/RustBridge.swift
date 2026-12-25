@@ -352,6 +352,17 @@ public final class RustEngine: @unchecked Sendable {
         return takeString(mskey_sync_file_update(current, previousLocal, syncFile))
     }
 
+    static func withConfigLock<T>(at path: String, _ body: () -> T) -> T {
+        let lock = mskey_config_lock_acquire(path)
+        defer { mskey_config_lock_release(lock) }
+        return body()
+    }
+
+    static func switchPresetRefusal(config: MSKeyConfig, preset: SwitchPresetKind, shown: String) -> String? {
+        guard let json = encodeConfig(config) else { return nil }
+        return takeString(mskey_switch_preset_refusal(json, preset.rawValue, shown))
+    }
+
     static func loadSyncedConfig(at path: String, syncPath: String) -> MSKeyConfig? {
         decodeConfig(takeString(mskey_load_synced_config_json(path, syncPath)))
     }

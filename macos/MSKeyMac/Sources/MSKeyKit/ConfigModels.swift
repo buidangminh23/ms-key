@@ -787,7 +787,14 @@ extension MSKeyConfig {
     public func switchPresetRefusal(_ preset: SwitchPresetKind) -> String? {
         var next = self
         next.switch_preset = preset
-        return next.activeHotkey(for: .switchLanguage).flatMap { next.hotkeyRefusal(for: .switchLanguage, combo: $0) }
+        let shown = next.activeHotkey(for: .switchLanguage)?.displayText ?? ""
+        return RustEngine.switchPresetRefusal(config: self, preset: preset, shown: shown)
+    }
+
+    mutating func keepMachineSettings(from local: MSKeyConfig) {
+        vietnamese_enabled = local.vietnamese_enabled
+        run_as_admin = local.run_as_admin
+        auto_start = local.auto_start
     }
 
     public mutating func setHotkey(_ combo: HotkeyComboModel, for action: HotkeyAction) {
@@ -850,6 +857,10 @@ public enum MacConfigStore {
     }
 
     public static func load(from primaryFile: URL) -> MSKeyConfig {
+        RustEngine.withConfigLock(at: primaryFile.path) { loadLocked(from: primaryFile) }
+    }
+
+    private static func loadLocked(from primaryFile: URL) -> MSKeyConfig {
         guard let data = try? Data(contentsOf: primaryFile), !data.isEmpty else { return MSKeyConfig() }
         let text = storedText(data)
         if RustEngine.decodeConfig(text) == nil {
@@ -869,6 +880,14 @@ public enum MacConfigStore {
     @discardableResult
     public static func save(
         _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig? = nil
+    ) -> ConfigSaveFailure? {
+        RustEngine.withConfigLock(at: primaryFile.path) {
+            saveLocked(config, to: primaryFile, lastKnown: lastKnown)
+        }
+    }
+
+    private static func saveLocked(
+        _ config: MSKeyConfig, to primaryFile: URL, lastKnown: MSKeyConfig?
     ) -> ConfigSaveFailure? {
         do {
             try FileManager.default.createDirectory(
@@ -1023,6 +1042,7 @@ public enum MacConfigStore {
             if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 guard hasConfigKeys(raw), let shared = RustEngine.loadConfig(raw) else { return nil }
                 next = RustEngine.keepUserData(in: shared, from: current)
+                next.keepMachineSettings(from: current)
             }
         }
         next.syncConfigPath = url.path
