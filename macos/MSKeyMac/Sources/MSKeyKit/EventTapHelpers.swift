@@ -51,7 +51,7 @@ public enum MacKeycode {
 
     public static func isUsableGlobalHotkey(_ combo: HotkeyComboModel) -> Bool {
         guard combo.key_code != 0 else { return false }
-        return combo.ctrl || combo.alt || combo.win_cmd || (0x70...0x7B).contains(combo.key_code)
+        return combo.ctrl || combo.alt || combo.win_cmd || (0x70...0x83).contains(combo.key_code)
     }
 
     static func isTypedScalar(_ scalar: UInt32) -> Bool {
@@ -80,6 +80,16 @@ public enum MacKeycode {
         }
         guard flags & held != 0, flags & leftDevice == 0, flags & others == 0 else { return nil }
         return flags & ~(held | rightDevice)
+    }
+
+    static func holdStrippedKey(
+        holdKey: HoldEnglishKey, keyCode: UInt16, flags: UInt64, layout: CFData, keyboardType: UInt32
+    ) -> (flags: UInt64, text: String)? {
+        guard let stripped = holdStrippedFlags(holdKey: holdKey, flags: flags),
+              let text = characters(for: keyCode, flags: stripped, layout: layout, keyboardType: keyboardType),
+              text.unicodeScalars.count == 1,
+              let scalar = text.unicodeScalars.first?.value, isTypedScalar(scalar) else { return nil }
+        return (stripped, text)
     }
 
     static func characters(for keyCode: UInt16, flags: UInt64, layout: CFData, keyboardType: UInt32) -> String? {

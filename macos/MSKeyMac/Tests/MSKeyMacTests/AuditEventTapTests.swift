@@ -89,7 +89,11 @@ final class AuditEventTapTests: XCTestCase {
         }
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x41)))
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(shift: true, 0x41)))
-        XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x7C)))
+        for vk in UInt32(0x70)...0x83 {
+            XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(vk)), "\(vk)")
+        }
+        XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x6F)))
+        XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(0x84)))
         XCTAssertFalse(MacKeycode.isUsableGlobalHotkey(combo(ctrl: true, 0)))
         XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(0x70)))
         XCTAssertTrue(MacKeycode.isUsableGlobalHotkey(combo(shift: true, 0x7B)))
@@ -286,6 +290,31 @@ final class AuditEventTapTests: XCTestCase {
         XCTAssertEqual(text(kVK_ANSI_1, caps), "1")
     }
 
+    @MainActor
+    func testHoldModifierIsStrippedOnlyFromKeysThatTypeText() throws {
+        let layout = try layoutData("com.apple.keylayout.US")
+        let holds: [(HoldEnglishKey, UInt64)] = [(.rightCtrl, control | 0x2000), (.rightAlt, option | 0x0040)]
+        for (hold, held) in holds {
+            func strip(_ code: Int, _ extra: UInt64 = 0) -> (flags: UInt64, text: String)? {
+                MacKeycode.holdStrippedKey(
+                    holdKey: hold, keyCode: UInt16(code), flags: held | extra, layout: layout, keyboardType: UInt32(LMGetKbdType())
+                )
+            }
+            for code in [
+                kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_Delete, kVK_ForwardDelete, kVK_Tab,
+                kVK_Return, kVK_ANSI_KeypadEnter, kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_Escape, kVK_F5,
+            ] {
+                XCTAssertNil(strip(code), "\(hold) \(code)")
+            }
+            XCTAssertEqual(strip(kVK_ANSI_H)?.text, "h")
+            XCTAssertEqual(strip(kVK_ANSI_H)?.flags, 0)
+            XCTAssertEqual(strip(kVK_ANSI_H, shift)?.text, "H")
+            XCTAssertEqual(strip(kVK_ANSI_H, shift)?.flags, shift)
+            XCTAssertEqual(strip(kVK_Space)?.text, " ")
+            XCTAssertNil(strip(kVK_ANSI_H, command))
+        }
+    }
+
     func testFunctionKeyCharactersAreNotTypedText() throws {
         for text in ["\u{10}", "\u{1B}", "\u{7F}", "\u{F708}"] {
             XCTAssertNil(EventTapManager.extractScalar(from: try key(kVK_F5, text), keyCode: UInt16(kVK_F5)))
@@ -327,6 +356,16 @@ final class AuditEventTapTests: XCTestCase {
         XCTAssertTrue(needs(4, 9))
         XCTAssertFalse(needs(3, 9))
         XCTAssertFalse(needs(4, 11))
+    }
+
+    func testCopyPollingStopsOnceTheUserIssuesACommand() {
+        func outcome(_ now: Int, _ action: TimeInterval) -> EventTapManager.CopyPollOutcome {
+            EventTapManager.copyPollOutcome(countBefore: 3, countNow: now, copyPostedAt: 10, lastUserCommand: action)
+        }
+        XCTAssertEqual(outcome(3, 9), .waiting)
+        XCTAssertEqual(outcome(4, 9), .captured)
+        XCTAssertEqual(outcome(3, 11), .abandoned)
+        XCTAssertEqual(outcome(4, 11), .abandoned)
     }
 
     func testBusyQueueTimesOutWithoutClaimingTheWork() {

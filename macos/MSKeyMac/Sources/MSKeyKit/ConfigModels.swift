@@ -742,11 +742,10 @@ public enum MacConfigStore {
         }
         if let syncURL = resolveSyncURL(from: localCfg.syncConfigPath),
            syncURL.standardizedFileURL != primaryFile.standardizedFileURL,
-           let syncData = try? Data(contentsOf: syncURL),
-           hasConfigKeys(String(decoding: syncData, as: UTF8.self)),
-           var syncCfg = RustEngine.loadConfig(String(decoding: syncData, as: UTF8.self)) {
+           let shared = readText(from: syncURL),
+           hasConfigKeys(shared),
+           var syncCfg = RustEngine.loadConfig(shared) {
             if localExists, let base = pendingSyncBase(of: primaryFile, syncPath: localCfg.syncConfigPath) {
-                let shared = String(decoding: syncData, as: UTF8.self)
                 guard let text = RustEngine.syncFileUpdate(config: localCfg, previousLocal: base, syncFile: shared),
                       var merged = RustEngine.loadConfig(text) else { return localCfg }
                 merged.syncConfigPath = localCfg.syncConfigPath
@@ -798,8 +797,8 @@ public enum MacConfigStore {
     private static func pushToSyncFile(_ config: MSKeyConfig, at syncURL: URL, base: String?) -> Bool {
         var shared: String?
         if FileManager.default.fileExists(atPath: syncURL.path) {
-            guard let data = try? Data(contentsOf: syncURL) else { return false }
-            shared = String(decoding: data, as: UTF8.self)
+            guard let text = readText(from: syncURL) else { return false }
+            shared = text
         }
         guard let update = RustEngine.syncFileUpdate(config: config, previousLocal: base, syncFile: shared) else {
             return false

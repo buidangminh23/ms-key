@@ -102,6 +102,49 @@ final class AuditConfigTests: XCTestCase {
         XCTAssertNotNil(MacConfigStore.adoptSyncFile(at: shared, current: MSKeyConfig()))
     }
 
+    func testUTF16SyncFileIsAdoptedLoadedAndPushed() throws {
+        for (mark, encoding) in [([0xFF, 0xFE], String.Encoding.utf16LittleEndian), ([0xFE, 0xFF], .utf16BigEndian)] {
+            var remote = MSKeyConfig()
+            remote.input_method = .vni
+            let json = try XCTUnwrap(String(data: JSONEncoder().encode(remote), encoding: .utf8))
+            let encoded = Data(mark.map(UInt8.init)) + (try XCTUnwrap(json.data(using: encoding)))
+            try encoded.write(to: shared)
+
+            let adopted = try XCTUnwrap(MacConfigStore.adoptSyncFile(at: shared, current: MSKeyConfig()))
+            XCTAssertEqual(adopted.input_method, .vni)
+
+            try JSONEncoder().encode(syncedConfig()).write(to: local)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: shared.path
+            )
+            var loaded = MacConfigStore.load(from: local)
+            XCTAssertEqual(loaded.input_method, .vni)
+
+            loaded.beep_on_switch.toggle()
+            XCTAssertNil(MacConfigStore.save(loaded, to: local))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: MacConfigStore.syncBaseFile(of: local).path))
+            let pushed = try XCTUnwrap(MacConfigStore.importJSON(from: shared))
+            XCTAssertEqual(pushed.beep_on_switch, loaded.beep_on_switch)
+            XCTAssertEqual(pushed.input_method, .vni)
+        }
+    }
+
+    @MainActor
+    func testSaveFailureNoticeUsesASheetOnlyOnAVisibleWindow() {
+        let window = NSWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        XCTAssertNil(WarningNotice.sheetHost(nil))
+        XCTAssertNil(WarningNotice.sheetHost(window))
+
+        let notice = WarningNotice()
+        let first = notice.prepare("Lỗi", "Chi tiết")
+        XCTAssertEqual(first.buttons.map(\.title), ["Đóng"])
+        let second = notice.prepare("Lỗi", "Chi tiết khác")
+        XCTAssertTrue(notice.alert === second)
+        notice.dismiss()
+        XCTAssertNil(notice.alert)
+    }
+
     func testSaveReportsWriteFailure() throws {
         XCTAssertNil(MacConfigStore.save(MSKeyConfig(), to: local))
         let blocked = local.appendingPathComponent("config.json")

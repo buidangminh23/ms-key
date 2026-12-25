@@ -30,6 +30,56 @@ public enum ActiveSheetKind: String, Identifiable, Sendable {
 }
 
 @MainActor
+final class WarningNotice: NSObject {
+    private(set) var alert: NSAlert?
+
+    func present(_ title: String, _ detail: String, over window: NSWindow?) {
+        let alert = prepare(title, detail)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if let host = Self.sheetHost(window) {
+            host.makeKeyAndOrderFront(nil)
+            alert.beginSheetModal(for: host) { [weak self, weak alert] _ in
+                if let self, self.alert === alert { self.alert = nil }
+            }
+            return
+        }
+        let button = alert.buttons[0]
+        button.target = self
+        button.action = #selector(dismiss)
+        alert.window.hidesOnDeactivate = false
+        alert.window.center()
+        alert.window.makeKeyAndOrderFront(nil)
+    }
+
+    func prepare(_ title: String, _ detail: String) -> NSAlert {
+        dismiss()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "Đóng")
+        alert.layout()
+        self.alert = alert
+        return alert
+    }
+
+    @objc func dismiss() {
+        guard let alert else { return }
+        self.alert = nil
+        if let host = alert.window.sheetParent {
+            host.endSheet(alert.window)
+        } else {
+            alert.window.orderOut(nil)
+        }
+    }
+
+    static func sheetHost(_ window: NSWindow?) -> NSWindow? {
+        guard let window, window.isVisible, !window.isMiniaturized, window.attachedSheet == nil else { return nil }
+        return window
+    }
+}
+
+@MainActor
 public final class MSKeyStore: ObservableObject {
     @Published public var config: MSKeyConfig
     @Published public var effectiveVE: Bool
@@ -50,6 +100,7 @@ public final class MSKeyStore: ObservableObject {
     private var applicationObservers: [NSObjectProtocol] = []
     private var permTimer: Timer?
     private var saveFailureReported = false
+    private let saveFailureNotice = WarningNotice()
 
     public init() {
         let loaded = MacConfigStore.load()
@@ -156,10 +207,12 @@ public final class MSKeyStore: ObservableObject {
         }
         guard alwaysReport || !saveFailureReported else { return }
         saveFailureReported = true
-        DispatchQueue.main.async {
-            Self.showWarning(
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.saveFailureNotice.present(
                 "Không lưu được cấu hình MS Key",
-                "\(failure.path)\n\(failure.reason)\nThay đổi chỉ có hiệu lực tới khi thoát MS Key."
+                "\(failure.path)\n\(failure.reason)\nThay đổi chỉ có hiệu lực tới khi thoát MS Key.",
+                over: self.mainWindow
             )
         }
     }

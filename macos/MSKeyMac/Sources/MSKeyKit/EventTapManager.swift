@@ -384,7 +384,9 @@ public final class EventTapManager: @unchecked Sendable {
                     let count = pb.changeCount
                     return (count, count == prep.3 ? nil : pb.string(forType: .string))
                 }
-                if poll.0 != prep.3 {
+                let outcome = self.copyPollOutcome(countBefore: prep.3, countNow: poll.0, copyPostedAt: copyPostedAt)
+                if outcome == .abandoned { return }
+                if outcome == .captured {
                     countAfterCopy = poll.0
                     copied = poll.1
                     break
@@ -475,7 +477,30 @@ public final class EventTapManager: @unchecked Sendable {
     static func lateCopyNeedsRestore(
         countBefore: Int, countNow: Int, copyPostedAt: TimeInterval, lastUserCommand: TimeInterval
     ) -> Bool {
-        countNow != countBefore && lastUserCommand < copyPostedAt
+        copyPollOutcome(
+            countBefore: countBefore, countNow: countNow, copyPostedAt: copyPostedAt, lastUserCommand: lastUserCommand
+        ) == .captured
+    }
+
+    enum CopyPollOutcome: Equatable {
+        case waiting
+        case captured
+        case abandoned
+    }
+
+    static func copyPollOutcome(
+        countBefore: Int, countNow: Int, copyPostedAt: TimeInterval, lastUserCommand: TimeInterval
+    ) -> CopyPollOutcome {
+        guard lastUserCommand < copyPostedAt else { return .abandoned }
+        return countNow == countBefore ? .waiting : .captured
+    }
+
+    private func copyPollOutcome(countBefore: Int, countNow: Int, copyPostedAt: TimeInterval) -> CopyPollOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        return Self.copyPollOutcome(
+            countBefore: countBefore, countNow: countNow, copyPostedAt: copyPostedAt, lastUserCommand: lastUserCommandUptime
+        )
     }
 
     private func restoreAfterLateCopy(
@@ -599,13 +624,12 @@ public final class EventTapManager: @unchecked Sendable {
     @discardableResult
     private func stripHoldModifierInsideLock(_ event: CGEvent, keyCode: UInt16) -> Bool {
         guard let layout = keyboardLayout,
-              let stripped = MacKeycode.holdStrippedFlags(holdKey: config.holdEnglishKey, flags: event.flags.rawValue),
-              let text = MacKeycode.characters(
-                for: keyCode, flags: stripped, layout: layout,
+              let stripped = MacKeycode.holdStrippedKey(
+                holdKey: config.holdEnglishKey, keyCode: keyCode, flags: event.flags.rawValue, layout: layout,
                 keyboardType: UInt32(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeyboardType))
               ) else { return false }
-        event.flags = CGEventFlags(rawValue: stripped)
-        var units = Array(text.utf16)
+        event.flags = CGEventFlags(rawValue: stripped.flags)
+        var units = Array(stripped.text.utf16)
         event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
         return true
     }
@@ -639,14 +663,13 @@ public final class EventTapManager: @unchecked Sendable {
         let popupOpen = isSelectionPopupOpen
         lock.unlock()
         if popupOpen {
-            let modMask = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
             if Int(keyCode) == kVK_Escape {
                 trace.route = "popup"
                 consumePopupKey(keyCode)
                 Task { @MainActor in SelectionActionPanel.shared.cancel() }
                 return nil
             }
-            if (flags & modMask) == 0, let choice = MacKeycode.selectionDigit(for: keyCode) {
+            if (flags & Self.commandModifierMask) == 0, let choice = MacKeycode.selectionDigit(for: keyCode) {
                 trace.route = "popup"
                 consumePopupKey(keyCode)
                 Task { @MainActor in SelectionActionPanel.shared.triggerShortcutKey(choice) }
@@ -709,6 +732,9 @@ public final class EventTapManager: @unchecked Sendable {
             trace.route = gate
             rust.resetAll()
             markBufferInactive(gate)
+            if flags & Self.commandModifierMask != 0 {
+                lastUserCommandUptime = ProcessInfo.processInfo.systemUptime
+            }
             lock.unlock()
             if let s = pendingAppSync {
                 DispatchQueue.main.async { self.onSyncUI?(s.0, s.1, false) }
@@ -752,11 +778,10 @@ public final class EventTapManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        let modMask = CGEventFlags.maskCommand.rawValue | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
         if hotkeys.holdEnglishActive && effectiveVE && stripHoldModifierInsideLock(event, keyCode: keyCode) {
             holdStrippedKeys.insert(keyCode)
         }
-        let hasAccelMod = (event.flags.rawValue & modMask) != 0
+        let hasAccelMod = (event.flags.rawValue & Self.commandModifierMask) != 0
         let inSandbox = sandboxFocused && focus?.pid == ProcessInfo.processInfo.processIdentifier
         if inSandbox || hasAccelMod {
             trace.route = hasAccelMod ? "accel" : "sandbox"
@@ -786,6 +811,8 @@ public final class EventTapManager: @unchecked Sendable {
         return processKeyAction(event: event, keyCode: keyCode, opts: opts, proxy: proxy, trace: &trace)
     }
 
+    private static let commandModifierMask = CGEventFlags.maskCommand.rawValue
+        | CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
     static let accessibilitySettleSeconds: TimeInterval = 0.6
 
     private func processKeyAction(
