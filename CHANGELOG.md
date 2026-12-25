@@ -2,6 +2,48 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+
+- **New settings window on Windows, macOS and Linux.** A sidebar holds six pages, a search field that ignores accents ("chinh ta" finds "Chính tả") and a large V/E key that switches the language. Options are switches, hotkeys are shown as keys, and you can try typing directly on the first page.
+- Every change is saved at once, so there is no "Lưu" button. If saving fails, the window says why and offers "Thử lại".
+- The first macros can be seen and removed in the window, with "Hoàn tác". The options of the old "Mở rộng và sao lưu" dialog moved into the pages.
+- Light and dark colours, keyboard navigation and system high contrast are covered in the window and its dialogs.
+- `mskey macros import --replace --allow-empty` clears all macros on purpose.
+
+### Changed
+
+- Sync no longer carries the V/E state, "run as administrator" and start-with-system settings from one computer to another.
+- `DVD` stays `DVD` in Telex, and `win11` keeps both digits in VNI.
+- A switch hotkey that another action already uses is refused with a message.
+- On Linux the .deb package suggests Fcitx5 instead of recommending it, so IBus users do not get the whole framework.
+- `mskey update --apply` refuses to replace a CLI installed by Homebrew, Scoop or a system package and names the right command.
+
+### Fixed
+
+- **Typing:** the classic tone style puts the tone on the right vowel when the final consonant comes later (hoàn, toán, huỳnh). Words such as hoặc and xoắn can be typed with spell check off. A bracket after a Vietnamese word no longer turns the word back into raw keys.
+- **Linux:** words are no longer doubled after editing an existing word, pressing Esc or switching windows, in both IBus and Fcitx5. Typing over a selection replaces it. The IBus engine no longer hangs when it reads its own clipboard.
+- **Clipboard:** the send-through-clipboard mode on Windows gives your clipboard back, and Linux keeps it when a clipboard tool cannot be started. Converting a selection is refused when the clipboard holds an image or a file.
+- **Settings:** changes made while the sync file is unreachable are kept and sent later. Several programs saving at the same time no longer overwrite each other. A JSON file that is not an MS Key backup is refused.
+- **Windows:** start-with-Windows and administrator settings take effect right away. The app no longer overwrites changes made by the CLI while it is running; they take effect after a restart.
+- **macOS:** Shift is kept when Return or Tab ends a word that MS Key rewrites. Importing a backup keeps this Mac's sync file.
+- **Converter:** correct Unicode Vietnamese is no longer mistaken for TCVN3 or VNI.
+- **Packages:** the Scoop manifest no longer lets the CLI overwrite the app, and the Linux tarball installer no longer changes the owner of system folders.
+
+### Verification
+
+- Automated tests pass on Windows, Linux (IBus, Fcitx5 and the settings window) and macOS.
+- Every page and dialog was rendered on the three systems from the real window code and checked by eye.
+- Typing in real apps and the window on a live desktop were not checked by hand for this version.
+- Options that only work on some systems are hidden elsewhere: "Chạy với quyền Admin" is Windows only, "Sửa tiếp từ trước con trỏ" is macOS and Linux only, and Fcitx5 does not use the clipboard, send delay and browser suggestion options.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.3.0/install-macos.sh | bash
+```
+
 ## [0.2.24] - 2026-12-23
 
 ### Fixed

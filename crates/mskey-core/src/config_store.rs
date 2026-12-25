@@ -1,12 +1,45 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::config::Config;
+use crate::config::{Config, ConfigProfile, HotkeyCombo, MacroEntry};
+use crate::config_lock::ConfigLock;
 
-const KEYED_LISTS: [(&str, Option<&str>); 3] = [
-    ("macros", Some("shortcut")),
-    ("user_dict_words", None),
-    ("profiles", Some("name")),
+struct KeyedList {
+    name: &'static str,
+    key: fn(&Value) -> String,
+    normalize: fn(&Value) -> Option<Value>,
+}
+
+const KEYED_LISTS: [KeyedList; 3] = [
+    KeyedList {
+        name: "macros",
+        key: |item| MacroEntry::key(item_text(&item["shortcut"])),
+        normalize: with_defaults::<MacroEntry>,
+    },
+    KeyedList {
+        name: "user_dict_words",
+        key: |item| item_text(item).to_lowercase(),
+        normalize: with_defaults::<String>,
+    },
+    KeyedList {
+        name: "profiles",
+        key: |item| item_text(&item["name"]).to_ascii_lowercase(),
+        normalize: with_defaults::<ConfigProfile>,
+    },
 ];
+
+const UNCONFIRMED_BASE: &str = "unconfirmed_base";
+
+const MACHINE_ONLY: [&str; 3] = ["vietnamese_enabled", "run_as_admin", "auto_start"];
+
+pub fn sync_base_path(local_path: &Path) -> PathBuf {
+    local_path.with_extension("synced.json")
+}
 
 impl Config {
     pub fn load_json(raw: &str) -> Option<(Self, bool)> {
@@ -38,12 +71,12 @@ impl Config {
     }
 
     pub fn keep_user_data_from(&mut self, previous: &Self) {
-        let known: Vec<String> = self.macros.iter().map(|m| m.shortcut.to_lowercase()).collect();
+        let known: Vec<String> = self.macros.iter().map(|m| MacroEntry::key(&m.shortcut)).collect();
         self.macros.extend(
             previous
                 .macros
                 .iter()
-                .filter(|m| !known.contains(&m.shortcut.to_lowercase()))
+                .filter(|m| !known.contains(&MacroEntry::key(&m.shortcut)))
                 .cloned(),
         );
         for word in &previous.user_dict_words {
@@ -51,14 +84,20 @@ impl Config {
                 self.user_dict_words.push(word.clone());
             }
         }
-        let known: Vec<String> = self.profiles.iter().map(|p| p.name.to_lowercase()).collect();
+        let known: Vec<String> = self.profiles.iter().map(|p| p.name.to_ascii_lowercase()).collect();
         self.profiles.extend(
             previous
                 .profiles
                 .iter()
-                .filter(|p| !known.contains(&p.name.to_lowercase()))
+                .filter(|p| !known.contains(&p.name.to_ascii_lowercase()))
                 .cloned(),
         );
+    }
+
+    pub fn keep_machine_settings_from(&mut self, local: &Self) {
+        self.vietnamese_enabled = local.vietnamese_enabled;
+        self.run_as_admin = local.run_as_admin;
+        self.auto_start = local.auto_start;
     }
 
     pub fn sync_file_update(
@@ -66,11 +105,31 @@ impl Config {
         previous_local: Option<&str>,
         sync_file: Option<&str>,
     ) -> Option<String> {
-        let ours = serde_json::to_value(self).ok()?;
+        self.merged_file(previous_local, sync_file, &[])
+    }
+
+    pub fn shared_file_update(
+        &self,
+        previous_local: Option<&str>,
+        sync_file: Option<&str>,
+    ) -> Option<String> {
+        self.merged_file(previous_local, sync_file, &MACHINE_ONLY)
+    }
+
+    fn merged_file(
+        &self,
+        previous_local: Option<&str>,
+        sync_file: Option<&str>,
+        withheld: &[&str],
+    ) -> Option<String> {
+        let mut ours = serde_json::to_value(self).ok()?;
+        for name in withheld {
+            ours.as_object_mut()?.remove(*name);
+        }
         let Some(raw) = sync_file.filter(|raw| !raw.trim().is_empty()) else {
             return serde_json::to_string_pretty(&ours).ok();
         };
-        Self::load_json(raw)?;
+        let (theirs, _) = Self::load_json(raw)?;
         let mut merged: Value =
             serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(raw)).ok()?;
         let base = previous_local
@@ -79,11 +138,26 @@ impl Config {
             .filter(|config| config.sync_config_path.trim() == self.sync_config_path.trim())
             .and_then(|config| serde_json::to_value(config).ok());
         let target = merged.as_object_mut()?;
+        let version = target.get("config_version").and_then(Value::as_u64);
+        if version.unwrap_or(0) < u64::from(theirs.config_version) {
+            target.insert("show_switch_osd".to_string(), theirs.show_switch_osd.into());
+            target.insert("show_caret_osd".to_string(), theirs.show_caret_osd.into());
+            target.insert("config_version".to_string(), theirs.config_version.into());
+        }
+        let stored_switch = target
+            .get("custom_switch_hotkey")
+            .and_then(|value| serde_json::from_value::<HotkeyCombo>(value.clone()).ok());
+        if stored_switch.is_some_and(|stored| stored != theirs.custom_switch_hotkey) {
+            target.insert(
+                "custom_switch_hotkey".to_string(),
+                serde_json::to_value(theirs.custom_switch_hotkey).ok()?,
+            );
+        }
         for (name, value) in ours.as_object()? {
             let before = base.as_ref().map(|base| &base[name]);
-            if let Some((_, key)) = KEYED_LISTS.iter().find(|(list, _)| list == name) {
+            if let Some(list) = KEYED_LISTS.iter().find(|list| list.name == name) {
                 let theirs = target.entry(name.clone()).or_insert_with(|| Value::Array(Vec::new()));
-                merge_list(theirs, before, value, *key);
+                merge_list(theirs, before, value, list);
             } else if before.is_some_and(|before| before != value) || !target.contains_key(name) {
                 target.insert(name.clone(), value.clone());
             }
@@ -94,6 +168,153 @@ impl Config {
         );
         serde_json::to_string_pretty(&merged).ok()
     }
+
+    pub fn push_to_sync_file(
+        &self,
+        local_path: &Path,
+        previous_local: Option<&str>,
+        sync_path: &Path,
+    ) -> io::Result<()> {
+        if sync_path == local_path {
+            return Ok(());
+        }
+        let _lock = ConfigLock::acquire(local_path);
+        let base_path = sync_base_path(local_path);
+        let base = match read_optional(&base_path)? {
+            Some(base) => base,
+            None => {
+                let seed = unconfirmed_base(previous_local.unwrap_or("{}"))?;
+                write_atomically(&base_path, &seed)?;
+                seed
+            }
+        };
+        let shared = read_optional(sync_path)?;
+        let base = confirmed_base(base, shared.as_deref());
+        let update = self
+            .shared_file_update(Some(&base), shared.as_deref())
+            .ok_or_else(|| invalid_config(sync_path))?;
+        if shared.as_deref() != Some(update.as_str()) {
+            write_atomically(sync_path, &update)?;
+        }
+        write_atomically(&base_path, &self.to_json_pretty()?)
+    }
+
+    pub fn pull_from_sync_file(
+        &self,
+        local_path: &Path,
+        sync_path: &Path,
+    ) -> io::Result<Option<Self>> {
+        if sync_path == local_path {
+            return Ok(None);
+        }
+        let _lock = ConfigLock::acquire(local_path);
+        let Some(raw) = read_optional(sync_path)?.filter(|raw| !raw.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let (mut shared, _) = Self::load_json(&raw).ok_or_else(|| invalid_config(sync_path))?;
+        shared.sync_config_path.clone_from(&self.sync_config_path);
+
+        let base_path = sync_base_path(local_path);
+        let stored_base = read_optional(&base_path)?;
+        let base = stored_base.clone().map(|base| confirmed_base(base, Some(&raw))).filter(|base| {
+            Self::load_json(base).is_some_and(|(config, _)| {
+                config.sync_config_path.trim() == self.sync_config_path.trim()
+            })
+        });
+        let mut merged = if base.is_some() {
+            self.shared_file_update(base.as_deref(), Some(&raw))
+                .and_then(|merged| Self::load_json(&merged))
+                .map(|(config, _)| config)
+                .ok_or_else(|| invalid_config(sync_path))?
+        } else {
+            let local_time = match fs::metadata(local_path) {
+                Ok(metadata) => Some(metadata.modified()?),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+            if Some(fs::metadata(sync_path)?.modified()?) <= local_time {
+                return Ok(None);
+            }
+            let mut merged = shared.clone();
+            merged.keep_user_data_from(self);
+            merged
+        };
+        merged.keep_machine_settings_from(self);
+
+        let changed = merged != *self;
+        if changed {
+            write_atomically(local_path, &merged.to_json_pretty()?)?;
+        }
+        let next_base = shared.to_json_pretty()?;
+        if stored_base.as_deref() != Some(next_base.as_str()) {
+            write_atomically(&base_path, &next_base)?;
+        }
+        Ok(changed.then_some(merged))
+    }
+}
+
+fn invalid_config(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{} is not an MS Key configuration", path.display()),
+    )
+}
+
+fn unconfirmed_base(previous_local: &str) -> io::Result<String> {
+    let base = Config::load_json(previous_local).map(|(config, _)| config).unwrap_or_default();
+    let mut base = serde_json::to_value(base)?;
+    base[UNCONFIRMED_BASE] = true.into();
+    Ok(serde_json::to_string_pretty(&base)?)
+}
+
+fn confirmed_base(base: String, shared: Option<&str>) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&base) else {
+        return base;
+    };
+    if value[UNCONFIRMED_BASE] != true {
+        return base;
+    }
+    let shared = shared
+        .and_then(Config::load_json)
+        .and_then(|(config, _)| serde_json::to_value(config).ok())
+        .unwrap_or_default();
+    for list in &KEYED_LISTS {
+        let known: Vec<String> =
+            shared[list.name].as_array().into_iter().flatten().map(list.key).collect();
+        if let Some(items) = value[list.name].as_array_mut() {
+            items.retain(|item| known.contains(&(list.key)(item)));
+        }
+    }
+    value.to_string()
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_atomically(path: &Path, body: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    let staged = PathBuf::from(staged);
+    let Ok(mut file) = File::create(&staged) else {
+        return fs::write(path, body);
+    };
+    let written = file.write_all(body.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let replaced = written.and_then(|()| {
+        fs::rename(&staged, path).or_else(|_| fs::write(path, body))
+    });
+    if staged.exists() {
+        let _ = fs::remove_file(&staged);
+    }
+    replaced
 }
 
 fn is_readable(name: &str, value: &Value) -> bool {
@@ -101,30 +322,31 @@ fn is_readable(name: &str, value: &Value) -> bool {
     serde_json::from_value::<Config>(Value::Object(field)).is_ok()
 }
 
-fn item_key(item: &Value, key: Option<&str>) -> String {
-    key.map_or(item, |key| &item[key])
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase()
+fn item_text(item: &Value) -> &str {
+    item.as_str().unwrap_or_default().trim()
 }
 
-fn merge_list(theirs: &mut Value, before: Option<&Value>, ours: &Value, key: Option<&str>) {
+fn with_defaults<T: DeserializeOwned + Serialize>(item: &Value) -> Option<Value> {
+    let item: T = serde_json::from_value(item.clone()).ok()?;
+    serde_json::to_value(item).ok()
+}
+
+fn merge_list(theirs: &mut Value, before: Option<&Value>, ours: &Value, list: &KeyedList) {
     let (Some(theirs), Some(ours)) = (theirs.as_array_mut(), ours.as_array()) else {
         return;
     };
     let before = before.and_then(Value::as_array);
-    let find = |list: &[Value], wanted: &str| {
-        list.iter().position(|item| item_key(item, key) == wanted)
+    let find = |items: &[Value], wanted: &str| {
+        items.iter().position(|item| (list.key)(item) == wanted)
     };
     for old in before.into_iter().flatten() {
-        let wanted = item_key(old, key);
+        let wanted = (list.key)(old);
         if find(ours, &wanted).is_none() {
-            theirs.retain(|item| item != old);
+            theirs.retain(|item| item != old && (list.normalize)(item).as_ref() != Some(old));
         }
     }
     for item in ours {
-        let wanted = item_key(item, key);
+        let wanted = (list.key)(item);
         let unchanged = before.is_some_and(|before| before.contains(item));
         match find(theirs, &wanted) {
             _ if unchanged => {}
@@ -142,7 +364,6 @@ pub(crate) fn macro_enabled_by_default() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MacroEntry;
 
     fn entry(shortcut: &str, expansion: &str) -> MacroEntry {
         MacroEntry { shortcut: shortcut.into(), expansion: expansion.into(), enabled: true }

@@ -8,7 +8,10 @@
 
 ## Settings and feedback
 
-- The main window shows a visible Vietnamese/English switch, quick access to conversion and typing practice, and options grouped under Cơ bản, Phím tắt and Hệ thống; advanced options and JSON backup sit in Mở rộng (CHANGELOG).
+- The settings window has a sidebar with a large V/E key, an accent-insensitive search field and six pages: Gõ phím, Dấu và chính tả, Gõ tắt, Phím tắt, Tương thích and Hệ thống. Order, wording and colours match on the three systems.
+- Changes are saved at once; there is no Save button. A failed save shows one row with the reason and "Thử lại".
+- A row that has no effect on a system is hidden there.
+- Every page and dialog can be rendered to PNG without starting the keyboard hook, tray or input method engine; use that to check UI changes.
 - The caret V/E indicator and the switch popup are off by default (README).
 - Animations respect the system reduced-motion setting and never delay typing (README).
 - Redirected CLI output carries no animation (README).

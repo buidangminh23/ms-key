@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct MsKeyHandle MsKeyHandle;
+typedef struct MsKeyConfigLock MsKeyConfigLock;
 
 typedef struct MsKeyAction {
     uint8_t kind;
@@ -23,18 +24,33 @@ char *mskey_default_config_json(void);
 char *mskey_get_config_json(MsKeyHandle *handle);
 bool mskey_set_config_json(MsKeyHandle *handle, const char *config_json);
 char *mskey_load_config_json(const char *raw_json);
+char *mskey_load_synced_config_json(const char *config_path, const char *sync_path);
+bool mskey_save_synced_config_json(
+    const char *config_path,
+    const char *sync_path,
+    const char *config_json
+);
 char *mskey_keep_user_data(const char *config_json, const char *previous_json);
 char *mskey_sync_file_update(
     const char *config_json,
     const char *previous_local_json,
     const char *sync_file_json
 );
+char *mskey_shared_file_update(
+    const char *config_json,
+    const char *previous_local_json,
+    const char *shared_file_json
+);
+char *mskey_switch_preset_refusal(const char *config_json, const char *preset, const char *shown);
+MsKeyConfigLock *mskey_config_lock_acquire(const char *config_path);
+void mskey_config_lock_release(MsKeyConfigLock *lock);
 char *mskey_import_evkey_tree(const char *tree_text);
 
 void mskey_set_enabled(MsKeyHandle *handle, bool enabled);
 bool mskey_is_enabled(MsKeyHandle *handle);
 void mskey_set_temporary_english(MsKeyHandle *handle, bool enabled);
 void mskey_reset_word(MsKeyHandle *handle);
+void mskey_step_back_delimiter(MsKeyHandle *handle);
 void mskey_reset_all(MsKeyHandle *handle);
 
 MsKeyAction mskey_process_key(MsKeyHandle *handle, uint32_t codepoint);
@@ -66,6 +82,9 @@ bool mskey_is_newer_version(const char *current, const char *candidate);
 char *mskey_format_macro_text(const char *config_json);
 char *mskey_parse_macro_text(const char *raw_text);
 bool mskey_is_active_delimiter(MsKeyHandle *handle, uint32_t codepoint);
+bool mskey_is_word_delimiter(uint32_t codepoint);
+bool mskey_needs_clipboard(MsKeyHandle *handle, uint32_t codepoint);
+bool mskey_save_vietnamese_enabled(const char *config_path, const char *sync_path, bool enabled);
 void mskey_set_clock_offset(MsKeyHandle *handle, int64_t offset_secs);
 
 void mskey_trace_set_enabled(bool enabled);

@@ -130,7 +130,8 @@ unsafe extern "C" {
 }
 
 pub fn cstr(s: &str) -> CString {
-    CString::new(s).unwrap_or_else(|_| CString::new("").expect("empty"))
+    let bytes: Vec<u8> = s.bytes().filter(|byte| *byte != 0).collect();
+    CString::new(bytes).unwrap_or_default()
 }
 
 pub unsafe fn from_cstr(ptr: *const c_char) -> String {
@@ -138,5 +139,16 @@ pub unsafe fn from_cstr(ptr: *const c_char) -> String {
         String::new()
     } else {
         unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cstr;
+
+    #[test]
+    fn a_nul_does_not_blank_the_whole_text() {
+        assert_eq!(cstr("một\0hai").to_str(), Ok("mộthai"));
+        assert_eq!(cstr("").to_str(), Ok(""));
     }
 }

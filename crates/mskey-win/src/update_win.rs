@@ -18,7 +18,6 @@ use mskey_core::update::{
     verify_sha256_match,
 };
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
@@ -28,17 +27,14 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetDlgItem, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    DestroyWindow, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
     MB_YESNO, MB_YESNOCANCEL, MessageBoxW, PostMessageW, SW_SHOWNORMAL,
 };
 
-use crate::dialog_helpers::write_window_text;
 use crate::platform::to_wide;
 use crate::state::WM_APP_UPDATE_RESULT;
-use crate::ui_controls::{IDC_BTN_CHECK_UPDATE, IDC_LBL_FOOTER_VER};
 
 const MAX_API_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PKG_BYTES: u64 = 128 * 1024 * 1024;
@@ -87,28 +83,8 @@ impl Drop for HttpHandle {
 }
 
 fn set_update_ui_state(owner: HWND, busy: bool, button_label: &str, footer_suffix: Option<&str>) {
-    if owner.is_null() {
-        return;
-    }
-    let btn = unsafe { GetDlgItem(owner, IDC_BTN_CHECK_UPDATE as i32) };
-    if !btn.is_null() {
-        write_window_text(btn, button_label);
-        unsafe {
-            EnableWindow(btn, if busy { 0 } else { 1 });
-            InvalidateRect(btn, ptr::null(), 0);
-        }
-    }
-    let lbl = unsafe { GetDlgItem(owner, IDC_LBL_FOOTER_VER as i32) };
-    if !lbl.is_null() {
-        let text = footer_suffix.map_or_else(
-            || concat!("Phiên bản ", env!("CARGO_PKG_VERSION")).to_string(),
-            str::to_string,
-        );
-        write_window_text(lbl, &text);
-    }
-    unsafe {
-        InvalidateRect(owner, ptr::null(), 0);
-    }
+    let label = if busy { button_label } else { crate::settings::model::CHECK_UPDATE_LABEL };
+    crate::settings::set_update_ui(owner, busy, label, footer_suffix.unwrap_or_default());
 }
 
 pub fn check_for_updates_async(main_hwnd: HWND, silent: bool) {
@@ -448,12 +424,23 @@ fn build_windows_updater_script(
         escape_ps_single(&staging_dir.to_string_lossy()),
         if is_installer { "true" } else { "false" },
         if run_as_admin { "true" } else { "false" },
-        include_str!("../../../scripts/windows-update.ps1")
+        compact_ps_script(include_str!("../../../scripts/windows-update.ps1"))
     ))
 }
 
 fn escape_ps_single(value: &str) -> String {
-    value.replace('\'', "''")
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        escaped.push(ch);
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201B}') {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+fn compact_ps_script(script: &str) -> String {
+    script.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 fn encode_ps_utf16le_base64(script: &str) -> String {
@@ -838,6 +825,50 @@ mod tests {
         confirmed.unwrap();
     }
 
+    fn powershell_stdout(script: &str) -> String {
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encode_ps_utf16le_base64(script)])
+            .env_remove("PSModulePath")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn typographic_quotes_in_paths_stay_inside_the_powershell_string() {
+        let path = "D:\\Minh\u{2019}s \u{2018}a\u{201A}b\u{201B} 'c'\\MSKey.exe";
+        let units: Vec<String> = path.encode_utf16().map(|unit| unit.to_string()).collect();
+        let script = format!("$p = '{}'\n([int[]][char[]]$p) -join ' '", escape_ps_single(path));
+        assert_eq!(powershell_stdout(&script), units.join(" "));
+    }
+
+    #[test]
+    fn the_updater_command_parses_and_fits_the_windows_limit() {
+        let deep = PathBuf::from(format!(r"C:\{}", "d".repeat(255)));
+        let sha = "ab".repeat(32);
+        let script = build_windows_updater_script(
+            u32::MAX,
+            &deep.join("package.exe"),
+            &deep.join("MSKey.exe"),
+            &deep,
+            true,
+            &sha,
+            true,
+        )
+        .unwrap();
+        let encoded = encode_ps_utf16le_base64(&script);
+        assert!(encoded.len() < 32_000, "{} characters", encoded.len());
+        let path = env::temp_dir().join(format!("mskey-updater-{}.ps1", std::process::id()));
+        fs::write(&path, &script).unwrap();
+        let errors = powershell_stdout(&format!(
+            "$e = $null\n[void][Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$e)\n$e.Count",
+            escape_ps_single(&path.to_string_lossy())
+        ));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(errors, "0");
+    }
+
     #[test]
     fn stalled_download_can_be_retried() {
         let mut bytes = Vec::new();
@@ -880,7 +911,7 @@ mod tests {
         let inst = build_windows_updater_script(1234, pkg, exe, stg, true, &sha, true).unwrap();
         assert!(inst.contains(&format!("$packageSha256 = '{sha}'")));
         assert!(build_windows_updater_script(1234, pkg, exe, stg, true, "'; calc; '", false).is_err());
-        assert!(inst.contains("/S /D="));
+        assert!(inst.contains("/S /NOLAUNCH /D="));
         assert!(inst.contains("MSKey.exe"));
         assert!(inst.contains("$runAsAdmin = $true"));
 

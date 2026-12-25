@@ -8,6 +8,7 @@ IDENTITY_NAME="MS Key Local Signing"
 SIGN_DIR="${MSKEY_SIGNING_DIR:-${HOME}/Library/Application Support/MSKey/signing}"
 KEYCHAIN="${SIGN_DIR}/mskey-signing.keychain-db"
 PASS_FILE="${SIGN_DIR}/keychain-pass"
+READY_FILE="${SIGN_DIR}/ready"
 
 OPENSSL="/usr/bin/openssl"
 [ -x "${OPENSSL}" ] || OPENSSL="$(command -v openssl || true)"
@@ -20,8 +21,28 @@ done
 mkdir -p "${SIGN_DIR}"
 chmod 700 "${SIGN_DIR}"
 
-if [ ! -f "${KEYCHAIN}" ] || [ ! -s "${PASS_FILE}" ]; then
-    rm -f "${KEYCHAIN}" "${PASS_FILE}"
+certificate_present() {
+    security find-certificate -c "${IDENTITY_NAME}" "${KEYCHAIN}" >/dev/null 2>&1
+}
+
+allow_codesign() {
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$1" "${KEYCHAIN}" >/dev/null
+}
+
+identity_ready() {
+    [ -f "${KEYCHAIN}" ] && [ -s "${PASS_FILE}" ] || return 1
+    certificate_present || return 1
+    if [ -f "${READY_FILE}" ]; then return 0; fi
+    local pass
+    pass="$(cat "${PASS_FILE}")"
+    security unlock-keychain -p "${pass}" "${KEYCHAIN}" >/dev/null 2>&1 || return 1
+    allow_codesign "${pass}" 2>/dev/null || return 1
+    : > "${READY_FILE}"
+}
+
+if ! identity_ready; then
+    security delete-keychain "${KEYCHAIN}" >/dev/null 2>&1 || true
+    rm -f "${KEYCHAIN}" "${PASS_FILE}" "${READY_FILE}"
     WORK="$(mktemp -d)"
     trap 'rm -f "${WORK}"/*; rmdir "${WORK}" 2>/dev/null || true' EXIT
     ( umask 077 && "${OPENSSL}" rand -hex 32 > "${PASS_FILE}" )
@@ -47,12 +68,13 @@ CNF
     security set-keychain-settings "${KEYCHAIN}"
     security unlock-keychain -p "${PASS}" "${KEYCHAIN}"
     security import "${WORK}/identity.p12" -k "${KEYCHAIN}" -P mskey -T /usr/bin/codesign >/dev/null
-    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${PASS}" "${KEYCHAIN}" >/dev/null
+    allow_codesign "${PASS}"
+    : > "${READY_FILE}"
 fi
 
 PASS="$(cat "${PASS_FILE}")"
 security unlock-keychain -p "${PASS}" "${KEYCHAIN}"
-HASH="$(security find-certificate -c "${IDENTITY_NAME}" -Z "${KEYCHAIN}" | awk '/SHA-1 hash:/ { print $NF; exit }')"
+HASH="$(security find-certificate -c "${IDENTITY_NAME}" -Z "${KEYCHAIN}" | awk '/SHA-1 hash:/ && !found { print $NF; found = 1 }' || true)"
 [ -n "${HASH}" ] || { echo "macos-local-sign: signing certificate missing" >&2; exit 4; }
 
 codesign --force --deep --keychain "${KEYCHAIN}" --sign "${HASH}" "${APP}"

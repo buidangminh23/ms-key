@@ -66,13 +66,14 @@ OPTIONS:
 const MACROS_HELP: &str = "\
 USAGE:
     mskey macros export --config <PATH> [--out <PATH>]
-    mskey macros import --config <PATH> [--file <PATH>] [--replace]
+    mskey macros import --config <PATH> [--file <PATH>] [--replace [--allow-empty]]
 
 OPTIONS:
     --config <PATH>  MS Key config JSON path
     --out <PATH>     Export destination path, or '-' for stdout (default: stdout)
     --file <PATH>    Macro text file path, or '-' for stdin (default: stdin)
     --replace        Replace existing macros instead of merging by shortcut
+    --allow-empty    With --replace, remove every macro when the input is empty
     -h, --help       Print help
 ";
 
@@ -84,6 +85,9 @@ OPTIONS:
     --check              Check latest release without downloading (default)
     --download           Download matching release asset and verify SHA-256
     --apply              Download, verify SHA-256, and update the mskey CLI binary
+                         (Homebrew, Scoop and system packages: use their own upgrade command)
+    --force              With --apply, install the release even when it is not newer or
+                         its binary reports another version
     --target <KIND>      Asset target: app|cli
     --to-dir <PATH>      Download directory for --download (default: current dir)
     --manifest <PATH>    Read GitHub release JSON from local file

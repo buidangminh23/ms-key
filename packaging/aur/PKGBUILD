@@ -16,7 +16,7 @@ provides=('mskey' 'mskey-cli')
 conflicts=('mskey-bin' 'mskey-git')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('5e2dbfbf01861c09375131268106278a02a9cebdf649e4776fdcfd4259706ab2')
 
 prepare() {
   cd "ms-key-$pkgver"

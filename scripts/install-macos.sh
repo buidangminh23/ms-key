@@ -91,7 +91,11 @@ DEST_DIR="$(cd "${DEST_DIR}" && pwd -P)"
 [ -w "${DEST_DIR}" ] || fail "cannot write to ${DEST_DIR}"
 DEST_APP="${DEST_DIR}/${APP_NAME}"
 
-if pgrep -f "${DEST_APP}/Contents/MacOS/MSKey" >/dev/null 2>&1; then
+app_is_running() {
+    ps -axwwo command= | MSKEY_RUNNING_PATH="$1" awk 'index($0, ENVIRON["MSKEY_RUNNING_PATH"]) == 1 { found = 1 } END { exit !found }'
+}
+
+if app_is_running "${DEST_APP}/Contents/MacOS/MSKey"; then
     fail "MS Key is running from ${DEST_APP}. Quit it from the menu bar, then run the installer again."
 fi
 
@@ -131,6 +135,7 @@ SIGNER="${NEW_APP}/Contents/Resources/macos-local-sign.sh"
 if [ -f "${SIGNER}" ] && run_stage "Signing with this Mac's MS Key certificate" bash "${SIGNER}" "${NEW_APP}"; then
     LOCAL_SIGNED=1
 else
+    codesign --verify --deep --strict "${NEW_APP}" || fail "the app signature is damaged; nothing was installed"
     echo "Note: kept the release signature; Accessibility may need to be allowed again after this update."
 fi
 

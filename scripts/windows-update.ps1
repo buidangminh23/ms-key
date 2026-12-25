@@ -8,6 +8,7 @@ $oldVersion = $null
 $runningChild = $null
 $parentExited = $false
 $changed = $false
+$pinned = New-Object Collections.ArrayList
 
 try {
     Add-Type -Namespace MSKeyUpdate -Name WindowProbe -MemberDefinition @'
@@ -35,21 +36,44 @@ try {
         }
 '@
     $parent = Get-Process -Id $parentId -ErrorAction SilentlyContinue
+    $streamSha256 = {
+        param($stream)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') } finally { $sha.Dispose() }
+    }
+    $pin = {
+        param($path)
+        $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+        [void]$pinned.Add($stream)
+        $stream
+    }
     $fileSha256 = {
         param($path)
-        $stream = [IO.File]::OpenRead($path)
-        try {
-            $sha = [Security.Cryptography.SHA256]::Create()
-            try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') } finally { $sha.Dispose() }
-        } finally { $stream.Dispose() }
+        $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+        try { & $streamSha256 $stream } finally { $stream.Dispose() }
     }
-    $verifyPackage = {
-        if ($packageSha256 -and (& $fileSha256 $package) -ne $packageSha256) {
-            throw 'The update package changed after it was verified.'
+    $unpin = {
+        foreach ($stream in $pinned) { $stream.Dispose() }
+        $pinned.Clear()
+    }
+    $replaceTarget = {
+        param($source)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            try { Copy-Item -LiteralPath $source -Destination $targetExe -Force; return }
+            catch { if ($timer.ElapsedMilliseconds -ge 10000) { throw } }
+            Start-Sleep -Milliseconds 250
         }
     }
-    & $verifyPackage
+    $packageStream = & $pin $package
+    if ($packageSha256 -and (& $streamSha256 $packageStream) -ne $packageSha256) {
+        throw 'The update package changed after it was verified.'
+    }
+    $probe = Join-Path $targetDir ('mskey-update-' + [guid]::NewGuid() + '.tmp')
+    try { [IO.File]::Create($probe, 1, 'DeleteOnClose').Dispose() }
+    catch { throw "MS Key cannot be updated in this folder: $($_.Exception.Message)" }
     Copy-Item -LiteralPath $targetExe -Destination $backup
+    $backupSha256 = & $streamSha256 (& $pin $backup)
     if ($isInstaller) {
         if (Test-Path -LiteralPath $uninstaller) {
             Copy-Item -LiteralPath $uninstaller -Destination $oldUninstaller
@@ -60,20 +84,28 @@ try {
         Expand-Archive -LiteralPath $package -DestinationPath $unpacked
         $newExe = Join-Path $unpacked 'MSKey.exe'
         if (!(Test-Path -LiteralPath $newExe -PathType Leaf)) { throw 'MSKey.exe missing from the archive.' }
-        $newExeSha256 = & $fileSha256 $newExe
+        $newExeSha256 = & $streamSha256 (& $pin $newExe)
+        Add-Type -AssemblyName System.IO.Compression
+        $packageStream.Position = 0
+        $archive = New-Object IO.Compression.ZipArchive($packageStream, [IO.Compression.ZipArchiveMode]::Read, $true)
+        try {
+            $entryStream = $archive.GetEntry('MSKey.exe').Open()
+            try { $entrySha256 = & $streamSha256 $entryStream } finally { $entryStream.Dispose() }
+        } finally { $archive.Dispose() }
+        if ($newExeSha256 -ne $entrySha256) { throw 'The update package changed after it was verified.' }
     }
     [IO.File]::WriteAllText((Join-Path $stage 'ready'), 'ready')
     if ($parent -and !$parent.WaitForExit(30000)) { throw 'The previous MS Key process did not exit.' }
     $parentExited = $true
     $changed = $true
     if ($isInstaller) {
-        & $verifyPackage
-        $runningChild = Start-Process -FilePath $package -ArgumentList ('/S /D=' + $targetDir) -PassThru
+        $runningChild = Start-Process -FilePath $package -ArgumentList ('/S /NOLAUNCH /D=' + $targetDir) -PassThru
+        $null = $runningChild.Handle
         if (!$runningChild.WaitForExit(120000)) { throw 'The installer timed out.' }
         if ($runningChild.ExitCode -ne 0) { throw "Installer exit code $($runningChild.ExitCode)." }
+        if ((& $fileSha256 $targetExe) -eq $backupSha256) { throw 'The installer did not replace MSKey.exe.' }
     } else {
-        if ((& $fileSha256 $newExe) -ne $newExeSha256) { throw 'The update package changed after it was verified.' }
-        Copy-Item -LiteralPath $newExe -Destination $targetExe -Force
+        & $replaceTarget $newExe
         foreach ($name in 'LICENSE.txt','THIRD-PARTY-NOTICES.txt') {
             $file = Join-Path $unpacked $name
             if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file -Destination $targetDir -Force }
@@ -90,13 +122,17 @@ try {
     }
 } catch {
     $reason = $_.Exception.Message
+    $stopped = $true
     try {
         if ($runningChild -and !$runningChild.HasExited) {
             $runningChild.Kill()
-            if (!$runningChild.WaitForExit(5000)) { throw 'Could not stop the update process safely.' }
+            $stopped = $runningChild.WaitForExit(5000)
+            if (!$stopped) { throw 'Could not stop the update process safely.' }
         }
         if ($changed) {
-            Copy-Item -LiteralPath $backup -Destination $targetExe -Force
+            if (!(Test-Path -LiteralPath $targetExe) -or (& $fileSha256 $targetExe) -ne $backupSha256) {
+                & $replaceTarget $backup
+            }
             if (Test-Path -LiteralPath $oldUninstaller) {
                 Copy-Item -LiteralPath $oldUninstaller -Destination $uninstaller -Force
             }
@@ -104,14 +140,19 @@ try {
                 Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $oldVersion
             }
         }
-        if ($parentExited) { Start-Process -FilePath $targetExe -ArgumentList '--show' }
     } catch { $reason += " Recovery: $($_.Exception.Message)" }
+    if ($parentExited -and $stopped) {
+        try { Start-Process -FilePath $targetExe -ArgumentList '--show' }
+        catch { $reason += " Restart: $($_.Exception.Message)" }
+    }
+    if ($unpin) { & $unpin }
     [IO.File]::WriteAllText((Join-Path $stage 'update-error.txt'), $reason)
     if ($parentExited) {
         (New-Object -ComObject WScript.Shell).Popup("$reason Run MS Key's update check to retry. Backup: $backup", 20, 'MS Key', 48) | Out-Null
     }
     exit 1
 }
+& $unpin
 if ($runAsAdmin -eq $true) {
     try {
         $handoffLog = Join-Path $env:APPDATA 'MSKey\update-handoff.log'

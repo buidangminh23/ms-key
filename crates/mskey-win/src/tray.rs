@@ -118,11 +118,6 @@ impl TrayController {
         self.installed = false;
     }
 
-    pub fn update(&mut self, vietnamese: bool) {
-        let (msg, nid, _) = self.prepare_update(vietnamese);
-        self.installed = deliver_tray_update(msg, &nid);
-    }
-
     pub fn remove(&mut self) {
         if !self.installed {
             return;
@@ -214,7 +209,7 @@ pub fn show_tray_menu(hwnd: HWND, vietnamese: bool, charset: Charset, method: In
         append_item(menu, ID_TRAY_CONVERT, "Chuyển mã Clipboard...", false);
         append_item(menu, ID_TRAY_USER_DICT, "Từ điển cá nhân...", false);
         append_item(menu, ID_TRAY_TRY_TYPING, "Gõ thử…", false);
-        append_item(menu, ID_TRAY_EXTRAS, "Mở rộng và sao lưu…", false);
+        append_item(menu, ID_TRAY_EXTRAS, "Hệ thống và sao lưu…", false);
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         append_item(menu, ID_TRAY_QUICK_TELEX, "Gõ nhanh (Quick Telex)", qt);
         append_item(menu, ID_TRAY_SHOW_OSD, "Hiện OSD khi chuyển V/E", osd);

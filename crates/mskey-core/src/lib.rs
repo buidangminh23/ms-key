@@ -1,4 +1,5 @@
 pub mod config;
+mod config_lock;
 mod config_store;
 pub mod converter;
 pub mod converter_extra;
@@ -16,8 +17,10 @@ pub mod update;
 
 pub use config::{
     Charset, Config, ConfigProfile, CustomKeyMap, HoldEnglishKey,
-    HotkeyCombo, InputMethod, MacroEntry, Mechanism, SwitchPreset, ThemeMode,
+    HotkeyAction, HotkeyCombo, InputMethod, MacroEntry, Mechanism, SwitchPreset, ThemeMode,
 };
+pub use config_lock::{ConfigLock, config_lock_path};
+pub use config_store::sync_base_path;
 pub use converter::{CaseTransform, apply_case_transform, convert_text};
 pub use converter_extra::{
     ConvertEncoding, convert_with_encoding, detect_charset, detect_convert_encoding,

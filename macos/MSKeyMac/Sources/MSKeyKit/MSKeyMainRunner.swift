@@ -8,25 +8,92 @@ public enum ActiveSheetKind: String, Identifiable, Sendable {
     case macros
     case customKeymap
     case converter
-    case sandbox
-    case extras
     case userDict
+    case addMacro
+    case saveProfile
+    case confirmReset
     case captureSwitchHotkey
     case captureConvertHotkey
     case captureUndoHotkey
     case captureConvertSelectionHotkey
 
     public var id: String { rawValue }
+
+    var suspendsTyping: Bool {
+        switch self {
+        case .customKeymap, .captureSwitchHotkey, .captureConvertHotkey,
+             .captureUndoHotkey, .captureConvertSelectionHotkey:
+            return true
+        case .macros, .converter, .userDict, .addMacro, .saveProfile, .confirmReset:
+            return false
+        }
+    }
+}
+
+@MainActor
+final class WarningNotice: NSObject {
+    private(set) var alert: NSAlert?
+
+    func present(_ title: String, _ detail: String, over window: NSWindow?) {
+        let alert = prepare(title, detail)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if let host = Self.sheetHost(window) {
+            host.makeKeyAndOrderFront(nil)
+            alert.beginSheetModal(for: host) { [weak self, weak alert] _ in
+                if let self, self.alert === alert { self.alert = nil }
+            }
+            return
+        }
+        let button = alert.buttons[0]
+        button.target = self
+        button.action = #selector(dismiss)
+        alert.window.hidesOnDeactivate = false
+        alert.window.center()
+        alert.window.makeKeyAndOrderFront(nil)
+    }
+
+    func prepare(_ title: String, _ detail: String) -> NSAlert {
+        dismiss()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "Đóng")
+        alert.layout()
+        self.alert = alert
+        return alert
+    }
+
+    @objc func dismiss() {
+        guard let alert else { return }
+        self.alert = nil
+        if let host = alert.window.sheetParent {
+            host.endSheet(alert.window)
+        } else {
+            alert.window.orderOut(nil)
+        }
+    }
+
+    static func sheetHost(_ window: NSWindow?) -> NSWindow? {
+        guard let window, window.isVisible, !window.isMiniaturized, window.attachedSheet == nil else { return nil }
+        return window
+    }
 }
 
 @MainActor
 public final class MSKeyStore: ObservableObject {
     @Published public var config: MSKeyConfig
     @Published public var effectiveVE: Bool
-    @Published public var activeSheet: ActiveSheetKind?
+    @Published public var activeSheet: ActiveSheetKind? {
+        didSet { refreshCaptureSuspension() }
+    }
+    @Published public private(set) var autoStartNotice: String?
     @Published public var accessibilityGranted: Bool
-    @Published public var presentationID = 0
+    @Published private(set) var saveFailure: ConfigSaveFailure?
 
+    let navigation = SettingsNavigation()
+    let version: String
+    let readClipboard: () -> String
     public let rust: RustEngine
     public let tapManager: EventTapManager
     public var menuBar: MenuBarController?
@@ -34,13 +101,44 @@ public final class MSKeyStore: ObservableObject {
     private lazy var focusMonitor = MacTypingFocusMonitor(tap: tapManager)
     private var workspaceObserver: NSObjectProtocol?
     private var inputSourceObserver: NSObjectProtocol?
+    private var applicationObservers: [NSObjectProtocol] = []
     private var permTimer: Timer?
+    private var saveFailureReported = false
+    private var lastKnownConfig: MSKeyConfig
+    private let saveFailureNotice = WarningNotice()
+    private let writeConfig: (MSKeyConfig, MSKeyConfig) -> ConfigSaveFailure?
+    private let registerAutoStart: (Bool) -> String?
+    private let showsAlerts: Bool
 
-    public init() {
-        let loaded = MacConfigStore.load()
+    public convenience init() {
+        self.init(
+            config: MacConfigStore.load(),
+            accessibilityGranted: EventTapManager.hasAccessibilityPermission(prompt: false),
+            version: MSKeyBrand.version,
+            writeConfig: { MacConfigStore.save($0, lastKnown: $1) },
+            registerAutoStart: { MacConfigStore.syncAutoStart(enable: $0) },
+            readClipboard: { NSPasteboard.general.string(forType: .string) ?? "" }
+        )
+    }
+
+    init(
+        config loaded: MSKeyConfig,
+        accessibilityGranted: Bool,
+        version: String,
+        writeConfig: @escaping (MSKeyConfig, MSKeyConfig) -> ConfigSaveFailure?,
+        registerAutoStart: @escaping (Bool) -> String?,
+        readClipboard: @escaping () -> String,
+        showsAlerts: Bool = true
+    ) {
         self.config = loaded
+        self.lastKnownConfig = loaded
         self.effectiveVE = loaded.vietnamese_enabled
-        self.accessibilityGranted = EventTapManager.hasAccessibilityPermission(prompt: false)
+        self.accessibilityGranted = accessibilityGranted
+        self.version = version
+        self.writeConfig = writeConfig
+        self.registerAutoStart = registerAutoStart
+        self.readClipboard = readClipboard
+        self.showsAlerts = showsAlerts
         let enc = JSONEncoder()
         let initialJSON = (try? enc.encode(loaded)).flatMap { String(data: $0, encoding: .utf8) }
         self.rust = RustEngine(configJSON: initialJSON)
@@ -51,8 +149,8 @@ public final class MSKeyStore: ObservableObject {
                 self.effectiveVE = ve
                 if userInitiated {
                     self.config.vietnamese_enabled = ve
-                    MacConfigStore.save(self.config)
-                    if self.config.show_switch_osd {
+                    self.persistConfig()
+                    if self.config.showsSwitchIndicator {
                         MacOSDHud.shared.show(vietnamese: ve, nearCaret: self.config.showCaretOsd)
                     }
                 }
@@ -93,6 +191,11 @@ public final class MSKeyStore: ObservableObject {
                 self?.refreshKeyboardLayout()
             }
         }
+        observeApplicationState()
+        UpdateChecker.shared.dismissDialogs = { [weak self] in self?.activeSheet = nil }
+        if let notice = MacConfigStore.restoreAutoStartAtLaunch(enable: config.auto_start) {
+            autoStartNotice = notice
+        }
         refreshTapHealth()
         if !accessibilityGranted {
             promptAccessibilityOncePerVersion()
@@ -106,6 +209,66 @@ public final class MSKeyStore: ObservableObject {
                 UpdateChecker.shared.checkForUpdates(manual: false)
             }
         }
+    }
+
+    private func observeApplicationState() {
+        let center = NotificationCenter.default
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            applicationObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshCaptureSuspension() }
+            })
+        }
+        applicationObservers.append(
+            center.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    NSTimeZone.resetSystemTimeZone()
+                    self?.rust.syncClockOffset()
+                }
+            }
+        )
+    }
+
+    private func refreshCaptureSuspension() {
+        tapManager.setCaptureSuspended(activeSheet?.suspendsTyping == true && NSApplication.shared.isActive)
+    }
+
+    private func persistConfig() {
+        let result = writeConfig(config, lastKnownConfig)
+        if result?.savedLocally != false { lastKnownConfig = config }
+        guard let failure = result else {
+            saveFailureReported = false
+            if saveFailure != nil { saveFailure = nil }
+            return
+        }
+        if saveFailure != failure { saveFailure = failure }
+        guard showsAlerts, !saveFailureReported, !showsSaveFailureInWindow else { return }
+        saveFailureReported = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.showsSaveFailureInWindow else { return }
+            self.saveFailureNotice.present(
+                failure.alertTitle, failure.alertDetail, over: self.mainWindow
+            )
+        }
+    }
+
+    private var showsSaveFailureInWindow: Bool {
+        guard let mainWindow else { return false }
+        return mainWindow.isVisible && !mainWindow.isMiniaturized
+    }
+
+    func quit() {
+        AppTermination.quit(dismissDialogs: { [weak self] in self?.activeSheet = nil })
+    }
+
+    func retrySave() {
+        persistConfig()
+    }
+
+    private static func showWarning(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.runModal()
     }
 
     private func startTapHealthWatch() {
@@ -124,6 +287,7 @@ public final class MSKeyStore: ObservableObject {
     }
 
     public func refreshTapHealth() {
+        rust.syncClockOffset()
         refreshKeyboardLayout()
         let trusted = EventTapManager.hasAccessibilityPermission(prompt: false)
         focusMonitor.synchronize(trusted: trusted)
@@ -170,7 +334,7 @@ public final class MSKeyStore: ObservableObject {
         if config.beep_on_switch {
             NSSound.beep()
         }
-        if config.show_switch_osd {
+        if config.showsSwitchIndicator {
             MacOSDHud.shared.show(vietnamese: next, nearCaret: config.showCaretOsd)
         }
     }
@@ -180,27 +344,17 @@ public final class MSKeyStore: ObservableObject {
         mutate(&config)
         effectiveVE = config.vietnamese_enabled
         tapManager.updateConfig(config)
-        MacConfigStore.save(config)
+        persistConfig()
         menuBar?.updateStatusIcon(vietnamese: effectiveVE)
         menuBar?.refreshProfilesMenu()
         applyTheme(config.theme)
         if config.auto_start != prevAuto {
-            MacConfigStore.syncAutoStart(enable: config.auto_start)
+            autoStartNotice = registerAutoStart(config.auto_start)
         }
     }
 
     public func resetDefaults() {
         updateConfig { $0 = RustEngine.keepUserData(in: MSKeyConfig(), from: $0) }
-    }
-
-    public func saveNow() {
-        rust.syncClockOffset()
-        effectiveVE = config.vietnamese_enabled
-        tapManager.updateConfig(config)
-        MacConfigStore.save(config)
-        MacConfigStore.syncAutoStart(enable: config.auto_start)
-        menuBar?.updateStatusIcon(vietnamese: effectiveVE)
-        menuBar?.refreshProfilesMenu()
     }
 
     @discardableResult
@@ -216,21 +370,23 @@ public final class MSKeyStore: ObservableObject {
         return true
     }
 
-    public func saveCurrentAsProfile(named rawName: String) {
-        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        updateConfig { $0.saveCurrentAsProfile(trimmed) }
+    @discardableResult
+    public func saveCurrentAsProfile(named rawName: String) -> Bool {
+        var next = config
+        guard next.saveCurrentAsProfile(rawName) else { return false }
+        updateConfig { $0 = next }
+        return true
     }
 
     public func deleteCustomProfile(named name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let wasActive = config.activeProfile.equalsIgnoringASCIICase(trimmed)
         updateConfig { cfg in
-            cfg.profiles.removeAll { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }
-            if cfg.activeProfile.caseInsensitiveCompare(trimmed) == .orderedSame {
-                cfg.activeProfile = "Mặc định"
-            }
+            cfg.profiles.removeAll { $0.name.equalsIgnoringASCIICase(trimmed) }
+            if wasActive { cfg.activeProfile = MSKeyConfig.builtinProfileNames[0] }
         }
+        if wasActive { applyProfile(MSKeyConfig.builtinProfileNames[0]) }
     }
 
     @discardableResult
@@ -261,10 +417,10 @@ public final class MSKeyStore: ObservableObject {
             ? url.appendingPathComponent("mskey-config.json")
             : url
         guard let adopted = MacConfigStore.adoptSyncFile(at: chosenURL, current: config) else {
-            let alert = NSAlert()
-            alert.messageText = "Không dùng được tệp này để đồng bộ"
-            alert.informativeText = "\(chosenURL.lastPathComponent) không phải cấu hình MS Key. Tệp được giữ nguyên."
-            alert.runModal()
+            Self.showWarning(
+                "Không dùng được tệp này để đồng bộ",
+                "\(chosenURL.lastPathComponent) không phải cấu hình MS Key. Tệp được giữ nguyên."
+            )
             return
         }
         updateConfig { $0 = adopted }
@@ -285,9 +441,14 @@ public final class MSKeyStore: ObservableObject {
     public func quickConvertPasteboard() {
         let pb = NSPasteboard.general
         guard let raw = pb.string(forType: .string), !raw.isEmpty else { return }
-        let out = RustEngine.convertWithEncoding(raw, from: .auto, to: .unicode, caseMode: 0)
         pb.clearContents()
-        pb.setString(out, forType: .string)
+        pb.setString(Self.quickConverted(raw, charset: config.charset), forType: .string)
+    }
+
+    nonisolated static func quickConverted(_ text: String, charset: CharsetKind) -> String {
+        let detected = RustEngine.detectCharset(text)
+        let target = ConvertEncodingKind.quickTarget(detected: detected, configured: charset)
+        return RustEngine.convertWithEncoding(text, from: detected, to: target, caseMode: 0)
     }
 
     public func importEVKeyTreePanel() {
@@ -295,9 +456,16 @@ public final class MSKeyStore: ObservableObject {
         panel.title = "Chọn file EVKey setting.tree"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url,
-              let text = try? String(contentsOf: url, encoding: .utf8),
-              let imported = RustEngine.importEVKeyTree(text) else {
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let text = MacConfigStore.readText(from: url) else {
+            Self.showWarning("Không đọc được tệp EVKey", "\(url.lastPathComponent) không mở được hoặc không phải tệp văn bản.")
+            return
+        }
+        guard MacConfigStore.isEVKeyTree(text), let imported = RustEngine.importEVKeyTree(text) else {
+            Self.showWarning(
+                "Tệp này không phải setting.tree của EVKey",
+                "\(url.lastPathComponent) không có mục cài đặt hoặc gõ tắt nào của EVKey. Cấu hình hiện tại được giữ nguyên."
+            )
             return
         }
         updateConfig { current in
@@ -313,20 +481,13 @@ public final class MSKeyStore: ObservableObject {
     }
 
     public func showMainWindow() {
-        if mainWindow?.isVisible != true { presentationID += 1 }
         if let win = mainWindow {
             applyTheme(config.theme)
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let host = NSHostingController(rootView: SettingsView(store: self))
-        let win = NSWindow(contentViewController: host)
-        win.title = "MS Key \(MSKeyBrand.version)"
-        win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        win.contentMinSize = SettingsView.minimumSize
-        win.setContentSize(SettingsView.defaultSize)
-        win.isReleasedWhenClosed = false
+        let win = SettingsWindow.make(store: self)
         win.center()
         mainWindow = win
         applyTheme(config.theme)
@@ -334,18 +495,14 @@ public final class MSKeyStore: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    public func closeMainWindow() {
-        mainWindow?.orderOut(nil)
+    func openPage(_ page: SettingsPage) {
+        activeSheet = nil
+        navigation.open(page)
+        showMainWindow()
     }
 
     public func applyTheme(_ mode: ThemeModeKind) {
-        let app: NSAppearance?
-        switch mode {
-        case .system: app = nil
-        case .light: app = NSAppearance(named: .aqua)
-        case .dark: app = NSAppearance(named: .darkAqua)
-        }
-        mainWindow?.appearance = app
+        mainWindow?.appearance = mode.appearance
         UpdatePanelController.applyTheme(mode)
     }
 }
@@ -428,6 +585,9 @@ public enum MSKeyMainRunner {
             print(RustEngine.defaultConfigJSON())
             return
         }
+        if let index = args.firstIndex(of: "--render-settings"), index + 1 < args.count {
+            exit(SettingsSnapshot.run(into: URL(fileURLWithPath: args[index + 1], isDirectory: true)))
+        }
         if let idx = args.firstIndex(of: "--verify-smoke") {
             let outPath = idx + 1 < args.count ? args[idx + 1] : "/tmp/mskey-mac-smoke.txt"
             let engine = RustEngine()
@@ -452,7 +612,7 @@ public enum MSKeyMainRunner {
                 exit(1)
             }
             let host = NSHostingView(rootView: SettingsView(store: MSKeyStore()))
-            host.frame = NSRect(origin: .zero, size: SettingsView.defaultSize)
+            host.frame = NSRect(origin: .zero, size: SettingsWindow.defaultSize)
             host.layoutSubtreeIfNeeded()
             let report = "ffi_typed=\(typed)\npanel=\(Int(host.bounds.width))x\(Int(host.bounds.height))\nbranding=loaded\n"
             try? report.write(toFile: outPath, atomically: true, encoding: .utf8)

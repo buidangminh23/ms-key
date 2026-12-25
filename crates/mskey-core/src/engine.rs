@@ -2,10 +2,13 @@ use std::collections::VecDeque;
 
 use crate::config::{Charset, Config, InputMethod};
 use crate::engine_helpers::{
-    encode_string, encoded_len, has_vietnamese_diacritics, match_macro, should_auto_restore,
+    RevertState, encode_string, encoded_len, find_macro, has_vietnamese_diacritics,
+    is_composed_vietnamese_word, match_macro, should_auto_restore,
 };
 use crate::tables::{Tone, VowelFamily, base_family, decode_vowel};
 use crate::transform::{KeyRole, classify_key, reanchor_tone};
+
+const SENTENCE_TRAIL_LIMIT: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineAction {
@@ -21,13 +24,14 @@ pub(crate) enum EscapedKey {
     Horn,
     DStroke,
     StandaloneW,
-    Bracket(char),
+    RemovedTone,
+    QuickKey(char),
 }
 
 impl EscapedKey {
     fn cancels(self, role: KeyRole) -> bool {
         match (self, role) {
-            (Self::Tone(_), KeyRole::Tone(_) | KeyRole::RemoveTone)
+            (Self::Tone(_) | Self::RemovedTone, KeyRole::Tone(_) | KeyRole::RemoveTone)
             | (Self::Circumflex(_), KeyRole::Circumflex(None))
             | (Self::DStroke, KeyRole::DStroke)
             | (Self::Horn, KeyRole::Horn(_) | KeyRole::HornOrBreve(_))
@@ -43,6 +47,15 @@ struct Spelling {
     chars: Vec<char>,
     char_raw_starts: Vec<usize>,
     escapes: Vec<(usize, EscapedKey)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BracketUndo {
+    pub(crate) key: char,
+    pub(crate) display: Vec<char>,
+    pub(crate) char_raw_starts: Vec<usize>,
+    pub(crate) raw_len: usize,
+    pub(crate) had_transform: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -63,15 +76,20 @@ pub struct Engine {
     pub(crate) had_transform: bool,
     escapes: Vec<(usize, EscapedKey)>,
     pub(crate) last_w_standalone: bool,
-    pub(crate) last_bracket: Option<char>,
+    pub(crate) bracket_undo: Option<BracketUndo>,
     pub(crate) auto_o_horn: bool,
     awaiting_sentence_space: bool,
     sentence_cap_pending: bool,
+    sentence_trail: Vec<char>,
+    sentence_seed: Option<char>,
     can_pop_history: bool,
     temporary_english: bool,
     bypass_until_whitespace: bool,
+    bypass_span: usize,
+    viqr_escape_pending: bool,
     word_bypassed: bool,
     last_delim: Option<char>,
+    leading_delim: Option<char>,
     clock_offset_secs: i64,
     clipboard_text: Option<String>,
     pending_cursor_left: usize,
@@ -90,15 +108,20 @@ impl Engine {
             had_transform: false,
             escapes: Vec::new(),
             last_w_standalone: false,
-            last_bracket: None,
+            bracket_undo: None,
             auto_o_horn: false,
             awaiting_sentence_space: false,
             sentence_cap_pending: false,
+            sentence_trail: Vec::new(),
+            sentence_seed: None,
             can_pop_history: false,
             temporary_english: false,
             bypass_until_whitespace: false,
+            bypass_span: 0,
+            viqr_escape_pending: false,
             word_bypassed: false,
             last_delim: None,
+            leading_delim: None,
             clock_offset_secs: 0,
             clipboard_text: None,
             pending_cursor_left: 0,
@@ -148,9 +171,7 @@ impl Engine {
         if self.temporary_english != enabled {
             self.temporary_english = enabled;
             self.clear_active_word();
-            self.can_pop_history = false;
-            self.bypass_until_whitespace = false;
-            self.last_delim = None;
+            self.leave_delimiter_context();
         }
     }
 
@@ -173,34 +194,52 @@ impl Engine {
     pub fn set_vietnamese_enabled(&mut self, enabled: bool) {
         self.config.vietnamese_enabled = enabled;
         self.clear_active_word();
-        self.can_pop_history = false;
-        self.bypass_until_whitespace = false;
-        self.last_delim = None;
+        self.leave_delimiter_context();
     }
 
     pub fn reset_all(&mut self) {
         self.clear_active_word();
         self.history.clear();
-        self.can_pop_history = false;
+        self.leave_delimiter_context();
         self.awaiting_sentence_space = false;
         self.sentence_cap_pending = false;
-        self.bypass_until_whitespace = false;
-        self.last_delim = None;
         self.pending_cursor_left = 0;
+        self.last_esc_word = None;
     }
 
     pub fn reset_word(&mut self) {
         self.clear_active_word();
+        self.leave_delimiter_context();
+    }
+
+    pub fn step_back_delimiter(&mut self) {
+        let trail = std::mem::take(&mut self.sentence_trail);
+        let seed = self.sentence_seed.take();
+        self.reset_word();
+        self.sentence_trail = trail;
+        self.sentence_seed = seed;
+        self.step_sentence_trail_back();
+    }
+
+    fn step_sentence_trail_back(&mut self) {
+        self.sentence_trail.pop();
+        self.last_delim = self.sentence_trail.last().copied();
+        self.replay_sentence_trail();
+    }
+
+    fn leave_delimiter_context(&mut self) {
         self.can_pop_history = false;
         self.bypass_until_whitespace = false;
+        self.bypass_span = 0;
+        self.viqr_escape_pending = false;
         self.last_delim = None;
+        self.sentence_trail.clear();
+        self.sentence_seed = None;
     }
 
     pub fn hydrate_word(&mut self, surrounding_before_cursor: &str) {
         self.clear_active_word();
-        self.can_pop_history = false;
-        self.bypass_until_whitespace = false;
-        self.last_delim = None;
+        self.leave_delimiter_context();
         if !self.config.reedit_surrounding_word || surrounding_before_cursor.is_empty() {
             return;
         }
@@ -212,6 +251,9 @@ impl Engine {
             word_rev.push(ch);
         }
         if word_rev.is_empty() {
+            return;
+        }
+        if self.config.charset != Charset::Unicode && word_rev.iter().any(|c| !c.is_ascii()) {
             return;
         }
         word_rev.reverse();
@@ -325,17 +367,47 @@ impl Engine {
         self.should_handle_as_delimiter(ch)
     }
 
+    fn macro_accepts_delimiter(&self, delimiter: char) -> bool {
+        self.config.macro_enabled && (!self.config.macro_trigger_tab_only || delimiter == '\t')
+    }
+
+    pub fn macro_needs_clipboard(&self, delimiter: char) -> bool {
+        self.macro_accepts_delimiter(delimiter)
+            && !self.display.is_empty()
+            && self.is_active_delimiter(delimiter)
+            && find_macro(&self.config, &self.current_word(), &self.raw_word())
+                .is_some_and(|(entry, _)| entry.expansion.contains("{clipboard}"))
+    }
+
     pub fn process_key(&mut self, ch: char) -> EngineAction {
+        if let Some(typed_keys) = self.end_viqr_escape(ch) {
+            let action = self.process_key(ch);
+            return Self::append_action(typed_keys, action, ch);
+        }
         if self.should_handle_as_delimiter(ch) {
             return self.process_delimiter(ch);
         }
-        self.last_delim = None;
+        let prev_delim = self.last_delim.take();
         self.stashed_undo_display = None;
+        self.sentence_trail.clear();
+        self.sentence_seed = None;
+        if self.display.is_empty() {
+            self.last_esc_word = None;
+            self.leading_delim = prev_delim;
+        }
         if !self.is_vietnamese_active() {
             return self.process_key_when_disabled(ch);
         }
         self.can_pop_history = false;
         if self.bypass_until_whitespace || self.word_bypassed {
+            if self.bypass_until_whitespace {
+                self.bypass_span += 1;
+            }
+            self.bracket_undo = None;
+            self.awaiting_sentence_space = false;
+            if ch.is_alphanumeric() {
+                self.sentence_cap_pending = false;
+            }
             let old_display = self.display.clone();
             self.raw.push(ch);
             self.display.push(ch);
@@ -344,19 +416,33 @@ impl Engine {
         }
         let effective_ch = self.apply_auto_capitalize(ch);
         let old_display = self.display.clone();
-        if self.config.smart_code_bypass && self.should_trigger_word_bypass(effective_ch) {
+        let keeps_word =
+            effective_ch.is_ascii_digit() && self.keeps_composed_word_before_digit();
+        let is_plain_digit = keeps_word
+            && classify_key(effective_ch, &self.config) == KeyRole::Normal
+            && self.raw.iter().any(char::is_ascii_alphabetic);
+        if is_plain_digit
+            || (self.config.smart_code_bypass && self.should_trigger_word_bypass(effective_ch))
+        {
             self.word_bypassed = true;
-            if self.raw.iter().all(|c| c.is_ascii()) {
+            if keeps_word {
+                self.reset_pending_keys();
+            } else if self.raw.iter().all(|c| c.is_ascii()) {
                 self.show_raw();
             }
+            self.bracket_undo = None;
             self.raw.push(effective_ch);
             self.display.push(effective_ch);
             self.char_raw_starts.push(self.raw.len() - 1);
             return self.diff_action_for_key(&old_display, Some(ch));
         }
 
-        if let Some(action) = self.try_bracket_shortcut(effective_ch, &old_display) {
+        if let Some(action) = self.try_bracket_shortcut(effective_ch, &old_display, prev_delim) {
             return action;
+        }
+        self.bracket_undo = None;
+        if self.config.quick_start_consonant {
+            self.raise_quick_start_pair(effective_ch);
         }
 
         self.raw.push(effective_ch);
@@ -379,7 +465,7 @@ impl Engine {
             return self.diff_action_for_key(&old_display, Some(ch));
         }
 
-        let role = classify_key(effective_ch, &self.config);
+        let role = self.resolve_key_role(effective_ch);
         let mut handled = self.apply_key_role(effective_ch, role);
         if !handled && self.config.quick_end_consonant
             && crate::engine_quick::try_apply_quick_end_consonant(
@@ -409,11 +495,17 @@ impl Engine {
 
     pub fn process_backspace(&mut self) -> EngineAction {
         self.stashed_undo_display = None;
+        self.viqr_escape_pending = false;
+        if self.bypass_until_whitespace {
+            self.bypass_span = self.bypass_span.saturating_sub(1);
+            if self.bypass_span == 0 {
+                self.bypass_until_whitespace = false;
+            }
+        }
         if self.display.is_empty() {
-            self.last_delim = None;
+            self.step_sentence_trail_back();
             if self.can_pop_history {
                 self.can_pop_history = false;
-                self.bypass_until_whitespace = false;
                 if let Some(prev) = self.history.pop_back() {
                     self.raw = prev.raw;
                     if prev.showing_raw {
@@ -422,7 +514,7 @@ impl Engine {
                         self.restore_spelling(prev.transformed);
                         self.had_transform = prev.had_transform;
                     }
-                    self.word_bypassed = self.looks_like_code_word();
+                    self.word_bypassed = self.stays_bypassed();
                 }
             }
             return EngineAction::PassThrough;
@@ -430,7 +522,16 @@ impl Engine {
         let old_display = self.display.clone();
         self.display.pop();
         if let Some(raw_start) = self.char_raw_starts.pop() {
+            let shares_previous_key = raw_start > 0
+                && raw_start == self.raw.len()
+                && self.char_raw_starts.last() == Some(&(raw_start - 1));
             self.raw.truncate(raw_start);
+            if shares_previous_key
+                && let (Some(&kept), Some(slot)) = (self.display.last(), self.raw.last_mut())
+                && kept.is_ascii()
+            {
+                *slot = kept;
+            }
         } else if !self.raw.is_empty() {
             self.raw.pop();
         }
@@ -439,7 +540,7 @@ impl Engine {
         if self.display.is_empty() {
             self.clear_active_word();
         } else if self.word_bypassed {
-            self.word_bypassed = self.looks_like_code_word();
+            self.word_bypassed = self.stays_bypassed();
             self.had_transform = self.display != self.raw;
         } else {
             self.had_transform = self.display != self.raw;
@@ -475,34 +576,167 @@ impl Engine {
     }
 
     pub fn process_delimiter(&mut self, delimiter: char) -> EngineAction {
+        if let Some(typed_keys) = self.end_viqr_escape(delimiter) {
+            let action = self.process_delimiter(delimiter);
+            return Self::append_action(typed_keys, action, delimiter);
+        }
         self.stashed_undo_display = None;
+        self.bracket_undo = None;
         let active_vietnamese = self.is_vietnamese_active();
-        let triggers_code_bypass = active_vietnamese
+        if std::mem::take(&mut self.viqr_escape_pending)
+            && active_vietnamese
+            && self.display.is_empty()
+            && Self::is_viqr_mark(delimiter)
+        {
+            return self.replace_escape_backslash(delimiter);
+        }
+        let viqr_escape = active_vietnamese
+            && self.config.input_method == InputMethod::Viqr
+            && delimiter == '\\'
+            && !self.bypass_until_whitespace
+            && !self.word_bypassed
+            && !self.display.is_empty();
+        let triggers_code_bypass = !viqr_escape
+            && active_vietnamese
             && self.config.smart_code_bypass
             && self.should_trigger_delimiter_bypass(delimiter);
-        if triggers_code_bypass {
+        if self.bypass_until_whitespace {
+            self.bypass_span += 1;
+        } else if triggers_code_bypass {
             self.bypass_until_whitespace = true;
+            self.bypass_span = 1;
         }
+        let action = self.commit_delimiter(delimiter, active_vietnamese, triggers_code_bypass);
+        self.viqr_escape_pending = viqr_escape;
+        action
+    }
 
-        if self.display.is_empty() {
-            self.can_pop_history = false;
-            self.last_delim = Some(delimiter);
-            if delimiter.is_whitespace() {
-                self.bypass_until_whitespace = false;
+    fn end_viqr_escape(&mut self, next: char) -> Option<(usize, String)> {
+        if !self.viqr_escape_pending || Self::is_viqr_mark(next) {
+            return None;
+        }
+        self.viqr_escape_pending = false;
+        if !self.config.smart_code_bypass {
+            return None;
+        }
+        self.bypass_until_whitespace = true;
+        self.bypass_span = 1;
+        self.typed_keys_before_backslash()
+    }
+
+    fn append_action(
+        (backspaces, mut text): (usize, String),
+        action: EngineAction,
+        typed: char,
+    ) -> EngineAction {
+        match action {
+            EngineAction::PassThrough => text.push(typed),
+            EngineAction::Replace { backspaces: erased, text: added } => {
+                for _ in 0..erased {
+                    text.pop();
+                }
+                text.push_str(&added);
             }
-            self.update_sentence_state(delimiter);
+        }
+        EngineAction::Replace { backspaces, text }
+    }
+
+    fn typed_keys_before_backslash(&mut self) -> Option<(usize, String)> {
+        if !self.can_pop_history {
+            return None;
+        }
+        let charset = self.config.charset;
+        let last = self.history.back_mut()?;
+        if last.showing_raw
+            || last.delimiter != '\\'
+            || last.transformed.chars == last.raw
+            || !last.raw.iter().all(char::is_ascii)
+        {
+            return None;
+        }
+        last.showing_raw = true;
+        let mut text: String = last.raw.iter().collect();
+        text.push('\\');
+        Some((encoded_len(charset, &last.transformed.chars) + 1, text))
+    }
+
+    pub(crate) fn restores_typed_keys(&self, composed: &[char]) -> bool {
+        let Some((_, typed)) = self.raw.split_last() else {
+            return false;
+        };
+        self.config.auto_restore_wrong_word
+            && should_auto_restore(
+                &self.config,
+                composed,
+                &composed.iter().collect::<String>(),
+                &typed.iter().collect::<String>(),
+                RevertState {
+                    keep_spelling: self.should_keep_reverted_spelling(),
+                    circumflex: self.escaped_circumflex(),
+                    tone_removed: self.has_escape(EscapedKey::RemovedTone),
+                },
+                ' ',
+            )
+    }
+
+    fn replace_escape_backslash(&mut self, mark: char) -> EngineAction {
+        self.sentence_trail.pop();
+        self.replay_sentence_trail();
+        if self.can_pop_history
+            && let Some(last) = self.history.back_mut()
+        {
+            last.delimiter = mark;
+        }
+        self.last_delim = Some(mark);
+        self.update_sentence_state(mark);
+        EngineAction::Replace {
+            backspaces: 1,
+            text: mark.to_string(),
+        }
+    }
+
+    fn finish_delimiter(&mut self, delimiter: char, word_committed: bool, word_end: Option<char>) {
+        self.can_pop_history = word_committed && !matches!(delimiter, '\n' | '\r' | '\t');
+        self.last_delim = Some(delimiter);
+        if delimiter.is_whitespace() {
+            self.bypass_until_whitespace = false;
+            self.bypass_span = 0;
+        }
+        if let Some(end) = word_end {
+            self.sentence_seed = Some(end);
+            self.replay_sentence_trail();
+        }
+        self.update_sentence_state(delimiter);
+    }
+
+    fn commit_delimiter(
+        &mut self,
+        delimiter: char,
+        active_vietnamese: bool,
+        triggers_code_bypass: bool,
+    ) -> EngineAction {
+        if self.display.is_empty() {
+            self.finish_delimiter(delimiter, false, None);
             return EngineAction::PassThrough;
         }
 
+        self.sentence_trail.clear();
+        self.sentence_seed = None;
         let mut display_str = self.current_word();
         let raw_str = self.raw_word();
-        let tab_ok = !self.config.macro_trigger_tab_only || delimiter == '\t';
-        let allow_macro = self.config.macro_enabled
+        if self.last_esc_word.as_deref().is_some_and(|word| word != raw_str) {
+            self.last_esc_word = None;
+        }
+        let word_end = self
+            .display
+            .last()
+            .copied()
+            .filter(|c| matches!(c, '.' | '!' | '?'));
+        let allow_macro = self.macro_accepts_delimiter(delimiter)
             && (active_vietnamese || self.config.macro_when_english)
             && !self.bypass_until_whitespace
-            && !self.word_bypassed
             && !triggers_code_bypass
-            && tab_ok;
+            && !self.leading_delim.is_some_and(Self::joins_code_token);
 
         if allow_macro
             && let Some(expanded) = match_macro(
@@ -520,7 +754,10 @@ impl Engine {
                 let after: String = expanded.text.chars().skip(pos).collect();
                 let before_enc = encode_string(self.config.charset, &before);
                 let after_enc = encode_string(self.config.charset, &after);
-                let mut left_steps = after_enc.chars().count();
+                let mut left_steps = after_enc
+                    .chars()
+                    .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
+                    .count();
                 let mut combined = format!("{before_enc}{after_enc}");
                 if !consume_delim {
                     combined.push(delimiter);
@@ -537,12 +774,7 @@ impl Engine {
                 combined
             };
             self.clear_active_word();
-            self.can_pop_history = false;
-            self.last_delim = Some(delimiter);
-            if delimiter.is_whitespace() {
-                self.bypass_until_whitespace = false;
-            }
-            self.update_sentence_state(delimiter);
+            self.finish_delimiter(delimiter, false, None);
             return EngineAction::Replace {
                 backspaces,
                 text: out,
@@ -557,12 +789,7 @@ impl Engine {
             self.show_raw();
             self.push_history(delimiter);
             self.clear_active_word();
-            self.can_pop_history = true;
-            self.last_delim = Some(delimiter);
-            if delimiter.is_whitespace() {
-                self.bypass_until_whitespace = false;
-            }
-            self.update_sentence_state(delimiter);
+            self.finish_delimiter(delimiter, true, None);
             return EngineAction::Replace {
                 backspaces,
                 text: out,
@@ -570,6 +797,15 @@ impl Engine {
         }
 
         let pre_delim_display = self.display.clone();
+        if triggers_code_bypass
+            && delimiter == '.'
+            && self.is_reverted_w_pair()
+            && let Some(&letter) = self.display.last()
+        {
+            self.raw.push(letter);
+            self.display.push(letter);
+            self.char_raw_starts.push(self.raw.len() - 1);
+        }
         if active_vietnamese
             && !self.bypass_until_whitespace
             && !self.word_bypassed
@@ -590,8 +826,11 @@ impl Engine {
                 &self.display,
                 &display_str,
                 &raw_str,
-                self.should_keep_reverted_spelling(),
-                self.escaped_circumflex(),
+                RevertState {
+                    keep_spelling: self.should_keep_reverted_spelling(),
+                    circumflex: self.escaped_circumflex(),
+                    tone_removed: self.has_escape(EscapedKey::RemovedTone),
+                },
                 delimiter,
             )
         {
@@ -601,12 +840,7 @@ impl Engine {
             self.show_raw();
             self.push_history(delimiter);
             self.clear_active_word();
-            self.can_pop_history = true;
-            self.last_delim = Some(delimiter);
-            if delimiter.is_whitespace() {
-                self.bypass_until_whitespace = false;
-            }
-            self.update_sentence_state(delimiter);
+            self.finish_delimiter(delimiter, true, None);
             return EngineAction::Replace {
                 backspaces,
                 text: out,
@@ -614,7 +848,7 @@ impl Engine {
         }
 
         let norm_action = if self.display != pre_delim_display {
-            match self.diff_action(&pre_delim_display) {
+            match self.replace_action(&pre_delim_display) {
                 EngineAction::Replace { backspaces, mut text } => {
                     text.push(delimiter);
                     EngineAction::Replace { backspaces, text }
@@ -627,45 +861,48 @@ impl Engine {
 
         self.push_history(delimiter);
         self.clear_active_word();
-        self.can_pop_history = true;
-        self.last_delim = Some(delimiter);
-        if delimiter.is_whitespace() {
-            self.bypass_until_whitespace = false;
-        }
-        self.update_sentence_state(delimiter);
+        self.finish_delimiter(delimiter, true, word_end);
         norm_action
+    }
+
+    fn joins_code_token(delimiter: char) -> bool {
+        matches!(delimiter, '.' | '/' | '\\' | '@' | '_' | ':')
+    }
+
+    fn is_viqr_mark(ch: char) -> bool {
+        matches!(ch, '\'' | '`' | '?' | '~' | '.' | '-' | '^' | '+' | '(')
     }
 
     fn should_handle_as_delimiter(&self, ch: char) -> bool {
         if !Self::is_word_delimiter(ch) {
             return false;
         }
-        if self.bypass_until_whitespace {
+        if self.bypass_until_whitespace || !self.is_vietnamese_active() {
             return true;
         }
-        let active_vietnamese = self.is_vietnamese_active();
-        if active_vietnamese && self.config.quick_brackets {
-            let supports_brackets = matches!(
-                self.config.input_method,
-                InputMethod::Telex | InputMethod::Custom
-            );
-            if supports_brackets && matches!(ch, '[' | ']' | '{' | '}') {
-                return false;
-            }
+        if self.viqr_escape_pending && Self::is_viqr_mark(ch) {
+            return true;
         }
-        if active_vietnamese && self.config.input_method == InputMethod::Viqr
-            && matches!(ch, '\'' | '`' | '?' | '~' | '.' | '-' | '^' | '+' | '(') {
-                return false;
+        match self.config.input_method {
+            InputMethod::Telex => {
+                !(self.config.quick_brackets && matches!(ch, '[' | ']' | '{' | '}'))
             }
-        if active_vietnamese && self.config.input_method == InputMethod::Custom
-            && classify_key(ch, &self.config) != KeyRole::Normal {
-                return false;
-            }
-        true
+            InputMethod::Viqr => !(Self::is_viqr_mark(ch) && self.modifier_key_applies(ch)),
+            InputMethod::Custom => match self.resolve_key_role(ch) {
+                KeyRole::Normal => true,
+                KeyRole::QuickOHornBracket | KeyRole::QuickUHornBracket => false,
+                _ => !self.modifier_key_applies(ch),
+            },
+            InputMethod::SimpleTelex | InputMethod::Vni => true,
+        }
     }
 
     fn process_key_when_disabled(&mut self, ch: char) -> EngineAction {
         self.can_pop_history = false;
+        self.awaiting_sentence_space = false;
+        if ch.is_alphanumeric() {
+            self.sentence_cap_pending = false;
+        }
         if self.config.macro_enabled && self.config.macro_when_english {
             self.raw.push(ch);
             self.display.push(ch);
@@ -690,6 +927,31 @@ impl Engine {
             self.sentence_cap_pending = false;
         }
         ch
+    }
+
+    pub(crate) fn take_sentence_capital(&mut self) -> bool {
+        let pending = self.config.auto_capitalize_sentence
+            && self.sentence_cap_pending
+            && self.display.is_empty();
+        if pending {
+            self.sentence_cap_pending = false;
+        }
+        pending
+    }
+
+    fn raise_quick_start_pair(&mut self, ch: char) {
+        if ch.is_ascii_uppercase()
+            && matches!(self.raw.as_slice(), ['F' | 'J' | 'W'])
+            && let [first, second] = self.display.as_mut_slice()
+            && first.is_ascii_uppercase()
+            && second.is_ascii_lowercase()
+        {
+            *second = second.to_ascii_uppercase();
+        }
+    }
+
+    fn keeps_composed_word_before_digit(&self) -> bool {
+        is_composed_vietnamese_word(&self.config, &self.display, &self.raw_word())
     }
 
     pub(crate) fn diff_action(&self, old_display: &[char]) -> EngineAction {
@@ -769,6 +1031,25 @@ impl Engine {
                 && self.raw.iter().any(char::is_ascii_digit))
     }
 
+    fn stays_bypassed(&self) -> bool {
+        self.looks_like_code_word() || self.has_digit_after_composed_word()
+    }
+
+    fn has_digit_after_composed_word(&self) -> bool {
+        self.display.iter().zip(&self.char_raw_starts).enumerate().any(|(index, (&ch, &start))| {
+            ch.is_ascii_digit()
+                && classify_key(ch, &self.config) == KeyRole::Normal
+                && self.raw.get(..start).is_some_and(|typed| {
+                    typed.iter().any(char::is_ascii_alphabetic)
+                        && is_composed_vietnamese_word(
+                            &self.config,
+                            &self.display[..index],
+                            &typed.iter().collect::<String>(),
+                        )
+                })
+        })
+    }
+
     fn should_trigger_delimiter_bypass(&self, delimiter: char) -> bool {
         match delimiter {
             '_' | '@' => true,
@@ -783,11 +1064,17 @@ impl Engine {
                     && matches!(self.last_delim, Some(':') | Some('.') | Some('~') | Some('/'))
             }
             '.' => {
-                self.raw_word().eq_ignore_ascii_case("www")
+                (self.raw_word().eq_ignore_ascii_case("www") || self.is_reverted_w_pair())
                     && self.last_delim.is_none_or(|d| d.is_whitespace())
             }
             _ => false,
         }
+    }
+
+    fn is_reverted_w_pair(&self) -> bool {
+        self.raw == self.display
+            && matches!(self.display.as_slice(), ['w' | 'W', 'w' | 'W'])
+            && self.escapes.as_slice() == [(1, EscapedKey::StandaloneW)]
     }
 
     fn take_spelling(&mut self) -> Spelling {
@@ -805,7 +1092,7 @@ impl Engine {
         self.reset_pending_keys();
     }
 
-    fn show_raw(&mut self) {
+    pub(crate) fn show_raw(&mut self) {
         self.display.clone_from(&self.raw);
         self.char_raw_starts = (0..self.raw.len()).collect();
         self.escapes.clear();
@@ -833,6 +1120,7 @@ impl Engine {
         self.char_raw_starts.clear();
         self.had_transform = false;
         self.word_bypassed = false;
+        self.leading_delim = None;
         self.stashed_undo_display = None;
         self.escapes.clear();
         self.reset_pending_keys();
@@ -840,7 +1128,7 @@ impl Engine {
 
     fn reset_pending_keys(&mut self) {
         self.last_w_standalone = false;
-        self.last_bracket = None;
+        self.bracket_undo = None;
         self.auto_o_horn = false;
     }
 
@@ -931,26 +1219,44 @@ impl Engine {
     }
 
     fn should_keep_reverted_spelling(&self) -> bool {
-        !self.escapes.is_empty()
+        self.escapes
+            .iter()
+            .any(|(_, key)| *key != EscapedKey::RemovedTone)
             && (!has_vietnamese_diacritics(&self.display)
                 || self.escapes.iter().any(|(_, key)| matches!(key, EscapedKey::Tone(_))))
     }
 
     fn update_sentence_state(&mut self, delimiter: char) {
+        if self.sentence_trail.len() >= SENTENCE_TRAIL_LIMIT {
+            self.sentence_trail.remove(0);
+            self.sentence_seed = None;
+        }
+        self.sentence_trail.push(delimiter);
+        (self.awaiting_sentence_space, self.sentence_cap_pending) = Self::next_sentence_state(
+            (self.awaiting_sentence_space, self.sentence_cap_pending),
+            delimiter,
+        );
+    }
+
+    fn replay_sentence_trail(&mut self) {
+        (self.awaiting_sentence_space, self.sentence_cap_pending) = self
+            .sentence_seed
+            .iter()
+            .chain(self.sentence_trail.iter())
+            .fold((false, false), |state, &delimiter| {
+                Self::next_sentence_state(state, delimiter)
+            });
+    }
+
+    fn next_sentence_state((awaiting, pending): (bool, bool), delimiter: char) -> (bool, bool) {
         if matches!(delimiter, '\n' | '\r') {
-            self.sentence_cap_pending = true;
-            self.awaiting_sentence_space = false;
+            (false, true)
         } else if matches!(delimiter, '.' | '!' | '?') {
-            self.awaiting_sentence_space = true;
-            self.sentence_cap_pending = false;
+            (true, false)
         } else if delimiter.is_whitespace() {
-            if self.awaiting_sentence_space {
-                self.sentence_cap_pending = true;
-                self.awaiting_sentence_space = false;
-            }
+            (false, awaiting || pending)
         } else {
-            self.awaiting_sentence_space = false;
-            self.sentence_cap_pending = false;
+            (false, false)
         }
     }
 }

@@ -1,8 +1,10 @@
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mskey_core::update::{
     GITHUB_LATEST_RELEASE_API, ReleaseAsset, ReleaseInfo, checksum_asset, expected_sha256_for,
@@ -13,7 +15,10 @@ use mskey_core::update::{
 
 use crate::args::match_value_opt;
 use crate::help::topic_help;
-use crate::io_util::{read_utf8_input, strip_bom, write_text_output};
+use crate::io_util::{StagedFile, read_utf8_input, strip_bom, write_text_output};
+use crate::self_replace::{replace_executable, replaceable_executable};
+
+const VERSION_CHECK_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpdateTarget {
@@ -42,6 +47,7 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
     let mut check_only = false;
     let mut download = false;
     let mut apply = false;
+    let mut force = false;
     let mut json_mode = false;
     let mut target: Option<UpdateTarget> = None;
     let mut to_dir: Option<PathBuf> = None;
@@ -84,6 +90,10 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
                 apply = true;
                 i += 1;
             }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -94,6 +104,9 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
 
     if check_only && (download || apply) {
         return Err("--check cannot be combined with --download or --apply".to_string());
+    }
+    if force && !apply {
+        return Err("--force can only be used with --apply".to_string());
     }
     if apply && to_dir.is_some() {
         return Err(
@@ -131,6 +144,16 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
         write_text_output(None, &out)?;
         return Ok(ExitCode::SUCCESS);
     }
+
+    if apply && !newer && !force {
+        write_text_output(None, &format_up_to_date(current, &info, json_mode)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let apply_target = if apply {
+        Some(replaceable_executable()?)
+    } else {
+        None
+    };
 
     let asset = selected.ok_or_else(|| {
         format!(
@@ -170,17 +193,21 @@ pub fn run_update(args: &[String]) -> Result<ExitCode, String> {
         .next()
         .unwrap_or("mskey-update.bin");
     let pkg_path = dest_dir.join(file_name);
-    download_asset_url(&asset.download_url, &pkg_path, allow_file)?;
+    let partial = StagedFile::beside(&pkg_path, "part");
+    download_asset_url(&asset.download_url, partial.path(), allow_file)?;
 
-    let actual_sha = sha256_file(&pkg_path)
+    let actual_sha = sha256_file(partial.path())
         .map_err(|e| format!("failed to compute SHA-256: {e}"))?;
     if !verify_sha256_match(&sums, &asset.name, &actual_sha) {
-        let _ = fs::remove_file(&pkg_path);
         return Err(format!("SHA-256 verification failed for {}", asset.name));
     }
+    partial
+        .persist(&pkg_path)
+        .map_err(|e| format!("failed to save '{}': {e}", pkg_path.display()))?;
 
-    if apply {
-        let exe_path = install_cli_archive(&pkg_path, &dest_dir)?;
+    if let Some(exe_path) = apply_target {
+        let wanted = (!force).then_some(info.version.as_str());
+        install_cli_archive(&pkg_path, &dest_dir, &exe_path, wanted)?;
         drop(work_dir);
         if json_mode {
             let payload = serde_json::json!({
@@ -393,7 +420,81 @@ fn archive_root_binary(unpack_dir: &Path, bin_name: &str) -> Result<PathBuf, Str
     }
 }
 
-fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, String> {
+fn powershell_quote(raw: &str) -> String {
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('\'');
+    for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201B}') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn check_new_binary(path: &Path, wanted: Option<&str>) -> Result<(), String> {
+    let reported = output_within(Command::new(path).arg("--version"), VERSION_CHECK_LIMIT)?;
+    check_reported_version(&reported, wanted)
+}
+
+fn output_within(command: &mut Command, limit: Duration) -> Result<String, String> {
+    let does_not_run = |e: io::Error| format!("the downloaded CLI does not run on this computer: {e}");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(does_not_run)?;
+    let Some(status) = wait_within(&mut child, limit).map_err(does_not_run)? else {
+        return Err("the downloaded CLI did not answer --version in time".to_string());
+    };
+    if !status.success() {
+        return Err(format!(
+            "the downloaded CLI does not run on this computer ({status})"
+        ));
+    }
+    let mut reported = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout.read_to_end(&mut reported).map_err(does_not_run)?;
+    }
+    Ok(String::from_utf8_lossy(&reported).into_owned())
+}
+
+fn wait_within(child: &mut Child, limit: Duration) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn check_reported_version(reported: &str, wanted: Option<&str>) -> Result<(), String> {
+    let version = reported
+        .trim()
+        .strip_prefix("mskey ")
+        .ok_or("the downloaded file is not the mskey CLI")?;
+    match wanted.map(|wanted| wanted.trim_start_matches(['v', 'V'])) {
+        Some(wanted) if wanted != version => Err(format!(
+            "the downloaded CLI reports version {version} instead of {wanted}; use --force to install it anyway"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn install_cli_archive(
+    pkg_path: &Path,
+    work_dir: &Path,
+    exe: &Path,
+    wanted: Option<&str>,
+) -> Result<(), String> {
     let unpack_dir = work_dir.join("unpacked");
     fs::create_dir(&unpack_dir)
         .map_err(|e| format!("failed to create unpack directory: {e}"))?;
@@ -401,9 +502,9 @@ fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, Stri
     let lower = pkg_path.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".zip") && cfg!(windows) {
         let ps = format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            pkg_path.to_string_lossy().replace('\'', "''"),
-            unpack_dir.to_string_lossy().replace('\'', "''"),
+            "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+            powershell_quote(&pkg_path.to_string_lossy()),
+            powershell_quote(&unpack_dir.to_string_lossy()),
         );
         let out = Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", &ps])
@@ -430,34 +531,28 @@ fn install_cli_archive(pkg_path: &Path, work_dir: &Path) -> Result<PathBuf, Stri
 
     let bin_name = if cfg!(windows) { "mskey.exe" } else { "mskey" };
     let new_bin = archive_root_binary(&unpack_dir, bin_name)?;
-    let cur_exe = env::current_exe()
-        .map_err(|e| format!("failed to locate current executable: {e}"))?;
+    replace_executable(&new_bin, exe, |staged| check_new_binary(staged, wanted))
+}
 
-    if cfg!(windows) {
-        let old_exe = cur_exe.with_extension("exe.old");
-        let _ = fs::remove_file(&old_exe);
-        fs::rename(&cur_exe, &old_exe)
-            .map_err(|e| format!("failed to stage existing executable: {e}"))?;
-        if let Err(e) = fs::copy(&new_bin, &cur_exe) {
-            let _ = fs::rename(&old_exe, &cur_exe);
-            return Err(format!("failed to install updated executable: {e}"));
-        }
-        let _ = fs::remove_file(&old_exe);
-    } else {
-        let tmp_new = cur_exe.with_extension("new");
-        fs::copy(&new_bin, &tmp_new)
-            .map_err(|e| format!("failed to copy new executable: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_new, fs::Permissions::from_mode(0o755));
-        }
-        if let Err(e) = fs::rename(&tmp_new, &cur_exe) {
-            let _ = fs::remove_file(&tmp_new);
-            return Err(format!("failed to replace executable: {e}"));
-        }
+fn format_up_to_date(
+    current: &str,
+    info: &ReleaseInfo,
+    json_mode: bool,
+) -> Result<String, String> {
+    if json_mode {
+        let payload = serde_json::json!({
+            "status": "up_to_date",
+            "current_version": current,
+            "latest_version": info.version,
+        });
+        let pretty = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize JSON: {e}"))?;
+        return Ok(format!("{pretty}\n"));
     }
-    Ok(cur_exe)
+    Ok(format!(
+        "mskey {current} is already up to date (latest release: {}); use --force to install that release anyway\n",
+        info.version
+    ))
 }
 
 fn format_check_output(
@@ -541,6 +636,50 @@ mod tests {
         fs::write(path.join("package.bin"), "bytes").expect("write into private dir");
         drop(created);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_new_binary_must_report_the_release_version() {
+        assert_eq!(check_reported_version("mskey 9.9.9\r\n", Some("9.9.9")), Ok(()));
+        assert_eq!(check_reported_version("mskey 9.9.9\n", Some("v9.9.9")), Ok(()));
+        assert!(check_reported_version("mskey 9.9.8\n", Some("9.9.9")).is_err());
+        assert_eq!(check_reported_version("mskey 9.9.8\n", None), Ok(()));
+        assert!(check_reported_version("curl 8.0\n", None).is_err());
+    }
+
+    #[test]
+    fn a_new_binary_that_never_exits_is_stopped() {
+        let mut hanging = if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "60", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            command
+        };
+        let started = Instant::now();
+        let refused = output_within(&mut hanging, Duration::from_millis(200));
+        assert!(refused.is_err_and(|err| err.contains("did not answer --version")));
+        assert!(started.elapsed() < Duration::from_secs(30));
+
+        let mut answering = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "echo mskey 9.9.9"]);
+            command
+        } else {
+            let mut command = Command::new("echo");
+            command.arg("mskey 9.9.9");
+            command
+        };
+        let reported = output_within(&mut answering, VERSION_CHECK_LIMIT).expect("run echo");
+        assert_eq!(check_reported_version(&reported, Some("9.9.9")), Ok(()));
+    }
+
+    #[test]
+    fn powershell_paths_escape_every_single_quote_form() {
+        assert_eq!(powershell_quote("C:\\a b"), "'C:\\a b'");
+        assert_eq!(powershell_quote("O'Neil\u{2019}s"), "'O''Neil\u{2019}\u{2019}s'");
     }
 
     #[test]

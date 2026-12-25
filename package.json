@@ -1,6 +1,6 @@
 {
   "name": "@minhspark/ms-key",
-  "version": "0.2.24",
+  "version": "0.3.0",
   "description": "Install MS Key, a lightweight Vietnamese input method (Telex, VNI, VIQR) for Windows, Linux and macOS",
   "type": "module",
   "bin": {
@@ -15,7 +15,7 @@
     "THIRD-PARTY-NOTICES.md"
   ],
   "scripts": {
-    "test": "node --test npm/*.test.mjs"
+    "test": "node --test npm/*.test.mjs scripts/*.test.mjs"
   },
   "engines": {
     "node": ">=18.17"

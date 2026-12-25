@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_BASE_URL, REPO, download, fetchVerifiedAsset, parseChecksums, sha256, targetKey } from './release.mjs';
+import { parseArgs } from 'node:util';
+import { DEFAULT_BASE_URL, REPO, download, fetchVerifiedAsset, manualInstallMessage, parseChecksums, sha256, targetKey } from './release.mjs';
 import { withProgress } from './progress.mjs';
 
 const HELP = `MS Key installer
@@ -14,6 +15,11 @@ Usage:
   npx @minhspark/ms-key --download <folder>
                                    Only download and verify the installer into <folder>
   npx @minhspark/ms-key --version  Print this package version
+
+Options:
+  --download <folder>, --download=<folder>
+  -V, --version
+  -h, --help
 
 Releases: https://github.com/${REPO}/releases
 `;
@@ -27,10 +33,38 @@ function hasCommand(command) {
   return spawnSync('sh', ['-c', `command -v ${command}`], { stdio: 'ignore' }).status === 0;
 }
 
-function run(command, args) {
-  const result = spawnSync(command, args, { stdio: 'inherit' });
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { stdio: 'inherit', ...options });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${command} exited with ${result.status}`);
+}
+
+export function parseCliArgs(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      download: { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean', short: 'V' },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  if (values.download === '') throw new Error('--download needs a folder');
+  return values;
+}
+
+export function debInstallCommand(file, uid = process.getuid?.()) {
+  const install = ['apt-get', 'install', '-y', file];
+  return uid === 0 ? install : ['sudo', ...install];
+}
+
+export function removeTempDir(dir, remove = rmSync, warn = console.warn) {
+  try {
+    remove(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (error) {
+    warn(`MS Key: could not remove the temporary folder ${dir} (${error.message})`);
+  }
 }
 
 async function installMac(baseUrl) {
@@ -44,14 +78,15 @@ async function installMac(baseUrl) {
   try {
     const file = path.join(dir, 'install-macos.sh');
     writeFileSync(file, script, { mode: 0o755 });
-    const result = spawnSync('bash', [file], { stdio: 'inherit', env: { ...process.env, MSKEY_BASE_URL: baseUrl } });
-    if (result.status !== 0) throw new Error('install-macos.sh failed');
+    run('bash', [file], { env: { ...process.env, MSKEY_BASE_URL: baseUrl } });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 }
 
 async function installOther(key, baseUrl) {
+  const manual = manualInstallMessage(key);
+  if (manual) throw new Error(manual);
   const asset = await withProgress('Downloading installer', (onProgress) => fetchVerifiedAsset(key, { baseUrl, onProgress }));
   const dir = mkdtempSync(path.join(tmpdir(), 'mskey-'));
   const file = path.join(dir, asset.name);
@@ -61,7 +96,8 @@ async function installOther(key, baseUrl) {
     if (key === 'win32-x64') {
       run(file, []);
     } else if (key.endsWith('-deb')) {
-      run('sudo', ['apt-get', 'install', '-y', file]);
+      const [command, ...args] = debInstallCommand(file);
+      run(command, args);
       console.log("Run 'ibus restart', then add 'MS Key (Tiếng Việt)' in Settings > Keyboard > Input Sources.");
     } else {
       run('tar', ['-xzf', file, '-C', dir]);
@@ -69,12 +105,12 @@ async function installOther(key, baseUrl) {
       run('bash', [path.join(dir, folder, 'install.sh')]);
     }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 }
 
 async function downloadOnly(key, folder, baseUrl) {
-  const asset = await withProgress('Downloading installer', (onProgress) => fetchVerifiedAsset(key, { baseUrl, onProgress }));
+  const asset = await withProgress('Downloading installer', (onProgress) => fetchVerifiedAsset(key, { baseUrl, onProgress, downloadOnly: true }));
   mkdirSync(folder, { recursive: true });
   const file = path.resolve(folder, asset.name);
   writeFileSync(file, asset.data);
@@ -82,23 +118,26 @@ async function downloadOnly(key, folder, baseUrl) {
 }
 
 async function main(argv) {
-  if (argv.includes('-h') || argv.includes('--help')) return void process.stdout.write(HELP);
-  if (argv.includes('--version')) return void console.log(packageVersion());
+  const options = parseCliArgs(argv);
+  if (options.help) return void process.stdout.write(HELP);
+  if (options.version) return void console.log(packageVersion());
   const baseUrl = process.env.MSKEY_BASE_URL || DEFAULT_BASE_URL;
   const isLinux = process.platform === 'linux';
   const key = targetKey(process.platform, process.arch, isLinux && hasCommand('dpkg') && hasCommand('apt-get'));
   if (!key) throw new Error(`MS Key has no build for ${process.platform}/${process.arch}`);
-  const index = argv.indexOf('--download');
-  if (index !== -1) {
-    const folder = argv[index + 1];
-    if (!folder) throw new Error('--download needs a folder');
-    return downloadOnly(key, folder, baseUrl);
-  }
+  if (options.download) return downloadOnly(key, options.download, baseUrl);
   if (key.startsWith('darwin')) return installMac(baseUrl);
   return installOther(key, baseUrl);
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error(`MS Key: ${error.message}`);
-  process.exit(1);
-});
+function isEntryPoint() {
+  const entry = process.argv[1];
+  return Boolean(entry) && realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+}
+
+if (isEntryPoint()) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(`MS Key: ${error.message}`);
+    process.exit(1);
+  });
+}

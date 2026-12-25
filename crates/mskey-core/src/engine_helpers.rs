@@ -1,9 +1,28 @@
-use crate::config::{Charset, Config, InputMethod};
+use crate::config::{Charset, Config, InputMethod, MacroEntry};
 use crate::converter::encode_char_for_charset;
 use crate::dict;
 use crate::engine_quick::{MacroExpansion, expand_macro_variables_with_context};
-use crate::syllable::{is_valid_complete_syllable, parse_syllable};
-use crate::tables::{BaseVowel, Tone, decode_vowel, strip_vowel_diacritic};
+use crate::syllable::{is_checked_coda, is_valid_complete_syllable, parse_syllable};
+use crate::tables::{BaseVowel, Tone, VowelFamily, decode_vowel, strip_vowel_diacritic};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RevertState {
+    pub(crate) keep_spelling: bool,
+    pub(crate) circumflex: Option<VowelFamily>,
+    pub(crate) tone_removed: bool,
+}
+
+pub(crate) fn find_macro<'a>(
+    config: &'a Config,
+    display_str: &'a str,
+    raw_str: &'a str,
+) -> Option<(&'a MacroEntry, &'a str)> {
+    let find = |typed: &'a str| {
+        MacroEntry::find_typed(&config.macros, typed, |m| m.enabled)
+            .map(|i| (&config.macros[i], typed))
+    };
+    find(display_str).or_else(|| find(raw_str))
+}
 
 pub(crate) fn match_macro(
     config: &Config,
@@ -12,26 +31,16 @@ pub(crate) fn match_macro(
     clock_offset_secs: i64,
     clipboard: Option<&str>,
 ) -> Option<MacroExpansion> {
-    let (entry, word) = if let Some(e) = config
-        .macros
-        .iter()
-        .find(|m| m.enabled && m.shortcut.eq_ignore_ascii_case(display_str))
-    {
-        (e, display_str)
-    } else if raw_str != display_str {
-        let e = config
-            .macros
-            .iter()
-            .find(|m| m.enabled && m.shortcut.eq_ignore_ascii_case(raw_str))?;
-        (e, raw_str)
-    } else {
-        return None;
-    };
+    let (entry, word) = find_macro(config, display_str, raw_str)?;
     let expanded =
         expand_macro_variables_with_context(&entry.expansion, clock_offset_secs, clipboard);
+    if word == entry.shortcut {
+        return Some(expanded);
+    }
     let mut chars = word.chars();
+    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
     let all_upper = word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-    if all_upper && word.chars().any(|c| c.is_alphabetic()) {
+    if all_upper && letters >= 2 {
         if let Some(pos) = expanded.cursor_char_idx {
             let before: String = expanded.text.chars().take(pos).collect();
             let after: String = expanded.text.chars().skip(pos).collect();
@@ -72,8 +81,7 @@ pub(crate) fn should_auto_restore(
     display: &[char],
     display_str: &str,
     raw_str: &str,
-    keep_reverted_spelling: bool,
-    reverted_circumflex: Option<crate::tables::VowelFamily>,
+    revert: RevertState,
     delimiter: char,
 ) -> bool {
     if display_str == raw_str {
@@ -88,10 +96,13 @@ pub(crate) fn should_auto_restore(
     if dict::is_user_word(raw_str, &config.user_dict_words) {
         return true;
     }
-    if keep_reverted_spelling && !dict::is_english_word(raw_str) {
+    if revert.keep_spelling && !dict::is_english_word(raw_str) {
         return false;
     }
-    if let Some(fam) = reverted_circumflex
+    if is_composed_word_with_digit_suffix(config, display, raw_str) {
+        return false;
+    }
+    if let Some(fam) = revert.circumflex
         && !dict::is_english_word(raw_str)
         && has_reverted_circumflex_pair(display, fam)
     {
@@ -118,10 +129,54 @@ pub(crate) fn should_auto_restore(
     if matches!(parsed.onset.as_str(), "f" | "j" | "w" | "z") {
         return true;
     }
-    if !is_valid_complete_syllable(&parsed, config.allow_fjwz) {
+    if !is_valid_complete_syllable(&parsed, config.allow_fjwz)
+        && !(revert.tone_removed && is_toneless_checked_syllable(&parsed, config.allow_fjwz))
+    {
         return true;
     }
     dict::is_english_word(raw_str) && !dict::is_keep_word(raw_str)
+}
+
+pub(crate) fn is_composed_vietnamese_word(config: &Config, display: &[char], raw_str: &str) -> bool {
+    let display_str: String = display.iter().collect();
+    display_str != raw_str
+        && has_vietnamese_diacritics(display)
+        && !dict::is_english_word(raw_str)
+        && (dict::is_vietnamese_word_with_custom(
+            &display_str,
+            config.allow_fjwz,
+            &config.user_dict_words,
+        ) || crate::transform::is_consonant_abbreviation(display))
+}
+
+fn is_composed_word_with_digit_suffix(config: &Config, display: &[char], raw_str: &str) -> bool {
+    let digits = display.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || digits == display.len() {
+        return false;
+    }
+    let (stem, suffix) = display.split_at(display.len() - digits);
+    if suffix
+        .iter()
+        .any(|&digit| crate::transform::classify_key(digit, config) != crate::transform::KeyRole::Normal)
+    {
+        return false;
+    }
+    let suffix: String = suffix.iter().collect();
+    raw_str
+        .strip_suffix(suffix.as_str())
+        .is_some_and(|raw_stem| {
+            raw_stem.chars().any(|c| c.is_ascii_alphabetic())
+                && is_composed_vietnamese_word(config, stem, raw_stem)
+        })
+}
+
+fn is_toneless_checked_syllable(parsed: &crate::syllable::ParsedSyllable, allow_fjwz: bool) -> bool {
+    if parsed.active_tone != Tone::None || !is_checked_coda(&parsed.coda) {
+        return false;
+    }
+    let mut toned = parsed.clone();
+    toned.active_tone = Tone::Acute;
+    is_valid_complete_syllable(&toned, allow_fjwz)
 }
 
 fn is_english_contraction_stem(raw_str: &str) -> bool {
@@ -147,11 +202,11 @@ fn is_english_contraction_stem(raw_str: &str) -> bool {
     )
 }
 
-fn has_reverted_circumflex_pair(display: &[char], fam: crate::tables::VowelFamily) -> bool {
+fn has_reverted_circumflex_pair(display: &[char], fam: VowelFamily) -> bool {
     let target = match fam {
-        crate::tables::VowelFamily::A => 'a',
-        crate::tables::VowelFamily::E => 'e',
-        crate::tables::VowelFamily::O => 'o',
+        VowelFamily::A => 'a',
+        VowelFamily::E => 'e',
+        VowelFamily::O => 'o',
         _ => return false,
     };
     display

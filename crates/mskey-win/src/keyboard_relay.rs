@@ -7,12 +7,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::PCWSTR;
 
+#[cfg(not(test))]
 const DESK_CLASSES: [PCWSTR; 4] = [
     windows_sys::w!("DeskflowDesk"),
     windows_sys::w!("SynergyDesk"),
     windows_sys::w!("BarrierDesk"),
     windows_sys::w!("InputLeapDesk"),
 ];
+
+#[cfg(test)]
+const DESK_CLASSES: [PCWSTR; 1] = [windows_sys::w!("MSKeyTestDesk")];
 
 pub fn keyboard_controls_another_computer() -> bool {
     DESK_CLASSES.into_iter().any(|class| {

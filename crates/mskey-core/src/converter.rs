@@ -298,22 +298,39 @@ pub fn apply_case_transform(input: &str, mode: CaseTransform) -> String {
 fn to_sentence_case(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cap_next = true;
+    let mut after_terminator = false;
     for ch in input.chars() {
         if cap_next && ch.is_alphabetic() {
-            for u in ch.to_uppercase() {
-                out.push(u);
-            }
+            out.extend(ch.to_uppercase());
             cap_next = false;
-        } else {
-            for l in ch.to_lowercase() {
-                out.push(l);
-            }
-            if matches!(ch, '.' | '!' | '?' | '\n') {
+            after_terminator = false;
+            continue;
+        }
+        out.extend(ch.to_lowercase());
+        match ch {
+            '\n' => {
                 cap_next = true;
+                after_terminator = false;
+            }
+            '.' | '!' | '?' => after_terminator = true,
+            _ if ch.is_whitespace() => {
+                cap_next |= after_terminator;
+                after_terminator = false;
+            }
+            _ if is_closing_punctuation(ch) => {}
+            _ => {
+                after_terminator = false;
+                if ch.is_numeric() {
+                    cap_next = false;
+                }
             }
         }
     }
     out
+}
+
+fn is_closing_punctuation(ch: char) -> bool {
+    matches!(ch, '"' | '\'' | ')' | ']' | '}' | '\u{2019}' | '\u{201D}' | '\u{00BB}')
 }
 
 fn to_title_case(input: &str) -> String {
@@ -333,6 +350,12 @@ fn to_title_case(input: &str) -> String {
                     out.push(l);
                 }
             }
+            prev_alpha = true;
+        } else if matches!(ch, '\u{0300}'..='\u{036F}') {
+            out.push(ch);
+        } else if ch.is_numeric() {
+            out.push(ch);
+            cap_next = false;
             prev_alpha = true;
         } else {
             out.push(ch);

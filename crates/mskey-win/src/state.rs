@@ -3,7 +3,7 @@ use std::sync::{Mutex, OnceLock};
 
 use mskey_core::{Config, Engine};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_CAPITAL};
 
 pub const WM_APP_TRAY: u32 = 0x8001;
 pub const WM_APP_SYNC_UI: u32 = 0x8002;
@@ -16,6 +16,15 @@ pub const WM_APP_UPDATE_CARET_OSD: u32 = 0x8008;
 pub const WM_APP_UPDATE_RESULT: u32 = 0x8009;
 pub const WM_APP_SAVE_CONFIG: u32 = 0x800A;
 pub const WM_APP_CONVERT_CLIPBOARD: u32 = 0x800B;
+pub const WM_APP_CONFIG_RELOADED: u32 = 0x800E;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AltTap {
+    #[default]
+    Up,
+    Alone,
+    Used,
+}
 
 pub struct AppState {
     pub engine: Engine,
@@ -46,9 +55,66 @@ pub struct AppState {
     pub external_caps_down: bool,
     pub hotkey_down: Option<(u16, std::time::Instant)>,
     pub keyboard_relayed: bool,
+    pub alt_tap: AltTap,
+}
+
+pub fn key_is_down(vk: u16) -> bool {
+    #[cfg(test)]
+    if let Some(held) = test_keys::is_held(vk) {
+        return held;
+    }
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+pub fn os_caps_lock_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = test_keys::caps_lock() {
+        return on;
+    }
+    unsafe { GetKeyState(VK_CAPITAL as i32) & 1 != 0 }
+}
+
+#[cfg(test)]
+pub mod test_keys {
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::Ordering;
+
+    thread_local! {
+        static HELD: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+        static CAPS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn simulated() -> bool {
+        crate::hook::e2e_gate::TAG.load(Ordering::Relaxed) == 0
+    }
+
+    pub fn is_held(vk: u16) -> Option<bool> {
+        simulated().then(|| HELD.with_borrow(|held| held.contains(&vk)))
+    }
+
+    pub fn caps_lock() -> Option<bool> {
+        simulated().then(|| CAPS.get())
+    }
+
+    pub fn hold(keys: &[u16]) {
+        HELD.set(keys.to_vec());
+    }
+
+    pub fn set_caps_lock(on: bool) {
+        CAPS.set(on);
+    }
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
+
+#[cfg(test)]
+pub fn lock_test_state(config: Config) -> std::sync::MutexGuard<'static, ()> {
+    static USER: Mutex<()> = Mutex::new(());
+    let user = USER.lock().unwrap_or_else(|e| e.into_inner());
+    init_state(config.clone());
+    with_state(|st| *st = AppState::new(config));
+    user
+}
 
 pub fn init_state(config: Config) {
     let mut state = AppState::new(config);
@@ -86,7 +152,6 @@ fn is_shell_or_own_window(class_name: &str, process: &str) -> bool {
 impl AppState {
     pub fn new(config: Config) -> Self {
         let engine = Engine::new(config);
-        let caps_init = (unsafe { GetKeyState(VK_CAPITAL as i32) } & 1) != 0;
         AppState {
             engine,
             main_hwnd: 0,
@@ -110,12 +175,13 @@ impl AppState {
             r_alt_down: false,
             l_win_down: false,
             r_win_down: false,
-            caps_lock_on: caps_init,
+            caps_lock_on: os_caps_lock_on(),
             caps_key_down: false,
             hold_key_swallowed: false,
             external_caps_down: false,
             hotkey_down: None,
             keyboard_relayed: false,
+            alt_tap: AltTap::Up,
         }
     }
 }
@@ -182,6 +248,30 @@ impl AppState {
         self.external_caps_down = is_down;
     }
 
+    pub fn sync_caps_lock(&mut self) {
+        self.caps_lock_on = os_caps_lock_on();
+        self.caps_key_down &= key_is_down(VK_CAPITAL);
+        self.external_caps_down &= key_is_down(VK_CAPITAL);
+    }
+
+    pub fn forget_unseen_keys(&mut self, caps_settled: bool) -> bool {
+        self.ctrl_shift = Default::default();
+        self.hotkey_down = None;
+        self.alt_tap = AltTap::Up;
+        if caps_settled {
+            self.sync_caps_lock();
+        }
+        self.engine.reset_all();
+        self.cancel_hold_english()
+    }
+
+    pub fn cancel_hold_english(&mut self) -> bool {
+        let was_active = self.engine.is_temporary_english();
+        self.engine.set_temporary_english(false);
+        self.hold_key_swallowed = false;
+        was_active
+    }
+
     pub fn effective_vietnamese(&self) -> bool {
         self.engine.is_vietnamese_active()
     }
@@ -191,6 +281,23 @@ impl AppState {
         self.engine.set_vietnamese_enabled(enabled);
     }
 
+    pub fn swap_config(&mut self, expected: &Config, next: &Config) -> bool {
+        let current = self.engine.config();
+        if current != expected {
+            return false;
+        }
+        let types_differently = current.vietnamese_enabled != next.vietnamese_enabled
+            || current.input_method != next.input_method
+            || current.charset != next.charset
+            || current.custom_keymap != next.custom_keymap;
+        self.engine.update_config(next.clone());
+        if types_differently {
+            self.ctrl_shift = Default::default();
+            self.engine.reset_all();
+        }
+        true
+    }
+
     pub fn update_keyboard_relayed(&mut self, relayed: bool) -> bool {
         if relayed == self.keyboard_relayed {
             return false;
@@ -198,8 +305,8 @@ impl AppState {
         self.keyboard_relayed = relayed;
         self.ctrl_shift = Default::default();
         self.hotkey_down = None;
-        self.hold_key_swallowed = false;
-        self.engine.set_temporary_english(false);
+        self.alt_tap = AltTap::Up;
+        self.cancel_hold_english();
         self.engine.reset_all();
         true
     }
@@ -213,6 +320,7 @@ impl AppState {
     ) {
         if hwnd != self.fg_hwnd {
             self.ctrl_shift = Default::default();
+            self.alt_tap = AltTap::Up;
         }
         if is_shell_or_own_window(&class_name, &process) {
             self.fg_hwnd = hwnd;
@@ -273,6 +381,74 @@ mod tests {
         st.note_external_capslock(true);
         st.note_external_capslock(false);
         assert_eq!(st.caps_lock_on, before);
+    }
+
+    #[test]
+    fn capslock_changed_out_of_sight_is_read_back_from_windows() {
+        let mut st = AppState::new(Config::default());
+        assert!(!st.caps_lock_on);
+        st.caps_key_down = true;
+        test_keys::set_caps_lock(true);
+        st.sync_caps_lock();
+        assert!(st.caps_lock_on);
+        assert!(!st.caps_key_down);
+        test_keys::set_caps_lock(false);
+        st.sync_caps_lock();
+        assert!(!st.caps_lock_on);
+    }
+
+    #[test]
+    fn keys_missed_by_a_dead_hook_leave_no_stale_case_or_word() {
+        let mut st = AppState::new(Config::default());
+        st.engine.process_key('t');
+        st.engine.set_temporary_english(true);
+        st.alt_tap = AltTap::Alone;
+        test_keys::set_caps_lock(true);
+        assert!(st.forget_unseen_keys(false));
+        assert!(!st.caps_lock_on);
+        assert_eq!(st.engine.current_word(), "");
+        assert_eq!(st.alt_tap, AltTap::Up);
+        assert!(!st.forget_unseen_keys(true));
+        assert!(st.caps_lock_on);
+        test_keys::set_caps_lock(false);
+    }
+
+    #[test]
+    fn a_reloaded_config_never_replaces_a_newer_change() {
+        let mut st = AppState::new(Config::default());
+        let seen = st.engine.config().clone();
+        let next = Config { beep_on_switch: !seen.beep_on_switch, ..seen.clone() };
+        st.set_user_vietnamese(!seen.vietnamese_enabled);
+        assert!(!st.swap_config(&seen, &next));
+        assert_eq!(st.engine.config().beep_on_switch, seen.beep_on_switch);
+
+        let seen = st.engine.config().clone();
+        assert!(st.swap_config(&seen, &next));
+        assert_eq!(*st.engine.config(), next);
+    }
+
+    #[test]
+    fn a_reloaded_config_drops_the_word_only_when_typing_changes() {
+        let mut st = AppState::new(Config::default());
+        let seen = st.engine.config().clone();
+        st.engine.process_key('t');
+        let louder = Config { beep_on_switch: !seen.beep_on_switch, ..seen.clone() };
+        assert!(st.swap_config(&seen, &louder));
+        assert_eq!(st.engine.current_word(), "t");
+        let vni = Config { input_method: mskey_core::InputMethod::Vni, ..louder.clone() };
+        assert!(st.swap_config(&louder, &vni));
+        assert_eq!(st.engine.current_word(), "");
+    }
+
+    #[test]
+    fn cancelling_hold_english_reports_whether_it_was_active() {
+        let mut st = AppState::new(Config::default());
+        assert!(!st.cancel_hold_english());
+        st.engine.set_temporary_english(true);
+        st.hold_key_swallowed = true;
+        assert!(st.cancel_hold_english());
+        assert!(!st.engine.is_temporary_english());
+        assert!(!st.hold_key_swallowed);
     }
 
     #[test]

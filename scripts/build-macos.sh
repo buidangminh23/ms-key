@@ -9,6 +9,13 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${ROOT_DIR}/Cargo.toml" | head -
 cd "${ROOT_DIR}"
 cargo build --release -p mskey-ffi
 
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+case "${TARGET_DIR}" in
+    /*) ;;
+    *) TARGET_DIR="${ROOT_DIR}/${TARGET_DIR}" ;;
+esac
+export MSKEY_FFI_LIB_DIR="${TARGET_DIR}/release"
+
 cd "${ROOT_DIR}/macos/MSKeyMac"
 swift build -c release
 

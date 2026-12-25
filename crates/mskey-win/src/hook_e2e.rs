@@ -213,8 +213,8 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
     let traced = std::env::var_os("MSKEY_E2E_TRACE").is_some();
     let _trace_guard = crate::trace_win::test_guard();
     mskey_core::trace::set_enabled(traced);
-    let _hooks = install_hooks();
     e2e_gate::TAG.store(TAG, Ordering::Release);
+    let hooks = install_hooks();
 
     let phrases = [
         "khoong cos gif",
@@ -263,8 +263,8 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
         }
     }
 
+    drop(hooks);
     e2e_gate::TAG.store(0, Ordering::Release);
-    drop(_hooks);
     unsafe {
         if keyboard_stays_on_this_desktop(edit as usize) {
             SetForegroundWindow(previous_fg);

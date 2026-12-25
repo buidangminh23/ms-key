@@ -1,5 +1,7 @@
 use crate::syllable_rimes::{CODAS_QU_Y, RIMES, RimeRule};
-use crate::tables::{BaseVowel, Tone, VowelFamily, base_family, decode_vowel, strip_vowel_diacritic};
+use crate::tables::{
+    BaseVowel, Tone, VowelFamily, base_family, decode_vowel, encode_vowel, strip_vowel_diacritic,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSyllable {
@@ -20,7 +22,10 @@ pub fn parse_syllable(chars: &[char], allow_fjwz: bool) -> Option<ParsedSyllable
         return None;
     }
     let onset_len = detect_onset_len(&lowered, allow_fjwz)?;
-    let onset: String = lowered[..onset_len].iter().collect();
+    let onset: String = lowered[..onset_len]
+        .iter()
+        .map(|&c| decode_vowel(c).map_or(c, |(base, _, _)| encode_vowel(base, Tone::None, false)))
+        .collect();
 
     let mut vowels = Vec::new();
     let mut idx = onset_len;
@@ -41,10 +46,14 @@ pub fn parse_syllable(chars: &[char], allow_fjwz: bool) -> Option<ParsedSyllable
         }
     }
     let coda: String = lowered[idx..].iter().collect();
+    let onset_tone = chars[..onset_len]
+        .iter()
+        .find_map(|&c| decode_vowel(c).map(|(_, t, _)| t).filter(|t| *t != Tone::None));
     let active_tone = vowels
         .iter()
         .find(|(_, t, _)| *t != Tone::None)
         .map(|(_, t, _)| *t)
+        .or(onset_tone)
         .unwrap_or(Tone::None);
 
     Some(ParsedSyllable {
@@ -82,12 +91,16 @@ fn detect_onset_len(lowered: &[char], allow_fjwz: bool) -> Option<usize> {
         ) {
             return Some(2);
         }
-        if pair == ['q', 'u'] {
+        let next_is_vowel = lowered.get(2).is_some_and(|c| decode_vowel(*c).is_some());
+        if lowered[0] == 'q'
+            && decode_vowel(lowered[1])
+                .is_some_and(|(b, t, _)| b == BaseVowel::U && (t == Tone::None || next_is_vowel))
+        {
             return Some(2);
         }
         if lowered[0] == 'g'
             && decode_vowel(lowered[1]).is_some_and(|(b, _, _)| b == BaseVowel::I)
-            && lowered.get(2).is_some_and(|c| decode_vowel(*c).is_some())
+            && next_is_vowel
         {
             return Some(2);
         }
@@ -271,6 +284,7 @@ fn onset_compatible(syllable: &ParsedSyllable, allow_fjwz: bool) -> bool {
         "gh" => matches!(first_fam, VowelFamily::E | VowelFamily::I),
         "ng" => matches!(first_fam, VowelFamily::A | VowelFamily::O | VowelFamily::U),
         "ngh" => matches!(first_fam, VowelFamily::E | VowelFamily::I),
+        "q" => first_base == BaseVowel::U,
         "qu" => !matches!(first_base, BaseVowel::U | BaseVowel::UHorn),
         "gi" => !matches!(first_fam, VowelFamily::I | VowelFamily::Y),
         _ => true,

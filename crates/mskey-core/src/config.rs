@@ -55,12 +55,98 @@ pub struct HotkeyCombo {
 
 impl Default for HotkeyCombo {
     fn default() -> Self {
-        Self {
-            ctrl: true,
-            alt: false,
-            shift: true,
-            win_cmd: false,
-            key_code: 0x75,
+        Self::DEFAULT_CLIPBOARD_CONVERT
+    }
+}
+
+impl HotkeyCombo {
+    pub const DEFAULT_CUSTOM_SWITCH: Self = Self {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        win_cmd: false,
+        key_code: 0x56,
+    };
+
+    pub const DEFAULT_CLIPBOARD_CONVERT: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: true,
+        win_cmd: false,
+        key_code: 0x75,
+    };
+
+    pub const DEFAULT_CONVERT_SELECTION: Self = Self {
+        key_code: 0x76,
+        ..Self::DEFAULT_CLIPBOARD_CONVERT
+    };
+
+    pub const DEFAULT_UNDO_LAST_WORD: Self = Self {
+        key_code: 0x5A,
+        ..Self::DEFAULT_CLIPBOARD_CONVERT
+    };
+
+    pub const ALT_Z: Self = Self {
+        ctrl: false,
+        alt: true,
+        shift: false,
+        win_cmd: false,
+        key_code: 0x5A,
+    };
+
+    pub const CTRL_SPACE: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        win_cmd: false,
+        key_code: 0x20,
+    };
+
+    const UNSET: Self = Self {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        win_cmd: false,
+        key_code: 0,
+    };
+
+    fn blocks_a_typing_key(self) -> bool {
+        let is_function_key = (0x70..=0x87).contains(&self.key_code);
+        self.key_code != 0 && !(self.ctrl || self.alt || self.win_cmd || is_function_key)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyAction {
+    SwitchLanguage,
+    ClipboardConvert,
+    ConvertSelection,
+    UndoLastWord,
+}
+
+impl HotkeyAction {
+    pub const ALL: [Self; 4] = [
+        Self::SwitchLanguage,
+        Self::ClipboardConvert,
+        Self::ConvertSelection,
+        Self::UndoLastWord,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SwitchLanguage => "Chuyển Việt/Anh",
+            Self::ClipboardConvert => "Chuyển mã",
+            Self::ConvertSelection => "Chuyển đổi vùng chọn",
+            Self::UndoLastWord => "Hoàn tác từ vừa gõ",
+        }
+    }
+
+    fn default_combo(self) -> HotkeyCombo {
+        match self {
+            Self::SwitchLanguage => HotkeyCombo::DEFAULT_CUSTOM_SWITCH,
+            Self::ClipboardConvert => HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT,
+            Self::ConvertSelection => HotkeyCombo::DEFAULT_CONVERT_SELECTION,
+            Self::UndoLastWord => HotkeyCombo::DEFAULT_UNDO_LAST_WORD,
         }
     }
 }
@@ -126,6 +212,24 @@ pub struct MacroEntry {
     pub expansion: String,
     #[serde(default = "crate::config_store::macro_enabled_by_default")]
     pub enabled: bool,
+}
+
+impl MacroEntry {
+    pub fn key(shortcut: &str) -> String {
+        shortcut.trim().to_ascii_lowercase()
+    }
+
+    pub fn find_typed(
+        macros: &[Self],
+        typed: &str,
+        accept: impl Fn(&Self) -> bool,
+    ) -> Option<usize> {
+        let exact = macros.iter().position(|m| m.shortcut == typed && accept(m));
+        exact.or_else(|| {
+            let folded = typed.to_lowercase();
+            macros.iter().position(|m| m.shortcut.to_lowercase() == folded && accept(m))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,14 +360,8 @@ impl Default for Config {
             quick_end_consonant: false,
             esc_restore: true,
             switch_preset: SwitchPreset::CtrlShift,
-            custom_switch_hotkey: HotkeyCombo::default(),
-            clipboard_convert_hotkey: HotkeyCombo {
-                ctrl: true,
-                alt: false,
-                shift: true,
-                win_cmd: false,
-                key_code: 0x75,
-            },
+            custom_switch_hotkey: HotkeyCombo::DEFAULT_CUSTOM_SWITCH,
+            clipboard_convert_hotkey: HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT,
             beep_on_switch: false,
             show_switch_osd: false,
             paste_via_shift_insert: false,
@@ -279,20 +377,8 @@ impl Default for Config {
             macro_trigger_tab_only: false,
             hold_english_key: HoldEnglishKey::None,
             quick_capslock_switch: false,
-            undo_last_word_hotkey: HotkeyCombo {
-                ctrl: true,
-                alt: false,
-                shift: true,
-                win_cmd: false,
-                key_code: 0x5A,
-            },
-            convert_selection_hotkey: HotkeyCombo {
-                ctrl: true,
-                alt: false,
-                shift: true,
-                win_cmd: false,
-                key_code: 0x76,
-            },
+            undo_last_word_hotkey: HotkeyCombo::DEFAULT_UNDO_LAST_WORD,
+            convert_selection_hotkey: HotkeyCombo::DEFAULT_CONVERT_SELECTION,
             show_caret_osd: false,
             reedit_surrounding_word: true,
             check_updates_on_start: false,
@@ -316,7 +402,93 @@ impl Config {
             self.show_switch_osd = false;
             self.show_caret_osd = false;
         }
+        for action in HotkeyAction::ALL {
+            if !self.stored_hotkey(action).blocks_a_typing_key() {
+                continue;
+            }
+            let mut repaired = action.default_combo();
+            if self.hotkey_conflict(action, repaired).is_some() {
+                repaired = HotkeyCombo::UNSET;
+            }
+            *self.stored_hotkey_mut(action) = repaired;
+        }
+        if self.switch_preset != SwitchPreset::Custom
+            && self.custom_switch_hotkey == HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT
+            && self.clipboard_convert_hotkey == HotkeyCombo::DEFAULT_CLIPBOARD_CONVERT
+        {
+            self.custom_switch_hotkey = HotkeyCombo::DEFAULT_CUSTOM_SWITCH;
+        }
         self.config_version = self.config_version.max(CONFIG_VERSION);
+    }
+
+    fn stored_hotkey(&self, action: HotkeyAction) -> HotkeyCombo {
+        match action {
+            HotkeyAction::SwitchLanguage => self.custom_switch_hotkey,
+            HotkeyAction::ClipboardConvert => self.clipboard_convert_hotkey,
+            HotkeyAction::ConvertSelection => self.convert_selection_hotkey,
+            HotkeyAction::UndoLastWord => self.undo_last_word_hotkey,
+        }
+    }
+
+    fn stored_hotkey_mut(&mut self, action: HotkeyAction) -> &mut HotkeyCombo {
+        match action {
+            HotkeyAction::SwitchLanguage => &mut self.custom_switch_hotkey,
+            HotkeyAction::ClipboardConvert => &mut self.clipboard_convert_hotkey,
+            HotkeyAction::ConvertSelection => &mut self.convert_selection_hotkey,
+            HotkeyAction::UndoLastWord => &mut self.undo_last_word_hotkey,
+        }
+    }
+
+    pub fn hotkey_for(&self, action: HotkeyAction) -> Option<HotkeyCombo> {
+        let combo = match action {
+            HotkeyAction::SwitchLanguage => return self.switch_preset_combo(self.switch_preset),
+            _ => self.stored_hotkey(action),
+        };
+        (combo.key_code != 0).then_some(combo)
+    }
+
+    pub fn switch_preset_combo(&self, preset: SwitchPreset) -> Option<HotkeyCombo> {
+        let combo = match preset {
+            SwitchPreset::Custom => self.custom_switch_hotkey,
+            SwitchPreset::AltZ => HotkeyCombo::ALT_Z,
+            SwitchPreset::CtrlSpace => HotkeyCombo::CTRL_SPACE,
+            SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => return None,
+        };
+        (combo.key_code != 0).then_some(combo)
+    }
+
+    pub fn switch_preset_conflict(&self, preset: SwitchPreset) -> Option<HotkeyAction> {
+        let combo = self.switch_preset_combo(preset)?;
+        self.hotkey_conflict(HotkeyAction::SwitchLanguage, combo)
+    }
+
+    pub fn switch_preset_refusal(&self, preset: SwitchPreset, shown: &str) -> Option<String> {
+        let combo = self.switch_preset_combo(preset)?;
+        self.hotkey_refusal(HotkeyAction::SwitchLanguage, combo, shown)
+    }
+
+    pub fn hotkey_conflict(&self, action: HotkeyAction, combo: HotkeyCombo) -> Option<HotkeyAction> {
+        HotkeyAction::ALL
+            .into_iter()
+            .find(|other| *other != action && self.hotkey_for(*other) == Some(combo))
+    }
+
+    pub fn hotkey_refusal(
+        &self,
+        action: HotkeyAction,
+        combo: HotkeyCombo,
+        shown: &str,
+    ) -> Option<String> {
+        self.hotkey_conflict(action, combo).map(|owner| {
+            let shown = match shown.trim() {
+                "" => "này",
+                shown => shown,
+            };
+            format!(
+                "Tổ hợp {shown} đang được dùng cho “{}”. Hãy chọn tổ hợp khác.",
+                owner.label()
+            )
+        })
     }
 
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
@@ -449,6 +621,7 @@ impl Config {
     }
 
     pub fn parse_user_dict_text(content: &str) -> Vec<String> {
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         let mut words = Vec::new();
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -465,6 +638,7 @@ impl Config {
     pub fn import_evkey_tree(content: &str) -> Self {
         let mut config = Self::default();
         let mut section = "";
+        let mut macro_lines = Vec::new();
         let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -491,29 +665,40 @@ impl Config {
                         apply_evkey_setting(&mut config, k.trim(), v.trim());
                     }
                 }
-                "macro" => {
-                    if let Some((k, v)) = line.split_once(':').or_else(|| line.split_once('=')) {
-                        let shortcut = k.trim().to_string();
-                        if !shortcut.is_empty() {
-                            config.macros.push(MacroEntry {
-                                shortcut,
-                                expansion: v.replace("\\n", "\n"),
-                                enabled: true,
-                            });
-                        }
-                    }
-                }
+                "macro" => macro_lines.push(line),
                 _ => {}
             }
         }
+        let uses_colons = macro_lines.iter().any(|line| proves_colon_format(line));
+        config.macros = macro_lines
+            .into_iter()
+            .filter_map(|line| split_evkey_macro(line, uses_colons))
+            .map(|(shortcut, expansion)| MacroEntry {
+                shortcut: shortcut.trim().to_string(),
+                expansion: expansion.replace("\\n", "\n"),
+                enabled: true,
+            })
+            .collect();
         config
     }
 
     pub fn format_macro_text(&self) -> String {
         let mut out = format!("{MACRO_TEXT_ESCAPED_HEADER}\n");
+        let escape_shortcuts = self.macros.iter().any(|m| shortcut_needs_escape(&m.shortcut));
+        if escape_shortcuts {
+            out.push_str(MACRO_TEXT_SHORTCUT_HEADER);
+            out.push('\n');
+        }
         for m in &self.macros {
             if !m.shortcut.is_empty() {
-                out.push_str(&m.shortcut);
+                if !m.enabled {
+                    out.push_str(MACRO_TEXT_DISABLED_PREFIX);
+                }
+                if escape_shortcuts {
+                    out.push_str(&escape_macro_shortcut(&m.shortcut));
+                } else {
+                    out.push_str(&m.shortcut);
+                }
                 out.push(':');
                 out.push_str(&escape_macro_expansion(&m.expansion));
                 out.push('\n');
@@ -527,16 +712,34 @@ impl Config {
         let escaped = content
             .lines()
             .any(|line| line.trim() == MACRO_TEXT_ESCAPED_HEADER);
+        let escaped_shortcuts = escaped
+            && content
+                .lines()
+                .any(|line| line.trim() == MACRO_TEXT_SHORTCUT_HEADER);
         let mut entries = Vec::new();
         for raw_line in content.lines() {
             let line = raw_line.trim();
+            let disabled = line
+                .strip_prefix(MACRO_TEXT_DISABLED_PREFIX)
+                .filter(|_| escaped);
+            let enabled = disabled.is_none();
+            let line = disabled.map_or(line, str::trim_start);
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if let Some((left, right)) = line.split_once(':') {
-                let shortcut = left.trim().to_string();
+            let pair = if escaped_shortcuts {
+                split_escaped_shortcut(line)
+            } else {
+                line.split_once(':')
+            };
+            if let Some((left, right)) = pair {
+                let shortcut = if escaped_shortcuts {
+                    unescape_macro_text(left.trim(), &[':', '#', ';'])
+                } else {
+                    left.trim().to_string()
+                };
                 let expansion = if escaped {
-                    unescape_macro_expansion(right)
+                    unescape_macro_text(right, &[])
                 } else {
                     right.replace("\\n", "\n")
                 };
@@ -544,7 +747,7 @@ impl Config {
                     entries.push(MacroEntry {
                         shortcut,
                         expansion,
-                        enabled: true,
+                        enabled,
                     });
                 }
             }
@@ -554,6 +757,60 @@ impl Config {
 }
 
 const MACRO_TEXT_ESCAPED_HEADER: &str = "# MS Key Macros v2";
+const MACRO_TEXT_SHORTCUT_HEADER: &str = "# MS Key escaped shortcuts";
+const MACRO_TEXT_DISABLED_PREFIX: &str = "#off ";
+
+fn proves_colon_format(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(shortcut, _)| {
+        let before_equals = shortcut.split_once('=').map(|(left, _)| left);
+        !shortcut.trim().is_empty()
+            && before_equals.is_none_or(|left| !left.contains(char::is_alphanumeric))
+    })
+}
+
+fn split_evkey_macro(line: &str, uses_colons: bool) -> Option<(&str, &str)> {
+    let has_shortcut = |pair: &(&str, &str)| !pair.0.trim().is_empty();
+    let by_colon = line.split_once(':').filter(has_shortcut);
+    let by_equals = line.split_once('=').filter(has_shortcut);
+    let colon_is_in_a_url = by_colon.is_some_and(|(shortcut, expansion)| {
+        shortcut.contains('=') && expansion.starts_with("//")
+    });
+    if uses_colons && !colon_is_in_a_url {
+        by_colon.or(by_equals)
+    } else {
+        by_equals.or(by_colon)
+    }
+}
+
+fn shortcut_needs_escape(shortcut: &str) -> bool {
+    shortcut.contains([':', '\n', '\r'])
+        || shortcut.starts_with(['#', ';', '\u{FEFF}'])
+        || shortcut.trim() != shortcut
+}
+
+fn escape_macro_shortcut(shortcut: &str) -> String {
+    let escaped = escape_macro_expansion(shortcut).replace(':', "\\:");
+    if escaped.starts_with(['#', ';']) {
+        format!("\\{escaped}")
+    } else if escaped.starts_with(|c: char| c.is_whitespace() || c == '\u{FEFF}') {
+        format!("\\e{escaped}")
+    } else {
+        escaped
+    }
+}
+
+fn split_escaped_shortcut(line: &str) -> Option<(&str, &str)> {
+    let mut after_backslash = false;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            _ if after_backslash => after_backslash = false,
+            '\\' => after_backslash = true,
+            ':' => return Some((&line[..index], &line[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
 
 fn escape_macro_expansion(expansion: &str) -> String {
     let mut out = String::with_capacity(expansion.len() + 2);
@@ -571,7 +828,7 @@ fn escape_macro_expansion(expansion: &str) -> String {
     out
 }
 
-fn unescape_macro_expansion(text: &str) -> String {
+fn unescape_macro_text(text: &str, literals: &[char]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -584,6 +841,7 @@ fn unescape_macro_expansion(text: &str) -> String {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('e') => {}
+            Some(next) if literals.contains(next) => out.push(*next),
             _ => {
                 out.push('\\');
                 continue;

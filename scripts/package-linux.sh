@@ -39,7 +39,7 @@ HAS_FCITX5=0
 FCITX5_STAGE="${WORK}/fcitx5-stage"
 if command -v cmake >/dev/null 2>&1 && pkg-config --exists Fcitx5Core; then
     FFI_LIB="${TARGET_DIR}/release/libmskey_ffi.a"
-    if [ ! -f "${FFI_LIB}" ] && [ "${SKIP_BUILD:-0}" != "1" ]; then
+    if [ "${SKIP_BUILD:-0}" != "1" ]; then
         cargo build --release -p mskey-ffi
     fi
     if [ ! -f "${FFI_LIB}" ] && [ -f "${TARGET_DIR}/release/libmskey_ffi.so" ]; then
@@ -57,6 +57,14 @@ if command -v cmake >/dev/null 2>&1 && pkg-config --exists Fcitx5Core; then
     fi
 fi
 
+if [ "${HAS_FCITX5}" != "1" ]; then
+    if [ "${REQUIRE_FCITX5:-0}" = "1" ]; then
+        echo "REQUIRE_FCITX5=1 but the Fcitx5 addon was not built (needs cmake, the Fcitx5Core development files and libmskey_ffi)" >&2
+        exit 1
+    fi
+    echo "Note: packaging without the Fcitx5 addon (cmake or Fcitx5Core not available)" >&2
+fi
+
 DEB_ROOT="${WORK}/deb"
 install -Dm755 "${BIN}" "${DEB_ROOT}/usr/bin/mskey-linux"
 render_xml /usr/bin/mskey-linux | install -Dm644 /dev/stdin "${DEB_ROOT}/usr/share/ibus/component/mskey.xml"
@@ -71,6 +79,19 @@ if [ "${HAS_FCITX5}" = "1" ]; then
 fi
 { cat "${ROOT_DIR}/LICENSE"; echo; cat "${ROOT_DIR}/THIRD-PARTY-NOTICES.md"; } | install -Dm644 /dev/stdin "${DEB_ROOT}/usr/share/doc/mskey/copyright"
 INSTALLED_KB="$(du -sk "${DEB_ROOT}/usr" | cut -f1)"
+ELF_FILES=("${DEB_ROOT}/usr/bin/mskey-linux")
+RECOMMENDS="xdotool, wtype, pkexec | policykit-1"
+SUGGESTS_LINE=""
+FRAMEWORKS="IBus"
+if [ "${HAS_FCITX5}" = "1" ]; then
+    while IFS= read -r -d '' addon; do
+        ELF_FILES+=("${addon}")
+    done < <(find "${DEB_ROOT}/usr" -type f -name mskey.so -print0)
+    SUGGESTS_LINE=$'\nSuggests: fcitx5'
+    FRAMEWORKS="IBus and Fcitx5"
+fi
+GLIBC_MIN="$(objdump -T "${ELF_FILES[@]}" | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sed 's/^GLIBC_//' | sort -uV | tail -n1)"
+[ -n "${GLIBC_MIN}" ] || { echo "Cannot determine the glibc version required by ${BIN}" >&2; exit 1; }
 mkdir -p "${DEB_ROOT}/DEBIAN"
 cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
 Package: mskey
@@ -80,11 +101,11 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: Bui Dang Minh <buidangminh23@gmail.com>
 Installed-Size: ${INSTALLED_KB}
-Depends: ibus, curl, libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0
-Recommends: xdotool, wtype, fcitx5, pkexec | policykit-1
+Depends: libc6 (>= ${GLIBC_MIN}), ibus, curl, libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0
+Recommends: ${RECOMMENDS}${SUGGESTS_LINE}
 Homepage: https://github.com/buidangminh23/ms-key
-Description: Vietnamese Unicode input method for IBus and Fcitx5
- MS Key is a lightweight Vietnamese input method engine for IBus and Fcitx5 with
+Description: Vietnamese Unicode input method for ${FRAMEWORKS}
+ MS Key is a lightweight Vietnamese input method engine for ${FRAMEWORKS} with
  Telex, VNI, VIQR and custom keymaps, spelling-aware English word restore,
  macros and a GTK settings panel.
 EOF
@@ -133,14 +154,40 @@ sed "s#/usr/local/bin/mskey-linux#${BIN_DIR}/mskey-linux#g" "${HERE}/mskey.deskt
 for size in 32 48 64 128 256 512; do
     ${SUDO} install -Dm644 "${HERE}/icons/mskey-${size}.png" "${ICON_DIR}/${size}x${size}/apps/mskey.png"
 done
+FCITX5_FAILED=0
 if [ -d "${HERE}/fcitx5/usr" ] && command -v fcitx5 >/dev/null 2>&1; then
-    ${SUDO} cp -a "${HERE}/fcitx5/usr/." /usr/
+    ADDON_DIR="${FCITX5_ADDON_DIR:-}"
+    if [ -z "${ADDON_DIR}" ]; then
+        SYSTEM_ROOT="${FCITX5_SYSTEM_ROOT:-/usr}"
+        for candidate in "${SYSTEM_ROOT}/lib/$(uname -m)-linux-gnu/fcitx5" "${SYSTEM_ROOT}/lib64/fcitx5" "${SYSTEM_ROOT}/lib/fcitx5"; do
+            if [ -d "${candidate}" ]; then
+                ADDON_DIR="${candidate}"
+                break
+            fi
+        done
+    fi
+    DATA_DIR="${FCITX5_DATA_DIR:-/usr/share/fcitx5}"
+    if [ -n "${ADDON_DIR}" ]; then
+        ADDON_LIB="$(find "${HERE}/fcitx5/usr" -type f -name mskey.so -print -quit)"
+        ${SUDO} install -Dm644 "${ADDON_LIB}" "${ADDON_DIR}/mskey.so"
+        for kind in addon inputmethod; do
+            conf="$(find "${HERE}/fcitx5/usr" -type f -path "*/${kind}/mskey.conf" -print -quit)"
+            ${SUDO} install -Dm644 "${conf}" "${DATA_DIR}/${kind}/mskey.conf"
+        done
+        echo "Installed the Fcitx5 addon to ${ADDON_DIR}"
+    else
+        FCITX5_FAILED=1
+    fi
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     ${SUDO} gtk-update-icon-cache -q -t -f "${ICON_DIR}" || true
 fi
 echo "Installed ${BIN_DIR}/mskey-linux"
 echo "Run 'ibus restart', then add 'MS Key (Tiếng Việt)' in Settings > Keyboard > Input Sources."
+if [ "${FCITX5_FAILED}" = "1" ]; then
+    echo "The Fcitx5 addon was NOT installed: no Fcitx5 addon directory found. Set FCITX5_ADDON_DIR and run install.sh again." >&2
+    exit 1
+fi
 EOF
 cat > "${TAR_ROOT}/uninstall.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -152,7 +199,10 @@ ICON_DIR="${ICON_DIR:-${PREFIX}/share/icons/hicolor}"
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
 ${SUDO} rm -f "${PREFIX}/bin/mskey-linux" "${IBUS_COMPONENT_DIR}/mskey.xml" "${APP_DIR}/mskey.desktop"
-${SUDO} rm -f /usr/lib/*/fcitx5/mskey.so /usr/lib/fcitx5/mskey.so /usr/share/fcitx5/addon/mskey.conf /usr/share/fcitx5/inputmethod/mskey.conf
+DATA_DIR="${FCITX5_DATA_DIR:-/usr/share/fcitx5}"
+SYSTEM_ROOT="${FCITX5_SYSTEM_ROOT:-/usr}"
+${SUDO} rm -f "${SYSTEM_ROOT}"/lib/*/fcitx5/mskey.so "${SYSTEM_ROOT}/lib64/fcitx5/mskey.so" "${SYSTEM_ROOT}/lib/fcitx5/mskey.so" "${DATA_DIR}/addon/mskey.conf" "${DATA_DIR}/inputmethod/mskey.conf"
+if [ -n "${FCITX5_ADDON_DIR:-}" ]; then ${SUDO} rm -f "${FCITX5_ADDON_DIR}/mskey.so"; fi
 for size in 32 48 64 128 256 512; do
     ${SUDO} rm -f "${ICON_DIR}/${size}x${size}/apps/mskey.png"
 done

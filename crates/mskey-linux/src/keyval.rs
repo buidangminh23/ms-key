@@ -6,7 +6,7 @@ pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
 pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3;
-pub const IBUS_MOD4_MASK: u32 = 1 << 26;
+pub const IBUS_MOD4_MASK: u32 = (1 << 6) | (1 << 26);
 pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
 
 pub const KEY_BACKSPACE: u32 = 0xff08;
@@ -14,6 +14,7 @@ pub const KEY_TAB: u32 = 0xff09;
 pub const KEY_RETURN: u32 = 0xff0d;
 pub const KEY_ESCAPE: u32 = 0xff1b;
 pub const KEY_DELETE: u32 = 0xffff;
+pub const KEY_INSERT: u32 = 0xff63;
 pub const KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 pub const KEY_KP_SPACE: u32 = 0xff80;
 pub const KEY_KP_TAB: u32 = 0xff89;
@@ -42,6 +43,14 @@ pub const KEY_SUPER_L: u32 = 0xffeb;
 pub const KEY_SUPER_R: u32 = 0xffec;
 pub const KEY_ISO_NEXT_GROUP: u32 = 0xfe08;
 pub const KEY_ISO_PREV_GROUP: u32 = 0xfe0c;
+pub const KEY_ISO_LEVEL3_SHIFT: u32 = 0xfe03;
+pub const KEY_ISO_LEVEL5_SHIFT: u32 = 0xfe11;
+pub const KEY_SCROLL_LOCK: u32 = 0xff14;
+pub const KEY_MODE_SWITCH: u32 = 0xff7e;
+pub const KEY_NUM_LOCK: u32 = 0xff7f;
+pub const KEY_SHIFT_LOCK: u32 = 0xffe6;
+pub const KEY_HYPER_L: u32 = 0xffed;
+pub const KEY_HYPER_R: u32 = 0xffee;
 
 pub fn is_modifier_keyval(kv: u32) -> bool {
     matches!(
@@ -59,6 +68,14 @@ pub fn is_modifier_keyval(kv: u32) -> bool {
             | KEY_SUPER_R
             | KEY_ISO_NEXT_GROUP
             | KEY_ISO_PREV_GROUP
+            | KEY_ISO_LEVEL3_SHIFT
+            | KEY_ISO_LEVEL5_SHIFT
+            | KEY_SCROLL_LOCK
+            | KEY_MODE_SWITCH
+            | KEY_NUM_LOCK
+            | KEY_SHIFT_LOCK
+            | KEY_HYPER_L
+            | KEY_HYPER_R
     )
 }
 
@@ -105,26 +122,69 @@ const PUNCT_VK_MAP: &[(u32, u8, u8)] = &[
     (0xDC, b'\\', b'|'),
     (0xDD, b']', b'}'),
     (0xDE, b'\'', b'"'),
+    (0x30, b'0', b')'),
+    (0x31, b'1', b'!'),
+    (0x32, b'2', b'@'),
+    (0x33, b'3', b'#'),
+    (0x34, b'4', b'$'),
+    (0x35, b'5', b'%'),
+    (0x36, b'6', b'^'),
+    (0x37, b'7', b'&'),
+    (0x38, b'8', b'*'),
+    (0x39, b'9', b'('),
 ];
 
+const NAMED_VK_MAP: &[(u32, u32, &str)] = &[
+    (0x08, KEY_BACKSPACE, "Backspace"),
+    (0x13, 0xff13, "Pause"),
+    (0x1B, KEY_ESCAPE, "Esc"),
+    (0x21, KEY_PAGE_UP, "Page Up"),
+    (0x22, KEY_PAGE_DOWN, "Page Down"),
+    (0x23, KEY_END, "End"),
+    (0x24, KEY_HOME, "Home"),
+    (0x25, KEY_LEFT, "Left"),
+    (0x26, KEY_UP, "Up"),
+    (0x27, KEY_RIGHT, "Right"),
+    (0x28, KEY_DOWN, "Down"),
+    (0x2C, 0xff61, "Print Screen"),
+    (0x2D, KEY_INSERT, "Insert"),
+    (0x2E, KEY_DELETE, "Delete"),
+    (0x5D, 0xff67, "Menu"),
+    (0x6A, 0xffaa, "Num *"),
+    (0x6B, 0xffab, "Num +"),
+    (0x6C, 0xffac, "Num ,"),
+    (0x6D, 0xffad, "Num -"),
+    (0x6E, 0xffae, "Num ."),
+    (0x6F, 0xffaf, "Num /"),
+    (0x21, 0xff9a, "Page Up"),
+    (0x22, 0xff9b, "Page Down"),
+    (0x23, 0xff9c, "End"),
+    (0x24, 0xff95, "Home"),
+    (0x25, 0xff96, "Left"),
+    (0x26, 0xff97, "Up"),
+    (0x27, 0xff98, "Right"),
+    (0x28, 0xff99, "Down"),
+    (0x0C, 0xff9d, "Clear"),
+    (0x2D, 0xff9e, "Insert"),
+    (0x2E, 0xff9f, "Delete"),
+];
+
+const MAX_VK: u32 = 0xFF;
+const UNICODE_KEYSYM: u32 = 0x0100_0000;
+const VOID_SYMBOL: u32 = 0x00ff_ffff;
+
 pub fn gdk_keyval_matches_vk(vk: u32, keyval: u32) -> bool {
-    match vk {
-        0x30..=0x39 => keyval == vk,
-        0x41..=0x5A => {
-            let lower = vk + 32;
-            keyval == vk || keyval == lower
+    vk != 0 && (gdk_keyval_to_vk(keyval) == vk || (vk > MAX_VK && keyval == vk))
+}
+
+fn keysym_hotkey_code(keyval: u32) -> u32 {
+    match keyval {
+        VOID_SYMBOL => 0,
+        0x00a0..=MAX_VK if PUNCT_VK_MAP.iter().any(|&(vk, _, _)| vk == keyval) => {
+            UNICODE_KEYSYM | keyval
         }
-        0x70..=0x7B => keyval == 0xffbe + (vk - 0x70),
-        0x20 => keyval == 0x0020 || keyval == KEY_KP_SPACE,
-        0x0D => keyval == KEY_RETURN || keyval == KEY_KP_ENTER,
-        0x09 => keyval == KEY_TAB || keyval == KEY_KP_TAB || keyval == KEY_ISO_LEFT_TAB,
-        _ => {
-            if let Some(&(_, unshifted, shifted)) = PUNCT_VK_MAP.iter().find(|&&(v, _, _)| v == vk) {
-                keyval == unshifted as u32 || keyval == shifted as u32
-            } else {
-                keyval == vk
-            }
-        }
+        0..=0x009f => 0,
+        _ => keyval,
     }
 }
 
@@ -132,22 +192,33 @@ pub fn gdk_keyval_to_vk(keyval: u32) -> u32 {
     match keyval {
         0x0061..=0x007a => keyval - 32,
         0x0041..=0x005a => keyval,
-        0x0030..=0x0039 => keyval,
-        0xffbe..=0xffc9 => 0x70 + (keyval - 0xffbe),
+        0xffb0..=0xffb9 => 0x60 + (keyval - 0xffb0),
+        0xffbe..=0xffd5 => 0x70 + (keyval - 0xffbe),
         0x0020 | KEY_KP_SPACE => 0x20,
         KEY_RETURN | KEY_KP_ENTER => 0x0D,
         KEY_TAB | KEY_KP_TAB | KEY_ISO_LEFT_TAB => 0x09,
         _ => {
-            if let Some(&(vk, _, _)) = PUNCT_VK_MAP
+            let printed = PUNCT_VK_MAP
                 .iter()
                 .find(|&&(_, u, s)| keyval == u as u32 || keyval == s as u32)
-            {
-                vk
-            } else {
-                keyval
-            }
+                .map(|&(vk, _, _)| vk);
+            let named = || {
+                NAMED_VK_MAP
+                    .iter()
+                    .find(|&&(_, sym, _)| sym == keyval)
+                    .map(|&(vk, _, _)| vk)
+            };
+            printed.or_else(named).unwrap_or_else(|| keysym_hotkey_code(keyval))
         }
     }
+}
+
+fn printable_keysym_char(code: u32) -> Option<char> {
+    let codepoint = match code {
+        0x00a1..=MAX_VK => code,
+        _ => code.checked_sub(UNICODE_KEYSYM)?,
+    };
+    char::from_u32(codepoint).filter(|ch| !ch.is_control() && !ch.is_whitespace())
 }
 
 pub fn hold_english_keyval(mode: HoldEnglishKey) -> Option<u32> {
@@ -179,7 +250,9 @@ pub fn format_hotkey_linux(combo: HotkeyCombo) -> String {
         parts.push("Super".to_string());
     }
     let key = match combo.key_code {
-        0x70..=0x7B => format!("F{}", combo.key_code - 0x6F),
+        0x70..=0x87 => format!("F{}", combo.key_code - 0x6F),
+        0x60..=0x69 => format!("Num {}", combo.key_code - 0x60),
+        0x5D => "Menu".to_string(),
         0x30..=0x5A => char::from_u32(combo.key_code).map(|c| c.to_string()).unwrap_or_default(),
         0x20 => "Space".to_string(),
         0x0D => "Enter".to_string(),
@@ -187,6 +260,10 @@ pub fn format_hotkey_linux(combo: HotkeyCombo) -> String {
         other => {
             if let Some(&(_, unshifted, _)) = PUNCT_VK_MAP.iter().find(|&&(v, _, _)| v == other) {
                 (unshifted as char).to_string()
+            } else if let Some(&(_, _, name)) = NAMED_VK_MAP.iter().find(|&&(v, _, _)| v == other) {
+                name.to_string()
+            } else if let Some(ch) = printable_keysym_char(other) {
+                ch.to_uppercase().to_string()
             } else {
                 format!("0x{other:X}")
             }
@@ -213,7 +290,8 @@ pub fn matches_combo(combo: HotkeyCombo, keyval: u32, state: u32) -> bool {
 
 #[derive(Debug, Default, Clone)]
 pub struct HotkeyTracker {
-    ctrl_shift_primed: bool,
+    ctrl_shift_primed_at: Option<Instant>,
+    ctrl_shift_tainted: bool,
     shift_press_at: Option<Instant>,
     last_shift_tap_at: Option<Instant>,
     shift_tainted: bool,
@@ -221,6 +299,7 @@ pub struct HotkeyTracker {
 }
 
 const HOTKEY_REPEAT_WINDOW: Duration = Duration::from_millis(1100);
+const CTRL_SHIFT_TAP: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySignal {
@@ -241,20 +320,11 @@ fn match_hotkey(
     keyval: u32,
     state: u32,
 ) -> HotkeySignal {
-    if matches_combo(undo_hotkey, keyval, state) {
-        return HotkeySignal::UndoLastWord;
-    }
-    if matches_combo(convert_hotkey, keyval, state) {
-        return HotkeySignal::ConvertClipboard;
-    }
-    if matches_combo(convert_selection_hotkey, keyval, state) {
-        return HotkeySignal::ConvertSelection;
-    }
     match preset {
         SwitchPreset::AltZ => {
             let alt = (state & IBUS_MOD1_MASK) != 0;
-            let ctrl = (state & IBUS_CONTROL_MASK) != 0;
-            if alt && !ctrl && matches!(keyval, 0x5A | 0x7A) {
+            let others = IBUS_CONTROL_MASK | IBUS_SHIFT_MASK | IBUS_MOD4_MASK;
+            if alt && (state & others) == 0 && matches!(keyval, 0x5A | 0x7A) {
                 return HotkeySignal::ToggleVe;
             }
         }
@@ -273,6 +343,15 @@ fn match_hotkey(
             }
         }
         SwitchPreset::CtrlShift | SwitchPreset::ShiftShift => {}
+    }
+    if matches_combo(convert_hotkey, keyval, state) {
+        return HotkeySignal::ConvertClipboard;
+    }
+    if matches_combo(undo_hotkey, keyval, state) {
+        return HotkeySignal::UndoLastWord;
+    }
+    if matches_combo(convert_selection_hotkey, keyval, state) {
+        return HotkeySignal::ConvertSelection;
     }
     HotkeySignal::None
 }
@@ -333,11 +412,14 @@ impl HotkeyTracker {
             return self.handle_modifier(preset, keyval, state, is_release);
         }
 
-        self.ctrl_shift_primed = false;
+        self.ctrl_shift_primed_at = None;
         self.shift_press_at = None;
         self.last_shift_tap_at = None;
         self.shift_tainted = !is_release;
-        let key = gdk_keyval_to_vk(keyval);
+        let key = match gdk_keyval_to_vk(keyval) {
+            0 => keyval,
+            vk => vk,
+        };
         if is_release {
             if self.held_hotkey.is_some_and(|(held, _)| held == key) {
                 self.held_hotkey = None;
@@ -378,15 +460,36 @@ impl HotkeyTracker {
         let other_mods = (state & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_MOD4_MASK)) != 0;
 
         if preset == SwitchPreset::CtrlShift {
-            let ctrl_held = (state & IBUS_CONTROL_MASK) != 0 || (!is_release && is_ctrl);
-            let shift_held = (state & IBUS_SHIFT_MASK) != 0 || (!is_release && (is_shift || is_group_shift));
-            if !is_release && ctrl_held && shift_held {
-                self.ctrl_shift_primed = true;
-            } else if is_release && (is_ctrl || is_shift || is_group_shift) && self.ctrl_shift_primed {
-                self.ctrl_shift_primed = false;
+            let own_key = is_ctrl || is_shift || is_group_shift;
+            let ctrl_held = (is_ctrl && !is_release) || (!is_ctrl && (state & IBUS_CONTROL_MASK) != 0);
+            let shift_held = if is_shift || is_group_shift {
+                !is_release
+            } else {
+                (state & IBUS_SHIFT_MASK) != 0
+            };
+            let foreign_mod = (state & (IBUS_MOD1_MASK | IBUS_MOD4_MASK)) != 0
+                || (!is_release
+                    && matches!(
+                        keyval,
+                        KEY_ALT_L | KEY_ALT_R | KEY_META_L | KEY_META_R | KEY_SUPER_L | KEY_SUPER_R
+                    ));
+            let primed_at = self.ctrl_shift_primed_at;
+            if foreign_mod {
+                self.ctrl_shift_primed_at = None;
+                self.ctrl_shift_tainted = true;
+            } else if !is_release && ctrl_held && shift_held {
+                if primed_at.is_none() && !self.ctrl_shift_tainted {
+                    self.ctrl_shift_primed_at = Some(Instant::now());
+                }
+            } else if is_release && own_key {
+                self.ctrl_shift_primed_at = None;
+            }
+            if !ctrl_held && !shift_held {
+                self.ctrl_shift_primed_at = None;
+                self.ctrl_shift_tainted = false;
+            }
+            if is_release && own_key && !foreign_mod && primed_at.is_some_and(|at| at.elapsed() <= CTRL_SHIFT_TAP) {
                 return HotkeySignal::ToggleVe;
-            } else if !ctrl_held && !shift_held {
-                self.ctrl_shift_primed = false;
             }
         }
 
@@ -434,7 +537,8 @@ impl HotkeyTracker {
     }
 
     pub fn reset(&mut self) {
-        self.ctrl_shift_primed = false;
+        self.ctrl_shift_primed_at = None;
+        self.ctrl_shift_tainted = false;
         self.shift_press_at = None;
         self.last_shift_tap_at = None;
         self.shift_tainted = false;

@@ -21,7 +21,7 @@ MS Key is a lightweight, open-source Vietnamese input method for **Windows, Linu
 
 Download the files from the [latest release](https://github.com/buidangminh23/ms-key/releases/latest). Every file is listed with its checksum in `SHA256SUMS`.
 
-With Node.js 18 or newer you can also let npm pick the right file for your system, verify it and run it:
+With Node.js 18 or newer you can also let npm pick the right file for your system, verify it and run it (Windows on ARM64 has no installer: use the portable zip below):
 
 ```bash
 npx @minhspark/ms-key
@@ -37,10 +37,10 @@ Run `MSKey-Setup-<version>-windows-x64.exe`. It installs for your user only and 
 
 Windows SmartScreen may warn because the installer is not code-signed: choose **More info > Run anyway**. You can also unzip `MSKey-<version>-windows-x64-portable.zip` (or `MSKey-<version>-windows-arm64-portable.zip` on Windows ARM64) and run `MSKey.exe` without installing. Standalone CLI archives (`mskey-cli-<version>-windows-x64.zip` and `mskey-cli-<version>-windows-arm64.zip`) provide `mskey.exe`.
 
-Package managers (manifests in `packaging/`):
+Package managers (manifests in `packaging/`, run from a clone of this repository):
 
-- **WinGet**: `winget install BuiDangMinh.MSKey` (or locally with `winget install --manifest packaging\winget`)
-- **Scoop**: `scoop install packaging/scoop/mskey.json` (installs portable `MSKey.exe` and the `mskey.exe` CLI shim)
+- **WinGet**: MS Key is not in the public WinGet catalogue yet. To install from the local manifest, run `winget settings --enable LocalManifestFiles` once in an administrator terminal, then `winget install --manifest packaging\winget`.
+- **Scoop**: `scoop install packaging/scoop/mskey.json` (installs the portable app with an **MS Key** Start menu shortcut, and the `mskey` CLI command). To upgrade, refresh the clone with `git pull`, then run `scoop update mskey`.
 
 To remove the installer version, use **Settings > Apps > Installed apps > MS Key > Uninstall**. Your settings in `%APPDATA%\MSKey` are kept.
 
@@ -53,10 +53,12 @@ ibus restart
 
 For ARM64 Debian/Ubuntu systems, use `mskey_<version>_arm64.deb`. Then add **MS Key (Tiếng Việt)** in **Settings > Keyboard > Input Sources** (or `ibus-setup`). Remove it with `sudo apt remove mskey`.
 
+The `.deb` and `.tar.gz` packages also carry the Fcitx5 addon. The `.deb` only suggests `fcitx5` and does not install it, so on an IBus-only system the addon stays unused. To type with Fcitx5, run `sudo apt install fcitx5`, restart Fcitx5 and add **MS Key (Tiếng Việt)** in its configuration tool. The tarball installer adds the addon only when `fcitx5` is already installed. See [Platform limits](#platform-limits) for what works differently under Fcitx5.
+
 On other distributions with GTK 3 and IBus, extract `MSKey-<version>-linux-amd64.tar.gz` (or `MSKey-<version>-linux-arm64.tar.gz`) and run `./install.sh` (`./uninstall.sh` to remove). Prebuilt binaries require glibc 2.35 or newer.
 
-- **Arch Linux (AUR)**: build from `packaging/aur/PKGBUILD` (`makepkg -si`), which packages `mskey-linux`, the `mskey` CLI, and optionally compiles the Fcitx5 addon when `fcitx5` headers are installed.
-- **CLI tarball / Homebrew**: use `mskey-cli-<version>-linux-amd64.tar.gz` (`arm64` also available) or `brew install packaging/homebrew/Formula/mskey-cli.rb`.
+- **Arch Linux (AUR)**: build from `packaging/aur/PKGBUILD` (`makepkg -si`), which packages `mskey-linux`, the `mskey` CLI, and optionally compiles the Fcitx5 addon when `fcitx5` headers are installed. To upgrade, refresh the clone and run `makepkg -si` again.
+- **CLI tarball**: use `mskey-cli-<version>-linux-amd64.tar.gz` (`arm64` also available).
 
 ### macOS 13+ (Apple Silicon and Intel)
 
@@ -70,12 +72,7 @@ The installer downloads the zip, checks it against `SHA256SUMS`, verifies the ap
 
 The script installs the latest release by default. To install a specific release, add `-s -- --version <x.y.z>` after `bash`, or put `MSKEY_VERSION=<x.y.z>` right before `bash` (after the pipe).
 
-You can also install via Homebrew using the manifests in `packaging/`:
-
-```bash
-brew install --cask packaging/homebrew/Casks/mskey.rb
-brew install packaging/homebrew/Formula/mskey-cli.rb
-```
+Homebrew is not supported yet: the cask and formula in `packaging/homebrew/` are not published to a tap, and Homebrew refuses to install from a file path.
 
 Or download `MSKey-<version>-macos-universal.dmg` from the latest release and open **Install MS Key.app** inside it (or drag **MSKey.app** into **Applications**). A browser marks DMG downloads as downloaded from the internet, so macOS refuses to open unnotarized apps from it until you clear the quarantine attribute once:
 
@@ -134,7 +131,7 @@ In Vietnamese mode, a tone can come before the vowel in a word starting with `qu
 
 **Settings, Profiles & Sync**
 
-- **Configuration Profiles & Sync**: switch between built-in presets (`Mặc định`, `Lập trình`, `Soạn thảo`) or custom profiles, and sync changes to a shared config path via `sync_config_path`.
+- **Configuration Profiles & Sync**: switch between built-in presets (`Mặc định`, `Lập trình`, `Soạn thảo`) or custom profiles, and sync changes to a shared config path via `sync_config_path`. On Windows and Linux the **V**/**E** state, start with the system and run as administrator stay on each computer.
 - Import an existing EVKey `setting.tree`.
 - Light, dark or system theme; start with the system.
 - Settings are stored as JSON: `%APPDATA%\MSKey\config.json` on Windows and `~/.config/mskey/config.json` on Linux and macOS.
@@ -149,10 +146,19 @@ mskey detect [--in <PATH>] [--json]
 mskey check <WORD>... [--in <PATH>] [--allow-fjwz] [--json]
 mskey import-evkey <TREE_PATH> [--out <PATH>]
 mskey macros export --config <PATH> [--out <PATH>]
-mskey macros import --config <PATH> [--file <PATH>] [--replace]
+mskey macros import --config <PATH> [--file <PATH>] [--replace [--allow-empty]]
+mskey update [--check] [--target app|cli] [--json]
+mskey update --download [--target app|cli] [--to-dir <PATH>] [--json]
+mskey update --apply [--force] [--json]
 mskey help [COMMAND]
 mskey --version
 ```
+
+On Windows and macOS, quit MS Key before `macros import` writes to its own `config.json`, then start it again: a running app does not pick up the imported macros.
+
+`macros import` merges by shortcut; `--replace` drops the existing macros first. An input without macros is an error and leaves the config unchanged. To remove every macro on purpose, import an empty file with `--replace --allow-empty`; a file that has text but no valid `shortcut:expansion` line is still refused.
+
+`mskey update` alone only checks for a new release. `--download` saves the package for this computer (the app unless `--target cli` is given) and verifies its SHA-256. `--apply` updates the CLI itself, not the app: for the app, use `--download` and run the installer. `--apply` does nothing when the release is not newer, and refuses a binary that reports another version than the release; `--force` skips both checks but never the SHA-256 check. A CLI that Homebrew, Scoop, pacman, dpkg or RPM installed is never replaced, even with `--force`: the command stops and says how to upgrade it instead.
 
 ## How it works on each system
 
@@ -163,6 +169,13 @@ mskey --version
 | Code | `crates/mskey-win` | `crates/mskey-linux` | `macos/MSKeyMac` via `crates/mskey-ffi` |
 
 All three call the same engine in `crates/mskey-core`, which has no OS dependencies.
+
+### Platform limits
+
+- **Windows**: password fields are recognised through UI Automation, so an app that does not expose them is treated as a normal text field. Without administrator rights, MS Key cannot type into a window that runs as administrator.
+- **Linux (IBus)**: editing a word that is already in the document needs an app that supports surrounding text. The Selection Converter detects the encoding and always converts to Unicode, without the menu of conversions that Windows shows. It and the clipboard send option paste with `wtype` on Wayland or `xdotool` on X11. On Wayland, using `CapsLock` as the hold-to-English or quick switch key leaves Caps Lock itself on, because only X11 lets MS Key turn it off again.
+- **Linux (Fcitx5)**: the settings window is the same `mskey-linux --setup`, but these options have no effect: clipboard send, send delay, `Shift+Insert` paste, both browser suggestion fixes and the typing trace. The Selection Converter also converts to Unicode only; it needs an app that reports its selection, otherwise it opens the converter window. The mode-switch popup and Caret HUD use the Fcitx5 input method popup. With **disable on non-US layout** on (the default), MS Key does not compose while the Fcitx5 group uses another layout than US.
+- **macOS**: Accessibility permission is required, and typing is not processed while macOS secure input is on (for example in password fields).
 
 ## Build from source
 
@@ -226,7 +239,7 @@ Brand assets live in `assets/branding`. `mskey-logo.png` preserves the supplied 
 | `packaging/homebrew/` | Homebrew Cask (`Casks/mskey.rb`) and CLI Formula (`Formula/mskey-cli.rb`) |
 | `packaging/aur/` | Arch Linux `PKGBUILD` and `.SRCINFO` (`mskey-linux`, `mskey`, optional Fcitx5 addon) |
 
-Pushing a tag such as `v0.1.3` runs `.github/workflows/release.yml`. It builds desktop packages and `mskey-cli` archives across Windows (`x64` and cross-compiled `arm64`), Linux (`amd64` and `arm64`), and macOS (universal), runs smoke checks, and publishes the release with `SHA256SUMS` and the matching section of [CHANGELOG.md](CHANGELOG.md). The tag must match the version in `Cargo.toml`.
+Pushing a tag such as `v0.1.3` runs `.github/workflows/release.yml`. It builds desktop packages and `mskey-cli` archives across Windows (`x64` and cross-compiled `arm64`), Linux (`amd64` and `arm64`), and macOS (universal), runs smoke checks, and publishes the release with `SHA256SUMS` and the matching section of [CHANGELOG.md](CHANGELOG.md). The tag must match the version in `Cargo.toml`. After publishing, update the version and checksums of every manifest under `packaging/` in a follow-up commit. For the AUR files, run `node scripts/update-aur-checksums.mjs v<version>`: it downloads the archive of the released tag, which exists only once the tag does, and writes the version, source and `sha256sums` into `PKGBUILD` and `.SRCINFO`. Add `--archive <file>` to use a copy you already have.
 
 The DMG installer animates the MS Key logo while copying, reports bytes copied, verifies the app signature and restores the previous app if the final replacement fails. It supports cancellation and Reduce Motion. Finder drag-to-Applications remains available. The Terminal installer adds live download progress and activity indicators during unpacking, signature verification and copying.
 
