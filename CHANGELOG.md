@@ -26,7 +26,7 @@ All notable changes to MS Key are documented here. The format follows [Keep a Ch
 - **Linux:** words are no longer doubled after editing an existing word, pressing Esc or switching windows, in both IBus and Fcitx5. Typing over a selection replaces it. The IBus engine no longer hangs when it reads its own clipboard.
 - **Clipboard:** the send-through-clipboard mode on Windows gives your clipboard back, and Linux keeps it when a clipboard tool cannot be started. Converting a selection is refused when the clipboard holds an image or a file.
 - **Settings:** changes made while the sync file is unreachable are kept and sent later. Several programs saving at the same time no longer overwrite each other. A JSON file that is not an MS Key backup is refused.
-- **Windows:** start-with-Windows and administrator settings take effect right away. The app picks up changes made by the CLI.
+- **Windows:** start-with-Windows and administrator settings take effect right away. The app no longer overwrites changes made by the CLI while it is running; they take effect after a restart.
 - **macOS:** Shift is kept when Return or Tab ends a word that MS Key rewrites. Importing a backup keeps this Mac's sync file.
 - **Converter:** correct Unicode Vietnamese is no longer mistaken for TCVN3 or VNI.
 - **Packages:** the Scoop manifest no longer lets the CLI overwrite the app, and the Linux tarball installer no longer changes the owner of system folders.

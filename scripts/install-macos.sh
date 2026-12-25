@@ -135,6 +135,7 @@ SIGNER="${NEW_APP}/Contents/Resources/macos-local-sign.sh"
 if [ -f "${SIGNER}" ] && run_stage "Signing with this Mac's MS Key certificate" bash "${SIGNER}" "${NEW_APP}"; then
     LOCAL_SIGNED=1
 else
+    codesign --verify --deep --strict "${NEW_APP}" || fail "the app signature is damaged; nothing was installed"
     echo "Note: kept the release signature; Accessibility may need to be allowed again after this update."
 fi
 

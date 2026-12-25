@@ -67,6 +67,7 @@ pub fn adopt_sync_file(current: &Config, path: &str) -> Result<Config, String> {
                         .ok_or_else(|| "Tệp này không phải cấu hình MS Key.".to_string())?;
                     next = shared;
                     next.keep_user_data_from(current);
+                    next.keep_machine_settings_from(current);
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

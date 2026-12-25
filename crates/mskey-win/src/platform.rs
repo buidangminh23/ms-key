@@ -233,6 +233,7 @@ pub fn adopt_sync_file(current: &Config, path: &str) -> Result<Config, String> {
                         .ok_or_else(|| "Tệp này không phải cấu hình MS Key.".to_string())?;
                     next = shared;
                     next.keep_user_data_from(current);
+                    next.keep_machine_settings_from(current);
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1689,6 +1690,24 @@ mod tests {
         assert_eq!(shortcuts_in(&sync), ["vn", "dc"]);
         assert_eq!(load(&path, &mut LastKnown::nothing()).0.macros.len(), 2);
         assert_eq!(shortcuts_in(&path), ["vn", "dc"]);
+    }
+
+    #[test]
+    fn choosing_a_sync_file_keeps_this_machines_own_settings() {
+        let dir = Scratch::new("adopt-machine-settings");
+        let shared_path = dir.0.join("shared.json");
+        let shared = Config::default();
+        fs::write(&shared_path, shared.to_json_pretty().unwrap()).unwrap();
+        let machine = Config {
+            vietnamese_enabled: !shared.vietnamese_enabled,
+            run_as_admin: !shared.run_as_admin,
+            auto_start: !shared.auto_start,
+            ..Config::default()
+        };
+        let kept = adopt_sync_file(&machine, &shared_path.to_string_lossy()).unwrap();
+        assert_eq!(kept.vietnamese_enabled, machine.vietnamese_enabled);
+        assert_eq!(kept.run_as_admin, machine.run_as_admin);
+        assert_eq!(kept.auto_start, machine.auto_start);
     }
 
     #[test]

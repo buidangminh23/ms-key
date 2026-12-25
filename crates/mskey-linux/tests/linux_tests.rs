@@ -964,6 +964,16 @@ fn choosing_a_shared_config_never_loses_either_side() {
 
     let adopted = adopt_sync_file(&local, &shared.to_string_lossy()).unwrap();
     assert_eq!(names(&adopted), ["vn", "hn"]);
+    let machine = Config {
+        vietnamese_enabled: !other.vietnamese_enabled,
+        run_as_admin: !other.run_as_admin,
+        auto_start: !other.auto_start,
+        ..local.clone()
+    };
+    let kept = adopt_sync_file(&machine, &shared.to_string_lossy()).unwrap();
+    assert_eq!(kept.vietnamese_enabled, machine.vietnamese_enabled);
+    assert_eq!(kept.run_as_admin, machine.run_as_admin);
+    assert_eq!(kept.auto_start, machine.auto_start);
     save_config_at(&primary, &adopted);
     assert_eq!(names(&stored_config(&shared)), ["vn", "hn"]);
 
