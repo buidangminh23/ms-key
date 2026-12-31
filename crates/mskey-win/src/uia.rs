@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::transmute;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ type GetCurrentBstrFn = unsafe extern "system" fn(*mut c_void, *mut *const u16) 
 const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
 
 static IS_PASSWORD: AtomicBool = AtomicBool::new(false);
-static IS_BROWSER_OMNIBOX: AtomicBool = AtomicBool::new(false);
+static OMNIBOX_GENERATION: AtomicUsize = AtomicUsize::new(usize::MAX);
 static REQUESTS: CheckRequests = CheckRequests::new();
 const RECHECK_AFTER: [Duration; 3] = [
     Duration::from_millis(100),
@@ -57,6 +57,10 @@ const PASSIVE_CHECK_INTERVAL: Duration = Duration::from_millis(150);
 struct CheckRequests {
     pending: AtomicBool,
     follow_up: AtomicBool,
+    generation: AtomicUsize,
+    may_wait: AtomicBool,
+    completed: Mutex<usize>,
+    ready: Condvar,
 }
 
 impl CheckRequests {
@@ -64,14 +68,40 @@ impl CheckRequests {
         Self {
             pending: AtomicBool::new(false),
             follow_up: AtomicBool::new(false),
+            generation: AtomicUsize::new(0),
+            may_wait: AtomicBool::new(false),
+            completed: Mutex::new(0),
+            ready: Condvar::new(),
         }
     }
 
     fn ask(&self, follow_up: bool) {
         if follow_up {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.may_wait.store(true, Ordering::Release);
             self.follow_up.store(true, Ordering::Release);
         }
         self.pending.store(true, Ordering::Release);
+    }
+
+    fn complete(&self, generation: usize) {
+        *self.completed.lock().unwrap_or_else(|e| e.into_inner()) = generation;
+        self.ready.notify_all();
+    }
+
+    fn current(&self, timeout: Duration, startup_timeout: Duration) -> bool {
+        let generation = self.generation.load(Ordering::Acquire);
+        let Ok(done) = self.completed.try_lock() else { return false };
+        if *done == generation {
+            return true;
+        }
+        if !self.may_wait.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let timeout = if *done == 0 { startup_timeout } else { timeout };
+        let Ok((done, _)) = self.ready.wait_timeout_while(done, timeout, |n| *n != generation)
+        else { return false };
+        *done == generation && self.generation.load(Ordering::Acquire) == generation
     }
 }
 
@@ -172,7 +202,7 @@ fn request_check(follow_up: bool) {
 
 pub fn reset_cached() {
     IS_PASSWORD.store(false, Ordering::Release);
-    IS_BROWSER_OMNIBOX.store(false, Ordering::Release);
+    OMNIBOX_GENERATION.store(usize::MAX, Ordering::Release);
     notify_focus_check();
 }
 
@@ -181,7 +211,13 @@ pub fn is_password_focused() -> bool {
 }
 
 pub fn is_browser_omnibox() -> bool {
-    IS_BROWSER_OMNIBOX.load(Ordering::Acquire)
+    OMNIBOX_GENERATION.load(Ordering::Acquire) == REQUESTS.generation.load(Ordering::Acquire)
+}
+
+pub fn recent_omnibox_focus() -> bool {
+    WORKER.get().is_some()
+        && REQUESTS.current(Duration::from_millis(30), Duration::from_millis(75))
+        && is_browser_omnibox()
 }
 
 #[derive(Default)]
@@ -231,11 +267,8 @@ fn wait_for_check(
         if passive_wait
             .is_some_and(|wait| wait.is_zero() || requests.follow_up.load(Ordering::Acquire))
         {
-            requests.pending.store(false, Ordering::Release);
             thread::sleep(Duration::from_millis(8));
-            while requests.pending.swap(false, Ordering::AcqRel) {
-                thread::sleep(Duration::from_millis(10));
-            }
+            requests.pending.store(false, Ordering::Release);
             let requested = requests.follow_up.swap(false, Ordering::AcqRel);
             if requested {
                 plan.restart(Instant::now());
@@ -268,17 +301,23 @@ fn worker_loop() {
 
     loop {
         let requested = wait_for_check(&REQUESTS, &mut plan, last_query);
+        let generation = REQUESTS.generation.load(Ordering::Acquire);
 
         if automation.is_null() {
             automation = create_automation();
         }
         if !automation.is_null() {
             let found = unsafe { query_focused_flags(automation) };
-            if let Some((is_pw, is_omni)) = flags_to_store(found, requested) {
+            if generation == REQUESTS.generation.load(Ordering::Acquire)
+                && let Some((is_pw, is_omni)) = flags_to_store(found, requested)
+            {
                 IS_PASSWORD.store(is_pw, Ordering::Release);
-                IS_BROWSER_OMNIBOX.store(is_omni, Ordering::Release);
+                OMNIBOX_GENERATION.store(if is_omni { generation } else { usize::MAX }, Ordering::Release);
             }
             last_query = Some(Instant::now());
+        }
+        if requested {
+            REQUESTS.complete(generation);
         }
     }
 }
@@ -423,6 +462,33 @@ unsafe fn query_focused_flags(automation: *mut c_void) -> Option<(bool, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_focus_ignores_old_replies_and_can_only_delay_one_edit() {
+        let checks = CheckRequests::new();
+        assert!(checks.current(Duration::ZERO, Duration::ZERO));
+        checks.ask(true);
+        checks.ask(false);
+        checks.ask(true);
+        checks.complete(1);
+        assert!(!checks.current(Duration::ZERO, Duration::ZERO));
+        assert!(!checks.may_wait.load(Ordering::Acquire));
+        checks.ask(false);
+        assert!(!checks.may_wait.load(Ordering::Acquire));
+        checks.complete(2);
+        assert!(checks.current(Duration::ZERO, Duration::ZERO));
+        checks.ask(true);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while checks.may_wait.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                checks.complete(3);
+            });
+            assert!(checks.current(Duration::from_secs(1), Duration::ZERO));
+        });
+    }
 
     #[test]
     fn selection_checks_do_not_queue_behind_a_busy_worker_or_reuse_late_replies() {

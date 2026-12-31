@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::Accessibility::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, GetKeyboardState, GetLastInputInfo, LASTINPUTINFO, ToUnicodeEx, VK_APPS,
-    VK_BACK, VK_CAPITAL,
+    VK_BACK, VK_CAPITAL, VK_D, VK_E, VK_K, VK_L, VK_T,
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F6, VK_F24, VK_HOME, VK_INSERT,
     VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK,
     VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_SCROLL,
@@ -403,6 +403,7 @@ fn handle_mouse_action(st: &mut AppState, msg: u32) -> Option<(HWND, bool)> {
         return None;
     }
     crate::uia::notify_focus_check();
+    st.address_shortcut = None;
     mskey_core::trace_event!("reset", "mouse");
     st.engine.reset_all();
     st.engine.config().show_caret_osd.then(|| (st.main_window(), st.effective_vietnamese()))
@@ -669,6 +670,7 @@ fn note_foreign_key(st: &mut AppState, vk: u16, pressed: bool) {
     if matches!(vk, VK_TAB | VK_RETURN) {
         crate::uia::notify_focus_check();
     }
+    st.address_shortcut = None;
     st.engine.reset_all();
 }
 
@@ -1309,6 +1311,21 @@ fn dispatch_key_text(
 }
 
 const HOTKEY_REPEAT_WINDOW: Duration = Duration::from_millis(1100);
+const ADDRESS_SHORTCUT_WINDOW: Duration = Duration::from_millis(1200);
+
+fn track_address_shortcut(st: &mut AppState, vk: u16, now: Instant) {
+    if is_modifier_vk(vk) {
+        return;
+    }
+    if st.ctrl_down || st.alt_down || st.win_down {
+        let address = !st.win_down && !st.shift_down
+            && matches!((st.ctrl_down, st.alt_down, vk),
+                (true, false, VK_L | VK_E | VK_K | VK_T) | (false, true, VK_D));
+        st.address_shortcut = (address && st.fg_process.eq_ignore_ascii_case("chrome.exe")).then_some(now);
+    } else if matches!(vk, VK_TAB | VK_RETURN | VK_ESCAPE | VK_SPACE) || is_reset_navigation_vk(vk) {
+        st.address_shortcut = None;
+    }
+}
 
 fn needs_selection_check(decision: &KeyDecision, st: &AppState) -> bool {
     let KeyDecision::Inject(p) = decision else { return false };
@@ -1324,6 +1341,12 @@ fn needs_selection_check(decision: &KeyDecision, st: &AppState) -> bool {
         && !ch.is_ascii() && text.next().is_none()
         && (matches!(ch, 'đ' | 'Đ') || mskey_core::tables::is_vietnamese_vowel(ch))
         && !crate::hook_send::is_terminal_class(&st.fg_class)
+}
+
+fn use_address_shortcut(st: &AppState, focus: HWND, now: Instant) -> bool {
+    !focus.is_null() && st.fg_hwnd == focus as usize
+        && st.address_shortcut.is_some_and(|at| now.saturating_duration_since(at) < ADDRESS_SHORTCUT_WINDOW)
+        && st.fg_class == "Chrome_WidgetWin_1"
 }
 
 fn is_hotkey_repeat(st: &mut AppState, vk: u16, now: Instant) -> bool {
@@ -1356,6 +1379,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
 
     let mut typing_focus = ptr::null_mut();
     let mut check_selection = false;
+    let mut chrome = false;
     let mut decision = with_state(|st| {
         track_modifiers(st, vk, is_down);
         let hold_key = st.engine.config().hold_english_key;
@@ -1403,10 +1427,18 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
         if let Some(d) = check_hotkey_decision(st, vk, is_down, is_up, &mut fx) {
             return d;
         }
+        track_address_shortcut(st, vk, Instant::now());
         typing_focus = focus;
-        let result = dispatch_typing_key(st, vk, scan, focus, false);
+        let mut result = dispatch_typing_key(st, vk, scan, focus, false);
         check_selection = is_down && !matches!(vk, VK_BACK | VK_ESCAPE)
             && needs_selection_check(&result, st);
+        chrome = check_selection && st.fg_process.eq_ignore_ascii_case("chrome.exe");
+        if chrome && use_address_shortcut(st, focus, Instant::now())
+            && let KeyDecision::Inject(p) = &mut result
+        {
+            p.browser_suggest_1 = true;
+            check_selection = false;
+        }
         result
     });
     if matches!(decision, KeyDecision::NeedsClipboard) {
@@ -1419,7 +1451,8 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
     if check_selection && !output_pending() && within_hook_budget()
         && let KeyDecision::Inject(payload) = &mut decision
     {
-        let selected = crate::platform_extra::has_selected_suffix(typing_focus);
+        let selected = crate::platform_extra::has_selected_suffix(typing_focus)
+            || (chrome && crate::uia::recent_omnibox_focus());
         if unsafe { GetForegroundWindow() } as usize != fg_now
             || crate::platform_extra::focused_control() != typing_focus
             || crate::uia::is_password_focused()
@@ -2232,6 +2265,45 @@ mod tests {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn chrome_shortcuts_cover_the_first_replacement_while_focus_is_loading() {
+        let mut st = AppState::new(Config::default());
+        let focus = 42 as HWND;
+        let now = Instant::now();
+        for (ctrl, alt, vk) in [(true, false, VK_L), (true, false, VK_T), (true, false, VK_E),
+            (true, false, VK_K), (false, true, VK_D)] {
+            st.update_foreground(42, "Chrome.exe".into(), "Chrome_WidgetWin_1".into(), true);
+            st.ctrl_down = ctrl;
+            st.alt_down = alt;
+            track_address_shortcut(&mut st, vk, now);
+            st.ctrl_down = false;
+            st.alt_down = false;
+            track_address_shortcut(&mut st, VK_D, now);
+            assert!(use_address_shortcut(&st, focus, now));
+            assert!(!use_address_shortcut(&st, focus, now + ADDRESS_SHORTCUT_WINDOW));
+            assert!(!use_address_shortcut(&st, 43 as HWND, now));
+            assert!(!use_address_shortcut(&st, ptr::null_mut(), now));
+            st.update_foreground(44, "chrome.exe".into(), "Chrome_WidgetWin_1".into(), true);
+            assert!(!use_address_shortcut(&st, 44 as HWND, now));
+        }
+        st.update_foreground(42, "Code.exe".into(), "Chrome_WidgetWin_1".into(), true);
+        st.ctrl_down = true;
+        track_address_shortcut(&mut st, VK_L, now);
+        assert!(st.address_shortcut.is_none());
+        st.fg_process = "chrome.exe".into();
+        for vk in [VK_RETURN, VK_TAB, VK_ESCAPE, VK_SPACE, VK_F6, VK_LEFT] {
+            st.ctrl_down = true;
+            track_address_shortcut(&mut st, VK_L, now);
+            st.ctrl_down = false;
+            track_address_shortcut(&mut st, vk, now);
+            assert!(!use_address_shortcut(&st, focus, now));
+        }
+        st.ctrl_down = true;
+        track_address_shortcut(&mut st, VK_L, now);
+        handle_mouse_action(&mut st, WM_LBUTTONDOWN);
+        assert!(!use_address_shortcut(&st, focus, now));
     }
 
     #[test]

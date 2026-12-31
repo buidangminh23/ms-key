@@ -2,6 +2,23 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] - 2027-01-01
+
+### Fixed
+
+- Chrome on Windows could leave `dđ` in the address bar when a suggestion appeared before Windows reported the new focus. With the first suggestion fix enabled, MS Key now recognizes the address bar shortcuts while the focus check is pending. A click, navigation or window switch clears the shortcut hint.
+- After a focus change, the first single-letter Vietnamese replacement in Chrome can wait up to 30 ms for the pending focus check, or up to 75 ms while MS Key starts. Later edits do not repeat that wait. Windows now ignores late focus results from earlier requests.
+
+### Verification
+
+- Tested the Windows keyboard hook in a separate Chrome profile with simulated keystrokes and a scripted inline selection in the native address bar. Opening a new tab and typing quickly reproduced `dđ` before the fix. The same input produced `đ` after the fix. The typing changes in this release are specific to Windows.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.3.3/install-macos.sh | bash
+```
+
 ## [0.3.2] - 2026-12-31
 
 ### Fixed

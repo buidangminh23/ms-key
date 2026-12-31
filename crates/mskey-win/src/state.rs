@@ -33,6 +33,7 @@ pub struct AppState {
     pub fg_class: String,
     pub fg_is_us: bool,
     pub fg_hwnd: usize,
+    pub address_shortcut: Option<std::time::Instant>,
     focused_control: usize,
     pub last_typing_hwnd: usize,
     pub suspend_typing_for_hotkey: bool,
@@ -159,6 +160,7 @@ impl AppState {
             fg_class: String::new(),
             fg_is_us: true,
             fg_hwnd: 0,
+            address_shortcut: None,
             focused_control: 0,
             last_typing_hwnd: 0,
             suspend_typing_for_hotkey: false,
@@ -303,6 +305,7 @@ impl AppState {
             return false;
         }
         self.keyboard_relayed = relayed;
+        self.address_shortcut = None;
         self.ctrl_shift = Default::default();
         self.hotkey_down = None;
         self.alt_tap = AltTap::Up;
@@ -319,6 +322,7 @@ impl AppState {
         is_us: bool,
     ) {
         if hwnd != self.fg_hwnd {
+            self.address_shortcut = None;
             self.ctrl_shift = Default::default();
             self.alt_tap = AltTap::Up;
         }
