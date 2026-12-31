@@ -2,6 +2,24 @@
 
 All notable changes to MS Key are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-31
+
+### Fixed
+
+- On Windows and macOS, typing `dd` could leave `dđ` if an editor selected an inline suggestion after the first `d`. Backspace removed only the suggestion. With the first suggestion fix enabled, MS Key now checks for a selected suffix before replacing a single Unicode Vietnamese letter. The check uses selection positions only. Editors that do not expose the selection in time keep the previous behavior.
+- In Telex and Simple Telex, editing a restored pair of literal `d` letters could turn the last one into `đ`. This also affected Linux. Deleting one of the two letters and typing `d` still produces `đ`.
+- Windows skips late replacement and replay events when the keyboard hook has run out of time. macOS stops a replacement if it cannot generate the necessary deletion events. The second browser suggestion fix on macOS now clears the suggestion without accepting it with Right Arrow.
+
+### Verification
+
+- Native Windows and macOS text fields reproduced the selected-suffix case before the fix. Regression tests cover ordinary typing, selected completions, rapid overlapping keys, and editing a restored `dd`. The tests use simulated keystrokes. Individual third-party editors may handle suggestions differently.
+
+### macOS installation
+
+```sh
+curl -fsSL https://github.com/buidangminh23/ms-key/releases/download/v0.3.2/install-macos.sh | bash
+```
+
 ## [0.3.1] - 2026-12-25
 
 ### Added

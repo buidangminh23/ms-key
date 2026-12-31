@@ -7,8 +7,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::PCWSTR;
 
-#[cfg(not(test))]
-const DESK_CLASSES: [PCWSTR; 4] = [
+const SHARING_WINDOWS: [PCWSTR; 4] = [
     windows_sys::w!("DeskflowDesk"),
     windows_sys::w!("SynergyDesk"),
     windows_sys::w!("BarrierDesk"),
@@ -16,10 +15,21 @@ const DESK_CLASSES: [PCWSTR; 4] = [
 ];
 
 #[cfg(test)]
-const DESK_CLASSES: [PCWSTR; 1] = [windows_sys::w!("MSKeyTestDesk")];
+const DESK_CLASSES: &[PCWSTR] = &[windows_sys::w!("MSKeyTestDesk")];
+#[cfg(not(test))]
+const DESK_CLASSES: &[PCWSTR] = &SHARING_WINDOWS;
 
 pub fn keyboard_controls_another_computer() -> bool {
-    DESK_CLASSES.into_iter().any(|class| {
+    relay_active(DESK_CLASSES)
+}
+
+#[cfg(test)]
+pub fn live_relay_active() -> bool {
+    relay_active(&SHARING_WINDOWS)
+}
+
+fn relay_active(classes: &[PCWSTR]) -> bool {
+    classes.iter().any(|&class| {
         let mut desk: HWND = ptr::null_mut();
         loop {
             desk = unsafe { FindWindowExW(ptr::null_mut(), desk, class, ptr::null()) };

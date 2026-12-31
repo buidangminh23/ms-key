@@ -4,12 +4,16 @@ use std::mem::transmute;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::SysFreeString;
 use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows_sys::Win32::UI::Accessibility::{
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, UIA_TextPatternId,
 };
 use windows_sys::core::GUID;
 
@@ -27,11 +31,15 @@ const IID_IUI_AUTOMATION: GUID = GUID {
     data4: [0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee],
 };
 
+const IID_TEXT_PATTERN: GUID = GUID::from_u128(0x32eba289_3583_42c9_9c59_3b6d9a1e9b6a);
+
 type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-type GetFocusedElementFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-type GetCurrentControlTypeFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+type GetObjectFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+type GetIntFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+type GetPatternAsFn = unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> i32;
+type GetRangeFn = unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32;
+type CompareEndpointsFn = unsafe extern "system" fn(*mut c_void, i32, *mut c_void, i32, *mut i32) -> i32;
 type GetCurrentBstrFn = unsafe extern "system" fn(*mut c_void, *mut *const u16) -> i32;
-type GetCurrentIsPasswordFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
 
 const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
 
@@ -88,6 +96,8 @@ thread_local! {
     static LAST_TYPING_CHECK: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 static WORKER: OnceLock<Thread> = OnceLock::new();
+static SELECTION: OnceLock<SyncSender<SyncSender<bool>>> = OnceLock::new();
+const SELECTION_TIMEOUT: Duration = Duration::from_millis(6);
 
 pub fn start() {
     if WORKER.get().is_none()
@@ -95,6 +105,40 @@ pub fn start() {
     {
         let _ = WORKER.set(handle.thread().clone());
     }
+    SELECTION.get_or_init(|| {
+        let (tx, rx) = sync_channel(0);
+        let _ = thread::Builder::new()
+            .name("mskey-selection".into())
+            .spawn(move || selection_worker(rx));
+        tx
+    });
+}
+
+pub fn has_selected_text() -> bool {
+    !is_password_focused() && SELECTION.get().is_some_and(|tx| request_selection(tx, SELECTION_TIMEOUT))
+}
+
+fn request_selection(tx: &SyncSender<SyncSender<bool>>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (reply, rx) = sync_channel(1);
+    tx.try_send(reply).is_ok()
+        && rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or(false)
+        && Instant::now() <= deadline
+}
+
+fn selection_worker(rx: Receiver<SyncSender<bool>>) {
+    if unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) } < 0 {
+        return;
+    }
+    let automation = create_automation();
+    if !automation.is_null() {
+        for reply in rx {
+            let selected = unsafe { query_selection(automation) }.unwrap_or(false);
+            let _ = reply.try_send(selected);
+        }
+        unsafe { release_com(automation) };
+    }
+    unsafe { CoUninitialize() };
 }
 
 pub fn notify_focus_check() {
@@ -301,33 +345,64 @@ unsafe fn query_focused_bstr(element: *mut c_void, slot: usize) -> String {
     }
 }
 
-unsafe fn query_focused_flags(automation: *mut c_void) -> Option<(bool, bool)> {
-    let mut element: *mut c_void = null_mut();
-    let hr = unsafe {
-        let get_focused = transmute::<*const c_void, GetFocusedElementFn>(vtable_slot(automation, 8));
-        get_focused(automation, &mut element)
-    };
-    if hr < 0 || element.is_null() {
-        if !element.is_null() {
-            unsafe { release_com(element) };
+struct ComPtr(*mut c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        unsafe { release_com(self.0) };
+    }
+}
+
+unsafe fn com_result(query: impl FnOnce(*mut *mut c_void) -> i32) -> Option<ComPtr> {
+    let mut ptr = ComPtr(null_mut());
+    let hr = query(&mut ptr.0);
+    (hr >= 0 && !ptr.0.is_null()).then_some(ptr)
+}
+
+unsafe fn focused_element(automation: *mut c_void) -> Option<(ComPtr, bool)> {
+    unsafe {
+        let get_focused = transmute::<*const c_void, GetObjectFn>(vtable_slot(automation, 8));
+        let element = com_result(|out| get_focused(automation, out))?;
+        let get_password = transmute::<*const c_void, GetIntFn>(vtable_slot(element.0, 35));
+        let mut password = 0;
+        (get_password(element.0, &mut password) >= 0).then_some((element, password != 0))
+    }
+}
+
+unsafe fn query_selection(automation: *mut c_void) -> Option<bool> {
+    unsafe {
+        let (element, false) = focused_element(automation)? else { return None };
+        let get_pattern = transmute::<*const c_void, GetPatternAsFn>(vtable_slot(element.0, 14));
+        let pattern = com_result(|out| get_pattern(element.0, UIA_TextPatternId, &IID_TEXT_PATTERN, out))?;
+        let get_selection = transmute::<*const c_void, GetObjectFn>(vtable_slot(pattern.0, 5));
+        let ranges = com_result(|out| get_selection(pattern.0, out))?;
+        let get_length = transmute::<*const c_void, GetIntFn>(vtable_slot(ranges.0, 3));
+        let mut count = 0;
+        if get_length(ranges.0, &mut count) < 0 || count != 1 {
+            return None;
         }
-        return None;
+        let get_range = transmute::<*const c_void, GetRangeFn>(vtable_slot(ranges.0, 4));
+        let range = com_result(|out| get_range(ranges.0, 0, out))?;
+        let compare = transmute::<*const c_void, CompareEndpointsFn>(vtable_slot(range.0, 5));
+        let mut order = 0;
+        let start = TextPatternRangeEndpoint_Start;
+        let hr = compare(range.0, start, range.0, TextPatternRangeEndpoint_End, &mut order);
+        if hr < 0 || order >= 0 {
+            return None;
+        }
+        let get_document = transmute::<*const c_void, GetObjectFn>(vtable_slot(pattern.0, 7));
+        let document = com_result(|out| get_document(pattern.0, out))?;
+        let hr = compare(range.0, start, document.0, start, &mut order);
+        (hr >= 0).then_some(order > 0)
     }
+}
 
-    let mut is_password: i32 = 0;
-    let pw_hr = unsafe {
-        let get_pw = transmute::<*const c_void, GetCurrentIsPasswordFn>(vtable_slot(element, 35));
-        get_pw(element, &mut is_password)
-    };
-    if pw_hr < 0 {
-        unsafe { release_com(element) };
-        return None;
-    }
-    let is_pw = is_password != 0;
-
+unsafe fn query_focused_flags(automation: *mut c_void) -> Option<(bool, bool)> {
+    let (focused, is_pw) = unsafe { focused_element(automation) }?;
+    let element = focused.0;
     let mut ctrl_type: i32 = 0;
     let ct_hr = unsafe {
-        let get_ct = transmute::<*const c_void, GetCurrentControlTypeFn>(vtable_slot(element, 21));
+        let get_ct = transmute::<*const c_void, GetIntFn>(vtable_slot(element, 21));
         get_ct(element, &mut ctrl_type)
     };
     let is_omni = if !is_pw && ct_hr >= 0 && ctrl_type == UIA_EDIT_CONTROL_TYPE_ID {
@@ -342,13 +417,101 @@ unsafe fn query_focused_flags(automation: *mut c_void) -> Option<(bool, bool)> {
         false
     };
 
-    unsafe { release_com(element) };
     Some((is_pw, is_omni))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_checks_do_not_queue_behind_a_busy_worker_or_reuse_late_replies() {
+        let (busy, _idle) = sync_channel(0);
+        assert!(!request_selection(&busy, SELECTION_TIMEOUT));
+
+        let (tx, rx) = sync_channel(1);
+        assert!(!request_selection(&tx, Duration::ZERO));
+        let late = rx.try_recv().unwrap();
+        assert!(late.try_send(true).is_err());
+        let worker = thread::spawn(move || {
+            for selected in [false, true] {
+                rx.recv().unwrap().try_send(selected).unwrap();
+            }
+        });
+        assert!(!request_selection(&tx, Duration::from_secs(2)));
+        assert!(request_selection(&tx, Duration::from_secs(2)));
+        worker.join().unwrap();
+        assert!(!request_selection(&tx, SELECTION_TIMEOUT));
+    }
+
+    #[test]
+    fn selection_requires_one_nonempty_range_after_a_prefix_outside_password_fields() {
+        #[repr(C)]
+        struct Mock {
+            slots: *const *const c_void,
+            next: *mut c_void,
+            value: i32,
+        }
+        unsafe extern "system" fn release(_: *mut c_void) -> u32 { 0 }
+        unsafe extern "system" fn child(obj: *mut c_void, out: *mut *mut c_void) -> i32 {
+            unsafe { *out = (*obj.cast::<Mock>()).next };
+            0
+        }
+        unsafe extern "system" fn value(obj: *mut c_void, out: *mut i32) -> i32 {
+            unsafe { *out = (*obj.cast::<Mock>()).value };
+            0
+        }
+        unsafe extern "system" fn pattern(obj: *mut c_void, id: i32, _: *const GUID, out: *mut *mut c_void) -> i32 {
+            if id != UIA_TextPatternId { return -1 }
+            unsafe { child(obj, out) }
+        }
+        unsafe extern "system" fn range(obj: *mut c_void, index: i32, out: *mut *mut c_void) -> i32 {
+            if index != 0 { return -1 }
+            unsafe { child(obj, out) }
+        }
+        unsafe extern "system" fn document(obj: *mut c_void, out: *mut *mut c_void) -> i32 {
+            unsafe {
+                let ranges = (*obj.cast::<Mock>()).next;
+                let range = (*ranges.cast::<Mock>()).next;
+                child(range, out)
+            }
+        }
+        unsafe extern "system" fn compare(obj: *mut c_void, a: i32, other: *mut c_void, b: i32, out: *mut i32) -> i32 {
+            match (obj == other, a, b) {
+                (true, 0, 1) | (false, 0, 0) => unsafe { value(other, out) },
+                _ => -1,
+            }
+        }
+        let mut slots = [std::ptr::null(); 36];
+        slots[2] = release as *const c_void;
+        slots[3] = value as *const c_void;
+        slots[4] = range as *const c_void;
+        slots[5] = child as *const c_void;
+        slots[7] = document as *const c_void;
+        slots[8] = child as *const c_void;
+        slots[14] = pattern as *const c_void;
+        slots[35] = value as *const c_void;
+        let mut endpoints = slots;
+        endpoints[5] = compare as *const c_void;
+        let check = |password, count, order, prefix| {
+            let mut document = Mock { slots: endpoints.as_ptr(), next: null_mut(), value: prefix };
+            let mut range = Mock { slots: endpoints.as_ptr(), next: (&raw mut document).cast(), value: order };
+            let parent = |next: *mut Mock, value| Mock { slots: slots.as_ptr(), next: next.cast(), value };
+            let mut ranges = parent(&mut range, count);
+            let mut pattern = parent(&mut ranges, 0);
+            let mut element = parent(&mut pattern, password);
+            let mut automation = parent(&mut element, 0);
+            unsafe { query_selection((&raw mut automation).cast()) }.unwrap_or(false)
+        };
+        assert!(check(0, 1, -1, 1));
+        assert!(!check(1, 1, -1, 1));
+        assert!(!check(0, 0, -1, 1));
+        assert!(!check(0, 2, -1, 1));
+        assert!(!check(0, 1, 0, 1));
+        assert!(!check(0, 1, 1, 1));
+        assert!(!check(0, 1, -1, 0));
+        assert!(!check(0, 1, -1, -1));
+    }
 
     #[test]
     fn a_focus_change_after_a_slow_page_load_is_checked_again() {

@@ -29,6 +29,7 @@ public final class EventTapManager: @unchecked Sendable {
     private var tapThread: Thread?
     private var tapGeneration: UInt64 = 0
     private var typingFocus: MacTypingFocus?
+    private var focusGeneration: UInt64 = 0
     private var requestedFocusPID: pid_t?
     var onFocusRefresh: (@Sendable () -> Void)?
     private var sandboxFocused = false
@@ -49,6 +50,9 @@ public final class EventTapManager: @unchecked Sendable {
     var setSystemCapsLock: @Sendable (Bool) -> Bool = MacCapsLock.setSystemState
     var frontmostPID: @Sendable () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     var isSecureInputEnabled: @Sendable () -> Bool = { IsSecureEventInputEnabled() }
+    var selectionForReplacement: @Sendable (pid_t) -> CFRange? = MacAppDetector.selectionForReplacement
+    var emitUnicode: @Sendable (String, CGKeyCode, Bool, Int, (CGEvent) -> Void) -> Int = CGEventEmitter.postUnicodeText
+    var emitBackspaces: @Sendable (Int, Int, Bool, (CGEvent) -> Void) -> Int = CGEventEmitter.postBackspaces
     private let selectionQueue = DispatchQueue(label: "mskey.selection-convert")
     public var onSyncUI: (@Sendable (Bool, String, Bool) -> Void)?
     public var onConvertClipboard: (@Sendable () -> Void)?
@@ -296,6 +300,7 @@ public final class EventTapManager: @unchecked Sendable {
                 TypingTrace.record("focus", "app=none target=\(changed)")
             }
         }
+        if targetChanged || typingFocus != focus { focusGeneration &+= 1 }
         typingFocus = focus
         if focus != nil { requestedFocusPID = nil }
         if targetChanged {
@@ -847,6 +852,7 @@ public final class EventTapManager: @unchecked Sendable {
         defer { lastKeyUptime = ProcessInfo.processInfo.systemUptime }
         let tracing = TypingTrace.isEnabled
         var cursorLeft = 0
+        var selectionTarget: (pid: pid_t, generation: UInt64)?
         let act: KeyActionResult
         if Int(keyCode) == kVK_Escape {
             let before = tracing ? rust.currentWord() : ""
@@ -918,6 +924,11 @@ public final class EventTapManager: @unchecked Sendable {
             previousWordFromEngine = isDelim && rust.isActiveDelimiter(scalar: scalar)
             if act.replace {
                 cursorLeft = rust.takePendingCursorLeft()
+                if !isDelim, cursorLeft == 0, config.fix_browser_suggest_1, !opts.browserFix1,
+                   config.charset == .unicode, act.replacesOneVietnameseLetter,
+                   let focus = typingFocus, !focus.secureField, !MacAppDetector.isTerminalApp(focus.appName) {
+                    selectionTarget = (focus.pid, focusGeneration)
+                }
             }
         } else {
             trace.route = "no-scalar"
@@ -927,7 +938,22 @@ public final class EventTapManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
         lock.unlock()
-        return applyAction(act, original: event, triggerKeyCode: keyCode, opts: opts, cursorLeft: cursorLeft, proxy: proxy)
+        var output = opts
+        if let target = selectionTarget {
+            let selection = selectionForReplacement(target.pid)
+            let stillActive = frontmostPID() == target.pid && !isSecureInputEnabled()
+            lock.lock()
+            defer { lock.unlock() }
+            guard stillActive, focusGeneration == target.generation else {
+                rust.resetAll()
+                markBufferInactive("selection-focus")
+                return Unmanaged.passUnretained(event)
+            }
+            if let selection, selection.location > 0, selection.length > 0 {
+                output.browserFix1 = true
+            }
+        }
+        return applyAction(act, original: event, triggerKeyCode: keyCode, opts: output, cursorLeft: cursorLeft, proxy: proxy)
     }
 
     private func markBufferInactive(_ reason: @autoclosure () -> String, always: Bool = false) {
@@ -1125,24 +1151,32 @@ public final class EventTapManager: @unchecked Sendable {
         var sentScalars = 0
         var pasted = false
         let unicodeKey = opts.heldKeys.unicodeKey(avoiding: triggerKeyCode)
-        let deleteHeld = opts.heldKeys.contains(CGKeyCode(kVK_Delete))
+        var deleteHeld = opts.heldKeys.contains(CGKeyCode(kVK_Delete))
 
         if act.backspaces > 0 {
-            if opts.browserFix1 {
-                CGEventEmitter.postUnicodeText("\u{200B}", keyCode: unicodeKey, paceEachKey: true, delayMs: delayMs) { $0.tapPostEvent(proxy) }
-                CGEventEmitter.postBackspaces(1, delayMs: delayMs, held: deleteHeld) { $0.tapPostEvent(proxy) }
+            func cancelReplacement() -> Unmanaged<CGEvent>? {
+                lock.lock()
+                rust.resetAll()
+                markBufferInactive("delete-failed", always: true)
+                lock.unlock()
+                return nil
             }
-            if opts.browserFix2 {
-                CGEventEmitter.postVirtualKey(CGKeyCode(kVK_RightArrow), flags: [], delayMs: delayMs, proxy: proxy)
+            func clearSuggestion(_ marker: String) -> Bool {
+                let added = emitUnicode(marker, unicodeKey, true, delayMs) { $0.tapPostEvent(proxy) }
+                guard added == 1 else { return false }
+                let removed = emitBackspaces(1, delayMs, deleteHeld) { $0.tapPostEvent(proxy) }
+                deleteHeld = false
+                return removed == 1
             }
-            sentBackspaces = CGEventEmitter.postBackspaces(
-                act.backspaces, delayMs: delayMs, held: deleteHeld && !opts.browserFix1
-            ) { $0.tapPostEvent(proxy) }
+            if opts.browserFix1 && !clearSuggestion("\u{200B}") { return cancelReplacement() }
+            if opts.browserFix2 && !clearSuggestion("\u{202F}") { return cancelReplacement() }
+            sentBackspaces = emitBackspaces(act.backspaces, delayMs, deleteHeld) { $0.tapPostEvent(proxy) }
+            guard sentBackspaces == act.backspaces else { return cancelReplacement() }
         }
         if !body.isEmpty {
             pasted = paste && emitViaPasteboard(body, delayMs: delayMs, proxy: proxy)
             if !pasted {
-                sentScalars = CGEventEmitter.postUnicodeText(body, keyCode: unicodeKey, paceEachKey: opts.standardMode, delayMs: delayMs) { $0.tapPostEvent(proxy) }
+                sentScalars = emitUnicode(body, unicodeKey, opts.standardMode, delayMs) { $0.tapPostEvent(proxy) }
             }
         }
         if let trailingVK {

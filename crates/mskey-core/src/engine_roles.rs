@@ -322,6 +322,9 @@ impl Engine {
     }
 
     fn d_stroke_outcome(&self, chars: &mut [char], typed: usize, key: char) -> TransformOutcome {
+        if matches!(key, 'd' | 'D') && matches!(chars, [.., 'd' | 'D', 'd' | 'D']) {
+            return TransformOutcome::Ignored;
+        }
         if self.distant_stroke_is_fresh(chars, typed) {
             chars[0] = if chars[0] == 'Đ' { 'D' } else { 'd' };
             return TransformOutcome::Reverted;

@@ -255,6 +255,9 @@ fn dispatch_payload_via(
 ) -> Delivery {
     let mut inserted = 0;
     let complete = write_payload(p, cursor_left, put_on_clipboard, |inputs| {
+        if inserted == 0 && !within_hook_budget() {
+            return false;
+        }
         let count = send_ordered_with(inputs, &mut submit);
         inserted += count;
         count == inputs.len()
@@ -398,6 +401,9 @@ pub(super) fn forward_typing_key_with(
     literal: Option<char>,
     submit: impl FnMut(&[INPUT]) -> usize,
 ) -> Delivery {
+    if !within_hook_budget() {
+        return Delivery::Rejected;
+    }
     let mut inputs = Vec::with_capacity(2);
     if let Some(ch) = literal {
         push_unicode_char(&mut inputs, ch);
@@ -958,6 +964,16 @@ mod tests {
         assert!(!within_hook_budget());
         drop(outer);
         assert!(within_hook_budget());
+    }
+
+    #[test]
+    fn an_expired_hook_never_replays_a_key_or_a_replacement() {
+        let _call = HookCall::entered_at(Instant::now() - hook_budget());
+        let mut payload = payload_for(&compatible(), "đ");
+        payload.backspaces = 1;
+        let send = |_: &[INPUT]| panic!("Windows may already have forwarded both keys");
+        assert_eq!(dispatch_payload_with(payload, 0, send), Delivery::Rejected);
+        assert_eq!(forward_typing_key_with(0x44, Some('d'), send), Delivery::Rejected);
     }
 
     #[test]

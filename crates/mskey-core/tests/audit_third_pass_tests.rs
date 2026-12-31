@@ -106,6 +106,26 @@ fn viqr_backslash_before_enter_or_tab_gives_the_typed_keys_back() {
 }
 
 #[test]
+fn restored_double_d_stays_literal_until_one_d_is_deleted() {
+    for method in [InputMethod::Telex, InputMethod::SimpleTelex] {
+        assert_cases(
+            |c| c.input_method = method,
+            &[
+                ("dd@\x08d ", "ddd "),
+                ("DD_\x08D ", "DDD "),
+                ("dd@\x08\x08d ", "đ "),
+                ("ddd\x08d ", "đ "),
+                ("dd@\x08d dd ddd hdd ", "ddd đ dd hđ "),
+            ],
+        );
+        let mut engine = Engine::new(Config { input_method: method, ..Config::default() });
+        engine.hydrate_word("dd");
+        assert_eq!(engine.process_key('d'), EngineAction::PassThrough);
+        assert_eq!(engine.current_word(), "ddd");
+    }
+}
+
+#[test]
 fn telex_stroke_from_a_distance_needs_a_vowel_in_the_word() {
     let cases = [
         ("DVD ", "DVD "),

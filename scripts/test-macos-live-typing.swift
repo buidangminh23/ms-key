@@ -65,19 +65,20 @@ func typingCases(english: Bool) throws -> [(String, String)] {
 }
 
 let arguments = Set(CommandLine.arguments.dropFirst())
-guard arguments.isSubset(of: ["--english", "--overlap"]) else {
-    print("Usage: swift scripts/test-macos-live-typing.swift [--english] [--overlap]")
+guard arguments.isSubset(of: ["--english", "--overlap", "--completion"]) else {
+    print("Usage: swift scripts/test-macos-live-typing.swift [--english] [--overlap] [--completion]")
     exit(2)
 }
 let english = arguments.contains("--english")
+let completion = arguments.contains("--completion")
 let overlapOnly = arguments.contains("--overlap")
 let overlapKeys = String(repeating: "nayf las cacs bans a gox a ddi a word word word cacv\u{8}s banv\u{8}s tieengh\u{8}s wordv\u{8} ", count: 4)
 let overlapText = String(repeating: english
     ? "nayf las cacs bans a gox a ddi a word word word cacs bans tieengs word "
     : "này lá các bán a gõ a đi a word word word các bán tiếng word ", count: 4)
-let cases = try (overlapOnly ? [] : typingCases(english: english))
-let keys = overlapKeys + cases.map { $0.0 + " " }.joined()
-let expected = String(repeating: overlapText + cases.map { $0.1 + " " }.joined(), count: 2)
+let cases = try (overlapOnly || completion ? [] : typingCases(english: english))
+let keys = completion ? "dd dd dd dd " : overlapKeys + cases.map { $0.0 + " " }.joined()
+let expected = String(repeating: completion ? (english ? keys : "đ đ đ đ ") : overlapText + cases.map { $0.1 + " " }.joined(), count: 2)
 let plain = "abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./ "
 let shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ)!@#$%^&*(~_+{}|:\"<>?"
 let codes: [CGKeyCode] = [
@@ -113,7 +114,7 @@ func makeSchedule(_ text: String, overlapLength: Int) -> [Stroke] {
             strokes.append(Stroke(time: tick + hold, key: key, flags: flags, down: false, ascii: ascii))
             releases[key] = tick + hold
             lastRelease = max(lastRelease, tick + hold)
-            tick += 9
+            tick += completion && text != rawControl ? 100 : 9
         }
     }
     if heldFlags.contains(.maskShift) {
@@ -134,6 +135,19 @@ func hasMSKeyTap() -> Bool {
     }
 }
 
+final class CompletionEditor: NSTextView {
+    var completions = 0
+
+    override func insertText(_ text: Any, replacementRange: NSRange) {
+        super.insertText(text, replacementRange: replacementRange)
+        guard completion, text as? String == "d", string == "d" || string.hasSuffix(" d") else { return }
+        let start = selectedRange().location
+        super.insertText("omain", replacementRange: selectedRange())
+        setSelectedRange(NSRange(location: start, length: 5))
+        completions += 1
+    }
+}
+
 let app = NSApplication.shared
 guard CGPreflightPostEventAccess(), hasMSKeyTap() else {
     print("FAIL prerequisites")
@@ -143,7 +157,7 @@ let previous = NSWorkspace.shared.frontmostApplication
 let window = NSWindow(contentRect: NSRect(x: 160, y: 200, width: 550, height: 180),
                       styleMask: [.titled], backing: .buffered, defer: false)
 window.title = "MS Key fast typing regression"
-let editor = NSTextView(frame: window.contentView!.bounds)
+let editor = CompletionEditor(frame: window.contentView!.bounds)
 editor.isAutomaticSpellingCorrectionEnabled = false
 editor.isAutomaticTextCompletionEnabled = false
 editor.isAutomaticTextReplacementEnabled = false
@@ -169,7 +183,7 @@ enum TypingTest {
         }
         let output = editor.string
         let wanted = control ? rawControl + rawControl : expected
-        let matched = output == wanted
+        let matched = output == wanted && (control || !completion || editor.completions == 8)
         if !matched && ProcessInfo.processInfo.systemUptime < deadline {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { checkOutput(control: control, deadline: deadline) }
             return
@@ -177,8 +191,12 @@ enum TypingTest {
         print("\(matched ? "PASS" : "FAIL") \(control ? "raw-control" : "typing") keys=\((control ? rawControl : keys).count * 2) characters=\(output.count)/\(wanted.count)")
         if control && matched {
             editor.string = ""
+            editor.completions = 0
             inject(control: false)
             return
+        }
+        if completion {
+            print("completions=\(editor.completions) doubled=\(output.components(separatedBy: "dđ").count - 1)")
         }
         if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
         previous?.activate()
@@ -203,7 +221,7 @@ enum TypingTest {
 
     static func inject(control: Bool) {
         let schedule = makeSchedule(control ? rawControl : keys, overlapLength: control ? 0 : overlapKeys.count)
-        let stallIndices = control || overlapOnly ? [] : Set([1, 3, 5].map { schedule.count * $0 / 8 })
+        let stallIndices = control || overlapOnly || completion ? [] : Set([1, 3, 5].map { schedule.count * $0 / 8 })
         DispatchQueue.global(qos: .userInteractive).async {
             let source = CGEventSource(stateID: .privateState)
             source?.localEventsSuppressionInterval = 0

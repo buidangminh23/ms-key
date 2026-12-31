@@ -24,26 +24,42 @@ public enum MacAppDetector {
         return ""
     }
 
-    public static func surroundingWordBeforeCaret(maxChars: Int = 32) -> String? {
-        guard AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+    private static func focusedTextField(pid: pid_t, timeout: Float) -> AXUIElement? {
         let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 0.025)
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef else {
-            return nil
-        }
-        let axEl = focused as! AXUIElement
-        AXUIElementSetMessagingTimeout(axEl, 0.025)
-        guard !IsSecureEventInputEnabled(), secureFieldStatus(of: axEl) == false else { return nil }
+        guard !IsSecureEventInputEnabled(),
+              AXUIElementSetMessagingTimeout(application, timeout) == .success,
+              AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let field = focused as! AXUIElement
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(field, &owner) == .success, owner == pid,
+              AXUIElementSetMessagingTimeout(field, timeout) == .success,
+              secureFieldStatus(of: field) == false else { return nil }
+        return field
+    }
+
+    private static func selectedRange(of field: AXUIElement) -> CFRange? {
         var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+        guard AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
               let rangeVal = rangeRef,
               CFGetTypeID(rangeVal) == AXValueGetTypeID() else {
             return nil
         }
         var selectedRange = CFRange()
-        guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &selectedRange),
+        guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &selectedRange) else { return nil }
+        return selectedRange
+    }
+
+    static func selectionForReplacement(pid: pid_t) -> CFRange? {
+        guard let field = focusedTextField(pid: pid, timeout: 0.002) else { return nil }
+        return selectedRange(of: field)
+    }
+
+    public static func surroundingWordBeforeCaret(maxChars: Int = 32) -> String? {
+        guard AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let axEl = focusedTextField(pid: pid, timeout: 0.025),
+              let selectedRange = selectedRange(of: axEl),
               selectedRange.length == 0,
               selectedRange.location > 0 else {
             return nil

@@ -157,8 +157,21 @@ struct SendOptions {
     let useClipboard: Bool
     let standardMode: Bool
     let delayMs: Int
-    let browserFix1: Bool
+    var browserFix1: Bool
     let browserFix2: Bool
+}
+
+extension KeyActionResult {
+    private static let vietnameseLetters: Set<Unicode.Scalar> = {
+        let letters = "đàáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ"
+        return Set((letters + letters.uppercased()).unicodeScalars)
+    }()
+
+    var replacesOneVietnameseLetter: Bool {
+        guard replace, backspaces == 1, text.unicodeScalars.count == 1,
+              let scalar = text.unicodeScalars.first else { return false }
+        return Self.vietnameseLetters.contains(scalar)
+    }
 }
 
 let mskeyEventTag: Int64 = 0x4D53_4B59
@@ -234,9 +247,8 @@ enum CGEventEmitter {
         }
         var posted = 0
         for _ in 0..<count {
-            if postKeyStroke(delete, flags: [], delayMs: delayMs, post: post) {
-                posted += 1
-            }
+            guard postKeyStroke(delete, flags: [], delayMs: delayMs, post: post) else { break }
+            posted += 1
         }
         return posted
     }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use mskey_core::{Config, Engine, EngineAction, Mechanism};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
     SendInput, SetFocus, VK_BACK, VK_LSHIFT, VK_SPACE,
@@ -68,7 +69,7 @@ fn pointer_is_on_this_desktop() -> bool {
 
 fn keyboard_stays_on_this_desktop(target: usize) -> bool {
     let foreground = unsafe { GetForegroundWindow() };
-    foreground as usize == target
+    foreground as usize == target && !crate::keyboard_relay::live_relay_active()
 }
 
 fn type_keys(keys: &str, gap: Duration, rollover: bool, target: usize) -> bool {
@@ -217,6 +218,7 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
     let hooks = install_hooks();
 
     let phrases = [
+        "dd dd DD Dd ddd ddd\x08d ddang dduowcj ddeer",
         "khoong cos gif",
         "tooi ddang gox tieesng vieetj raast nhanh",
         "nguowif dduowcj truwowngf hoocj",
@@ -229,7 +231,44 @@ fn fast_typing_reaches_a_real_edit_through_the_installed_hook() {
     let mut failures = Vec::new();
     let mut runs = 0;
     let mut lost_focus = false;
+    for _ in 0..8 {
+        runs += 1;
+        with_state(|st| st.engine.reset_all());
+        unsafe { SetWindowTextW(edit, windows_sys::w!("")) };
+        pump(Duration::from_millis(25));
+        let target = edit as usize;
+        SENDING.store(true, Ordering::Release);
+        let sender = std::thread::spawn(move || {
+            let focused = type_keys("d", Duration::ZERO, false, target);
+            std::thread::sleep(Duration::from_millis(60));
+            let field = target as HWND;
+            if !focused || edit_text(field) != "d" {
+                SENDING.store(false, Ordering::Release);
+                return false;
+            }
+            unsafe {
+                SendMessageW(field, EM_REPLACESEL, 0, windows_sys::w!("omain") as isize);
+                SendMessageW(field, EM_SETSEL, 1, 6);
+            }
+            let kept = type_keys("d", Duration::ZERO, false, target);
+            SENDING.store(false, Ordering::Release);
+            kept
+        });
+        pump(Duration::from_millis(10));
+        if !sender.join().unwrap() {
+            lost_focus = true;
+            break;
+        }
+        pump(Duration::from_millis(80));
+        let got = edit_text(edit);
+        if got != "đ" {
+            failures.push(format!("inline completion after d: doubled={}", got == "dđ"));
+        }
+    }
     'runs: for &rollover in &[false, true] {
+        if lost_focus || std::env::var_os("MSKEY_E2E_COMPLETION_ONLY").is_some() {
+            break;
+        }
         for &gap_us in &[0u64, 300, 1500, 6000] {
             for keys in phrases {
                 runs += 1;

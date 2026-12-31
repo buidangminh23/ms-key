@@ -555,6 +555,39 @@ pub fn focused_control() -> HWND {
     gti.hwndFocus
 }
 
+pub fn has_selected_suffix(focus: HWND) -> bool {
+    if focus.is_null() || crate::uia::is_password_focused() {
+        return false;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(focus, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+    if class != "edit" && !class.starts_with("richedit") {
+        return crate::uia::has_selected_text();
+    }
+    if unsafe { GetWindowLongW(focus, GWL_STYLE) } as u32 & 0x0020 != 0 {
+        return false;
+    }
+    let mut range = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            focus,
+            windows_sys::Win32::UI::Controls::EM_GETSEL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            5,
+            &mut range,
+        )
+    };
+    let start = range as u16;
+    let end = (range >> 16) as u16;
+    ok != 0 && start > 0 && end > start
+}
+
 pub fn is_focused_password_field(focus: HWND) -> bool {
     if crate::uia::is_password_focused() {
         return true;

@@ -37,6 +37,104 @@ final class AuditEventTapTests: XCTestCase {
         tap.updateTypingFocus(MacTypingFocus(pid: 4242, appName: "Editor", secureField: false), targetChanged: true)
     }
 
+    private final class ReplacementLog: @unchecked Sendable {
+        var selection: CFRange?
+        var queries: [pid_t] = []
+        var edits: [String] = []
+        var composing = false
+
+        func record(_ event: CGEvent) {
+            guard event.type == .keyDown else { return }
+            let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+            if Int(code) == kVK_Delete {
+                edits.append("delete")
+            } else if let value = EventTapManager.extractScalar(from: event, keyCode: code),
+                      let scalar = Unicode.Scalar(value) {
+                edits.append(String(scalar))
+            }
+        }
+    }
+
+    private func typeDoubleD(
+        selection: CFRange? = CFRange(location: 1, length: 5), app: String = "Editor",
+        first: Bool = true, second: Bool = false, secure: Bool = false, loseFocus: Bool = false,
+        failAt: Int? = nil
+    ) throws -> ReplacementLog {
+        var config = MSKeyConfig()
+        config.fix_browser_suggest_1 = first
+        config.fix_browser_suggest_2 = second
+        let tap = EventTapManager(rust: RustEngine(), config: config)
+        let log = ReplacementLog()
+        log.selection = selection
+        tap.frontmostPID = { 4242 }
+        tap.isSecureInputEnabled = { false }
+        tap.updateTypingFocus(MacTypingFocus(pid: 4242, appName: app, secureField: secure), targetChanged: true)
+        tap.selectionForReplacement = { [weak tap] pid in
+            log.queries.append(pid)
+            if loseFocus { tap?.updateTypingFocus(nil, targetChanged: true) }
+            return log.selection
+        }
+        tap.emitUnicode = { text, code, paced, delay, _ in
+            guard failAt != log.edits.count else { return 0 }
+            return CGEventEmitter.postUnicodeText(text, keyCode: code, paceEachKey: paced, delayMs: delay, post: log.record)
+        }
+        tap.emitBackspaces = { count, delay, held, _ in
+            guard failAt != log.edits.count else { return 0 }
+            return CGEventEmitter.postBackspaces(count, delayMs: delay, held: held, post: log.record)
+        }
+        XCTAssertTrue(passes(tap, try key(kVK_ANSI_D, "d")))
+        XCTAssertTrue(passes(tap, try key(kVK_ANSI_D, "d", down: false)))
+        XCTAssertEqual(passes(tap, try key(kVK_ANSI_D, "d")), secure || loseFocus)
+        log.composing = tap.isComposingWord
+        return log
+    }
+
+    func testDoubleDReplacesSelectedCompletionBeforeDeletingThePrefix() throws {
+        let selected = try typeDoubleD()
+        XCTAssertEqual(selected.queries, [4242])
+        XCTAssertEqual(selected.edits, ["\u{200B}", "delete", "delete", "đ"])
+        XCTAssertTrue(selected.composing)
+        for range in [CFRange(location: 1, length: 0), CFRange(location: 0, length: 5), nil] {
+            XCTAssertEqual(try typeDoubleD(selection: range).edits, ["delete", "đ"])
+        }
+        let browser = try typeDoubleD(app: "Safari", first: false, second: true)
+        XCTAssertEqual(browser.edits, ["\u{202F}", "delete", "delete", "đ"])
+        XCTAssertTrue(browser.queries.isEmpty)
+    }
+
+    func testReplacementSkipsDisabledTerminalSecureAndStaleSelections() throws {
+        for result in [try typeDoubleD(first: false), try typeDoubleD(app: "Terminal")] {
+            XCTAssertTrue(result.queries.isEmpty)
+            XCTAssertEqual(result.edits, ["delete", "đ"])
+        }
+        let secure = try typeDoubleD(secure: true)
+        XCTAssertTrue(secure.queries.isEmpty)
+        XCTAssertTrue(secure.edits.isEmpty)
+        let stale = try typeDoubleD(loseFocus: true)
+        XCTAssertTrue(stale.edits.isEmpty)
+        XCTAssertFalse(stale.composing)
+    }
+
+    func testFailedMarkerOrDeleteStopsTheReplacementAndClearsTheWord() throws {
+        let sequence = ["\u{200B}", "delete", "delete"]
+        for step in sequence.indices {
+            let result = try typeDoubleD(failAt: step)
+            XCTAssertEqual(result.edits, Array(sequence.prefix(step)))
+            XCTAssertFalse(result.composing)
+        }
+        XCTAssertTrue(try typeDoubleD(selection: nil, failAt: 0).edits.isEmpty)
+    }
+
+    func testOnlySingleVietnameseEditsNeedSelectionData() {
+        func matches(_ text: String, deleting: Int = 1) -> Bool {
+            KeyActionResult(replace: true, backspaces: deleting, text: text).replacesOneVietnameseLetter
+        }
+        for letter in ["đ", "Đ", "ờ", "ứ", "Á", "Ỵ"] { XCTAssertTrue(matches(letter)) }
+        for other in ["d", "dd", "đi", "🙂", ""] { XCTAssertFalse(matches(other)) }
+        XCTAssertFalse(matches("đ", deleting: 2))
+        XCTAssertFalse(matches("đ", deleting: 0))
+    }
+
     private func layoutData(_ id: String) throws -> CFData {
         let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
         let list = try XCTUnwrap(TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource])

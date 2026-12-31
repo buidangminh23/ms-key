@@ -1310,6 +1310,22 @@ fn dispatch_key_text(
 
 const HOTKEY_REPEAT_WINDOW: Duration = Duration::from_millis(1100);
 
+fn needs_selection_check(decision: &KeyDecision, st: &AppState) -> bool {
+    let KeyDecision::Inject(p) = decision else { return false };
+    let cfg = st.engine.config();
+    let mut text = p.text.chars();
+    let Some(ch) = text.next() else { return false };
+    cfg.fix_browser_suggest_1
+        && cfg.charset == mskey_core::Charset::Unicode
+        && !p.browser_suggest_1
+        && !p.browser_suggest_2
+        && p.trailing_vk.is_none()
+        && p.backspaces == 1
+        && !ch.is_ascii() && text.next().is_none()
+        && (matches!(ch, 'đ' | 'Đ') || mskey_core::tables::is_vietnamese_vowel(ch))
+        && !crate::hook_send::is_terminal_class(&st.fg_class)
+}
+
 fn is_hotkey_repeat(st: &mut AppState, vk: u16, now: Instant) -> bool {
     match &mut st.hotkey_down {
         Some((held, at)) if *held == vk && now.duration_since(*at) <= HOTKEY_REPEAT_WINDOW => {
@@ -1339,6 +1355,7 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
     let mut fx = KeySideEffects::new();
 
     let mut typing_focus = ptr::null_mut();
+    let mut check_selection = false;
     let mut decision = with_state(|st| {
         track_modifiers(st, vk, is_down);
         let hold_key = st.engine.config().hold_english_key;
@@ -1387,7 +1404,10 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
             return d;
         }
         typing_focus = focus;
-        dispatch_typing_key(st, vk, scan, focus, false)
+        let result = dispatch_typing_key(st, vk, scan, focus, false);
+        check_selection = is_down && !matches!(vk, VK_BACK | VK_ESCAPE)
+            && needs_selection_check(&result, st);
+        result
     });
     if matches!(decision, KeyDecision::NeedsClipboard) {
         let (clipboard, in_time) =
@@ -1395,6 +1415,19 @@ fn handle_key_event(vk: u16, scan: u32, is_down: bool, is_up: bool) -> KeyDecisi
         decision = with_state(|st| {
             finish_with_clipboard(st, vk, scan, typing_focus, clipboard, in_time)
         });
+    }
+    if check_selection && !output_pending() && within_hook_budget()
+        && let KeyDecision::Inject(payload) = &mut decision
+    {
+        let selected = crate::platform_extra::has_selected_suffix(typing_focus);
+        if unsafe { GetForegroundWindow() } as usize != fg_now
+            || crate::platform_extra::focused_control() != typing_focus
+            || crate::uia::is_password_focused()
+        {
+            with_state(|st| st.engine.reset_all());
+            return KeyDecision::Pass;
+        }
+        payload.browser_suggest_1 = selected;
     }
 
     if fx.mask_modifier_tap {
@@ -2198,6 +2231,53 @@ mod tests {
     impl Drop for HiddenEdit {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn completion_checks_skip_unrelated_edits_and_opt_outs() {
+        let mut st = AppState::new(Config::default());
+        let check = |state: &AppState, text| {
+            needs_selection_check(&KeyDecision::Inject(traced_payload(text)), state)
+        };
+        assert!(check(&st, "đ"));
+        for text in ["", "dd", "d", "đi", "🚀"] {
+            assert!(!check(&st, text));
+        }
+        st.fg_class = "ConsoleWindowClass".into();
+        assert!(!check(&st, "đ"));
+        let disabled = AppState::new(Config { fix_browser_suggest_1: false, ..Config::default() });
+        assert!(!check(&disabled, "đ"));
+    }
+
+    #[test]
+    fn inline_completion_after_the_first_letter_does_not_leave_it_behind() {
+        use windows_sys::Win32::UI::Controls::EM_SETSEL;
+
+        for (first, second, expected) in [('d', 'd', "đ"), ('D', 'd', "Đ"), ('a', 'a', "â"), ('a', 's', "á")] {
+            for suffix in ["omain", "x", ""] {
+                let cfg = Config { mechanism: Mechanism::CompatibleHook, ..Config::default() };
+                let mut st = AppState::new(cfg.clone());
+                let field = HiddenEdit::new();
+                assert_eq!(st.engine.process_key(first), EngineAction::PassThrough);
+                for unit in format!("ok {first}{suffix}").encode_utf16() {
+                    field.input(unit);
+                }
+                unsafe { SendMessageW(field.0, EM_SETSEL, 4, 4 + suffix.len() as isize) };
+                let result = dispatch_key_text(&mut st, second as u16, KeyText::Char(second), &cfg, false);
+                assert!(needs_selection_check(&result, &st));
+                let KeyDecision::Inject(mut payload) = result else { panic!("no replacement") };
+                payload.browser_suggest_1 = crate::platform_extra::has_selected_suffix(field.0);
+                assert_eq!(payload.browser_suggest_1, !suffix.is_empty());
+                let mut events = VecDeque::new();
+                let delivery = dispatch_payload_with(payload, 0, |batch| {
+                    events.extend(batch);
+                    batch.len()
+                });
+                assert_eq!(delivery, Delivery::Complete);
+                field.deliver(&mut events, usize::MAX);
+                assert_eq!(field.text(), format!("ok {expected}"), "{first}{second} suffix={suffix}");
+            }
         }
     }
 
