@@ -1,5 +1,5 @@
 pkgname=mskey
-pkgver=0.3.2
+pkgver=0.3.3
 pkgrel=1
 pkgdesc="Lightweight open-source Vietnamese input method (IBus engine, Fcitx5 addon, and CLI)"
 arch=('x86_64' 'aarch64')
@@ -16,7 +16,7 @@ provides=('mskey' 'mskey-cli')
 conflicts=('mskey-bin' 'mskey-git')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('c046381b481a4bed64d950017e0a87ec79a41505357a31632fb450d2ecc1f8f3')
+sha256sums=('8ae2d89f0ea38de2d71cb370dff63f4e92db195d07346198b44c352b090c960b')
 
 prepare() {
   cd "ms-key-$pkgver"
